@@ -1,0 +1,11 @@
+DSPi Link browser UI (spec 4.2, TXT web=1), served at / by the hub.
+
+Built assets copied unchanged from the macOS DSPi Console:
+  repository  WeebLabs/DSPi-Console
+  tag         v1.1.7-beta3 (commit 4b28188)
+  path        DSPi Console/Web/
+  last change e5c0a62bd49220ac2dc00ce21c59bb26bfdf5cfe
+
+They are the built dspi-link-js web app. To update, copy that folder's
+contents here and list each file in core/src/link/server/web.rs (a test
+checks that every file in this folder is listed).

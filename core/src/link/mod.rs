@@ -8,11 +8,17 @@
 //!   notification relay, snapshot cache, locks, auth), with no sockets and no
 //!   async runtime; a server drives it.
 
+pub mod dnssd;
+pub mod ffi;
+pub mod fixture_device;
 pub mod frames;
 pub mod hub;
 pub mod messages;
 pub mod policy;
+pub mod server;
+pub mod service;
 pub mod status;
+pub mod usb_device;
 
 #[cfg(test)]
 mod fixture_tests;
