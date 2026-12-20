@@ -1,0 +1,67 @@
+# Update requirements: parity with v1.1.7 Beta 3
+
+These are the owner's requirements for this update, stated on 2026-12-20. They
+are binding on the orchestrator and on every agent. Every agent brief must tell
+the agent to read this file first. Nothing here may be dropped or weakened
+because a conversation was compacted.
+
+## Goal
+
+1. Bring the Linux Console to **complete feature parity with the v1.1.7 Beta 3
+   Consoles for Windows and macOS** (target is 1.1.7 beta 3, not the 1.1.6 line).
+2. Fix the bug where **the spectrum analyser's dB scale does not match or follow
+   that of the response graph**.
+
+## References
+
+- Pull and use up-to-date copies of the **DSPi Link**, **DSPi Console for
+  Windows** and **DSPi Console for macOS** repos (`WeebLabs/DSPi-Link`,
+  `WeebLabs/DSPi-Console-Windows`, `WeebLabs/DSPi-Console`), plus the firmware
+  (`WeebLabs/DSPi`), at `v1.1.7-beta3`.
+- **The macOS version is the reference and works well.** There is no excuse for
+  new bugs or broken functionality when a working implementation is there for
+  comparative analysis. Agents must know this and must compare against the
+  macOS code before and after writing their own, not invent behaviour.
+
+## Process
+
+- Find **all** gaps between the current state and Beta 3, then devise a **phase
+  plan** that reaches complete parity.
+- The orchestrator runs the update with **Opus agents**. After **each phase** it
+  checks the agents' work, directs them to make any required fixes, and then
+  **commits**.
+- Each phase is completed **autonomously**, using best judgement. Permission is
+  given to use all necessary system resources and take any system action the
+  work requires.
+- **Under no circumstances generate a user prompt.** The owner is unavailable
+  until completion. Do not ask questions, do not wait for approval; decide,
+  record the decision, and carry on.
+- Make **as much progress as possible**. Real-world testing is left to the very
+  end. Features that need verification with other instances (DSPi Link and the
+  like) are built and tested as far as possible without them; that verification
+  is not done in this run.
+
+## UI
+
+- **UI design must follow the existing conventions within the application.**
+- Generic unstyled Linux widgets, controls, dropdowns, text or other elements
+  that do not match the current design language are a **failure** and will be
+  fixed until correct.
+- In practice: follow the "UI design language" section of `CLAUDE.md` exactly
+  (shared components in `qt/qml/components/`, palette, type, spacing, scale;
+  no stock Qt Quick Controls `Menu`, `Dialog`, `ComboBox`, `Switch`, `Slider`
+  or bare `TextField`), mirror the macOS layout of the screen being ported, and
+  check an offscreen render against the existing windows before calling UI done.
+
+## Standing project rules (from `CLAUDE.md`, still in force)
+
+- Do not drive the running app against the connected DSPi. Build, lint, render
+  offscreen, run unit tests.
+- Never redraw anything unnecessarily; no `stateChanged` per mouse move or frame.
+- Change only what the phase asks for; no app-wide restyling as a side effect.
+- Never commit `channel_editor.png`. Work on `main`. Do not push.
+
+## Where things are
+
+- Phase plan and status: `Documentation/parity-plan.md`.
+- This file: `Documentation/update-requirements.md`.

@@ -83,8 +83,12 @@ Column {
                 tap: root.rtaSelection.tap
                 channels: root.rtaSelection.channels
                 colors: channels.map(function (c) { return bridge.channelColor(rta.appChannel(tap, c)) })
-                floorDb: root.rtaFloorDb
-                ceilingDb: root.rtaCeilingDb
+                // The spectrum is locked to the graph's dB grid: at the default view
+                // (50 dB about 0) the plot spans the analyser's floor to its ceiling,
+                // and zooming or panning the graph's dB axis moves the spectrum with it.
+                readonly property real dbfsPerDb: (root.rtaCeilingDb - root.rtaFloorDb) / 50.0
+                floorDb: root.rtaFloorDb + (bodePlot.dbBottom + 25) * dbfsPerDb
+                ceilingDb: root.rtaFloorDb + (bodePlot.dbTop + 25) * dbfsPerDb
                 minFreq: root.graphMinFreq
                 maxFreq: root.graphMaxFreq
                 strength: root.rtaGraphOpacity
@@ -224,10 +228,10 @@ Column {
                     var step = root.graphDbRange * 0.1
                     if (delta > 0) {
                         // Scroll up — zoom in (reduce range)
-                        root.graphDbRange = Math.max(6, root.graphDbRange - step)
+                        root.graphDbRange = Math.max(10, root.graphDbRange - step)
                     } else {
                         // Scroll down — zoom out (increase range)
-                        root.graphDbRange = Math.min(120, root.graphDbRange + step)
+                        root.graphDbRange = Math.min(100, root.graphDbRange + step)
                     }
                 }
             }
