@@ -1,5 +1,57 @@
 # DSPi Console Linux — Parity Plan
 
+## Update to v1.1.7 Beta 3 (started 2026-12-20)
+
+Goal: complete feature parity with the macOS and Windows Consoles at
+**v1.1.7-beta3**, on firmware v1.1.7-beta3 (paged vendor protocol, wire V38).
+The owner's requirements are in `update-requirements.md` and are binding. The
+gap analyses this plan is built from are in `gaps-1.1.7/`:
+`A-protocol.md` (wire protocol and core), `B-features.md` (app features),
+`C-link.md` (DSPi Link), `D-wifi.md` (Wi-Fi and Bluetooth).
+
+Each phase is done by an Opus agent, checked by the orchestrator (build, tests,
+offscreen renders, an independent review against the macOS code, and the
+connected RP2350 where it applies), fixed, then committed.
+
+| Phase | Scope | Depends on | State |
+|---|---|---|---|
+| 0 | Analyser dB scale follows the response graph's dB axis | - | Done (915b839) |
+| 1 | **Core protocol port.** Command registry and generated constants; `Transport` trait with USB behind it; STALL / `SYS.LAST_RESULT` refusals, busy retries, write ordering; probe and gate, page capability cache; legacy 1.1.6 boards identified but never written to; V38 model (16 channels, PDM gone, new sections round-trip); every call site on paged commands; band writer; notifications (new events, echo filtering); RTA, siggen, CS, stats on the new commands; preset files on V38; updater handshake for 1.1.6 and 1.1.7, bundled 1.1.7-beta3 UF2s, app version; refusals over the C ABI; bridge channel map and PDM removed from the UI. Opt-in hardware sweep against the RP2350 | - | In progress |
+| 2 | **Notices and device basics.** Refused-write notice in the status row; legacy-board banner; output latency (Global Parameters, save-bar draft); device name (edit, picker); input source names (Inputs page, sidebar rename); Stats: ring health, fill against the ring, PDM out, late writes, active-source names; small fixes since beta4 (DAC mute 5 ms, ADAT out on GPIO 0, filter import headers, crossfeed caption, I2S unused pairs) | 1 | Pending |
+| 3 | **Pins and I/O.** Pin availability from the board (pickers with held pins named, Overview "Stored, Not in Use", ordered pin moves, refusals naming the holder, "Pins changed on load"); input blocks (Enable S/PDIF / I2S / ADAT, source picker filtered); PWM outputs (type, pin pair, quality, latency caption) | 2 | Pending |
+| 4 | **Processing.** AC-3 / DTS decoding (Inputs section, Stats BITSTREAM, decoded input labels); Upmixer v2 (profiles, layout cards, clickable room, matrix UPMIX badge, v1 preset migration); Stereo Spatializer window (Ctrl+Shift+R). Each with preset-file and unsaved-changes coverage | 1 | Pending |
+| 5 | **Control Surfaces v21-v24 and Bluetooth input.** Nouns 79-93, Device and Bluetooth families, band picker, page table, Text Scroll Speed, separate SDA/SCL; Bluetooth section on Inputs (Apply/Revert, Auto Switch, Forget Pairings), source 7, notifications 0x12-0x14, gated on `RADIO.PRESENCE` | 2, 3 | Pending |
+| 6 | **Application.** Software Update (GitHub checker, beta toggle, Settings page, menu item; in-place install for the AppImage, notify-only for deb/rpm/AUR); What's New for 1.1.6-beta5 to 1.1.7-beta3; device backup and restore (`.dspibackup`, as on Windows) | 1 | Pending |
+| 7 | **DSPi Link hub.** L0 vendored spec, frames, messages, policy with fixture tests; L2a hub core (registry, router, polls, relay, snapshots, auth, locks); L2b local UI through the hub as session 1; L3 server (HTTP, bundled web UI, WebSocket, origin and peer gate); L4 sharing service, mDNS (Avahi over D-Bus, `mdns-sd` fallback), keep-awake, Networking page hub half | 1 | Pending |
+| 8 | **DSPi Link client.** L5 client, network transport, composite device list, hub browser, token store; L6 Other Hubs, Add by Address, picker routes, pairing sheet, no firmware over a hub; L7 analyser sharing (driving / following, Take control) | 7 | Pending |
+| 9 | **Wi-Fi devices.** W1 wire codec and fake device (firmware `ctrl_wire.c` compiled into tests); W2 UDP engine and device link; W3 telemetry push, disposable display reads; W4 radio decoders, USB adoption, token store, presence gate; W6 discovery and USB/Wi-Fi failover; W7-W9 bridge, Wireless page, join sheet, picker, Take Control, wired-only gating | 1, 5, 7 | Pending |
+| 10 | **Service mode.** Tray icon, close to tray, start hidden, XDG autostart, single instance | 7 | Pending |
+| 11 | **Release prep.** README, metainfo, PKGBUILD, packaging (QtDBus in the AppImage, Avahi recommended in deb/rpm/AUR), full regression sweep on the RP2350, list of what awaits the owner's real-world testing | all | Pending |
+
+Decisions taken without the owner (no prompts in this run):
+
+- **Analyser scale (phase 0).** macOS and Windows give the spectrum a fixed
+  floor-to-ceiling scale that ignores the graph's dB axis. The owner reported
+  that as a bug, so on Linux the overlay is locked to the graph's grid: same
+  picture at the default view, and it scales and pans with the dB axis.
+- **Software Update on Linux.** In-place install only for the AppImage; package
+  installs are told an update exists.
+- **Link hub follows the Windows hub** where Linux shares its constraint (usbfs
+  caps a control transfer at one page, so single-shot bulk is served chunked),
+  always tunnels to vendor interface 2, and does not record a writer for
+  commands that never notify.
+- **Radio features are gated on `RADIO.PRESENCE`** as on Windows, since every
+  1.1.7 board carries the RADIO page.
+- **AirPlay** is not exposed by either Console and is out of scope.
+
+Awaiting the owner's real-world testing at the end: RP2040 boards, DSPi Link
+with a second Console / phone / ESP32 bridge, Wi-Fi and Bluetooth radio
+hardware, sleep and wake.
+
+---
+
+## Earlier work: parity with 1.1.6 (wire V32)
+
 Goal: bring the Linux Console up to the macOS Console (the reference) and the
 Windows Console, against firmware **1.1.6 (wire format V32)**.
 

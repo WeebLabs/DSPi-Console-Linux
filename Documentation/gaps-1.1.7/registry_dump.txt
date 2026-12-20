@@ -1,0 +1,322 @@
+## PAGE 0x01 SYS rev2 — Discovery, identity, device name, last result, bootloader, system and stream telemetry
+0x0110 PROTOCOL_INFO            G  addr=NONE       get=16    set=-      fl= build=None | Protocol magic, version, page count and transfer limits
+0x0111 PAGE_LIST                G  addr=NONE       get=var   set=-      fl= build=None | Page number and revision of every implemented page
+0x0112 PAGE_COMMANDS            G  addr=PAGE       get=64    set=-      fl= build=None | GET then SET bitmaps of the commands a page implements
+0x0113 COMMAND_INFO             G  addr=PAGE_CMD   get=8     set=-      fl= build=None | Flags, sizes and address kind of one command
+0x0114 LAST_RESULT              G  addr=NONE       get=8     set=-      fl= build=None | Result of the last request on this transport
+0x0120 PLATFORM                 G  addr=NONE       get=7     set=-      fl= build=None | Platform ID, packed version, output count, then minor, patch and beta numbers
+0x0121 SERIAL                   G  addr=NONE       get=16    set=-      fl= build=None | USB serial number string
+0x0122 BUILD_INFO               G  addr=NONE       get=64    set=-      fl= build=None | Git describe and build date
+0x0123 CORE1_MODE               G  addr=NONE       get=1     set=-      fl= build=None | Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)
+0x0124 DEVICE_NAME              GS addr=NONE       get=32    set=1-32   fl=DEFERRED,FLASH,RESTART build=None | Board name, NUL padded; a SET keeps at most 31 bytes
+0x0130 ENTER_BOOTLOADER         S  addr=NONE       get=-     set=0      fl=RESTART,WIRED_ONLY build=None | Reboot into the USB bootloader after the reply has gone out
+0x0140 SYSTEM_STATUS            G  addr=NONE       get=16    set=-      fl= build=None | clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads
+0x0141 USB_AUDIO_STATUS         G  addr=NONE       get=16    set=-      fl= build=None | USB audio packets, ring overruns, worst packet gap us, alt, mounted
+0x0142 BUFFER_STATS             G  addr=NONE       get=44    set=-      fl= build=None | BufferStatsPacket; each read advances its sequence counter
+0x0143 PIPELINE_STATS           G  addr=NONE       get=24    set=-      fl= build=None | Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes
+0x0145 SPDIF_TX_STATS           G  addr=NONE       get=24    set=-      fl= build=None | USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3
+0x014F STATS_RESET              S  addr=NONE       get=-     set=1      fl= build=None | Bitmask; bit 0 resets buffer watermarks and worst-gap fields
+0x0150 PIN_STATE                G  addr=NONE       get=24    set=-      fl= build=None | Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask
+0x0151 PIN_CLAIMS               G  addr=NONE       get=var   set=-      fl= build=None | Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO
+## PAGE 0x02 STORE rev1 — Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters
+0x0210 PRESET_SAVE              S  addr=PRESET     get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Save the live state to a slot and make it active
+0x0211 PRESET_LOAD              S  addr=PRESET     get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Load a slot; an empty slot loads factory defaults
+0x0212 PRESET_DELETE            S  addr=PRESET     get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Erase a slot
+0x0213 PRESET_NAME              GS addr=PRESET     get=32    set=1-32   fl=DEFERRED,FLASH,RESTART build=None | Slot name, NUL padded; a SET keeps at most 31 bytes
+0x0214 PRESET_ACTIVE            G  addr=NONE       get=1     set=-      fl= build=None | Active slot
+0x0215 DIRECTORY                G  addr=NONE       get=7     set=-      fl= build=None | Occupied mask u16, startup mode, default slot, last active, IO config mode, master volume mode
+0x0216 STARTUP                  GS addr=NONE       get=2     set=2      fl=DEFERRED,FLASH,RESTART build=None | Startup mode and default slot
+0x0220 OUTPUT_CONFIG_MODE       GS addr=NONE       get=1     set=1      fl=DEFERRED,FLASH,RESTART build=None | IO config persistence: 0 independent, 1 with preset; other values store 0
+0x0221 OUTPUT_CONFIG_SAVE       S  addr=NONE       get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Persist the live IO config to the device-wide block
+0x0230 FACTORY_RESET            S  addr=NONE       get=-     set=0      fl=DEFERRED,RESTART build=None | Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written
+0x0240 ALL_PARAMS               GS addr=NONE       get=5920  set=0      fl=BULK,DEFERRED,RESTART build=None | WireBulkParams V38; a SET must be the whole struct
+0x0241 ALL_PARAMS_CHUNK         GS addr=OFFSET     get=var   set=0      fl=USB_ONLY,BULK,DEFERRED,RESTART build=None | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order
+## PAGE 0x03 INPUT rev2 — Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode
+0x0310 SOURCE                   GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=None | Active input source; a SET switches source on the main loop
+0x0311 STATUS                   G  addr=NONE       get=12    set=-      fl= build=None | Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100
+0x0312 SOURCE_NAME              GS addr=SOURCE     get=32    set=1-32   fl=DEFERRED,FLASH,RESTART build=None | User name of one input source; a leading NUL clears it
+0x0320 SPDIF_RX_STATUS          G  addr=NONE       get=16    set=-      fl= build=None | S/PDIF receiver status packet
+0x0321 SPDIF_RX_CH_STATUS       G  addr=NONE       get=24    set=-      fl= build=None | S/PDIF channel status bytes
+0x0322 SPDIF_RX_PIN             GS addr=SPDIF_RX   get=1     set=1      fl=DEFERRED,RESTART build=None | GPIO of one S/PDIF input; 0xFF restores its default
+0x0324 SPDIF_RX_CONFIG          G  addr=NONE       get=7     set=-      fl= build=None | Input count limit, block switch, block count, then one GPIO per input
+0x0325 SPDIF_RX_PIN_AVAIL       G  addr=SPDIF_RX   get=24    set=-      fl= build=None | Pins one S/PDIF input could take: status, flags, generation, valid and free masks
+0x0326 SPDIF_RX_COUNT           GS addr=NONE       get=1     set=1      fl= build=None | S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on
+0x0327 SPDIF_RX_ENABLE          GS addr=NONE       get=1     set=1      fl= build=None | S/PDIF input block switch, 0 or 1
+0x0328 SPDIF_RX_BITSTREAM_STATUS G  addr=NONE       get=16    set=-      fl= build=None | IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info
+0x0330 I2S_RX_PIN               GS addr=I2S_PAIR   get=1     set=1      fl=DEFERRED,RESTART build=None | Data GPIO of one I2S RX stereo pair; 0xFF restores its default
+0x0331 I2S_RX_CHANNELS          GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=None | I2S input channel count, 2, 4, 6 or 8
+0x0332 I2S_RX_RATE              GS addr=NONE       get=4     set=4      fl=DEFERRED,RESTART build=None | Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000
+0x0333 I2S_RX_PIN_AVAIL         G  addr=I2S_PAIR   get=24    set=-      fl= build=None | Pins one I2S RX pair could take: status, flags, generation, valid and free masks
+0x0334 I2S_RX_ENABLE            GS addr=NONE       get=1     set=1      fl= build=None | I2S input block switch, 0 or 1; on holds the clock pair and counted data pins
+0x0340 ADAT_RX_ENABLE           GS addr=NONE       get=1     set=1      fl= build=PICO_RP2350 | ADAT input enable
+0x0341 ADAT_RX_PIN              GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=PICO_RP2350 | ADAT input GPIO; 0xFF clears it while the input is disabled
+0x0342 ADAT_RX_CLOCK_MODE       GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=PICO_RP2350 | ADAT input clock mode, 0 master or 1 slave
+0x0343 ADAT_RX_STATUS           G  addr=NONE       get=20    set=-      fl= build=PICO_RP2350 | ADAT input status packet
+0x0344 ADAT_RX_PIN_AVAIL        G  addr=NONE       get=24    set=-      fl= build=PICO_RP2350 | Pins the ADAT input could take: status, flags, generation, valid and free masks
+0x0350 LG_SOUND_SYNC_ENABLE     GS addr=NONE       get=1     set=1      fl= build=None | LG Sound Sync decoding enable
+0x0351 LG_SOUND_SYNC_STATUS     G  addr=NONE       get=16    set=-      fl= build=None | LG Sound Sync status packet
+0x0360 DECODE_CONFIG            GS addr=NONE       get=4     set=4      fl= build=None | AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply)
+## PAGE 0x04 OUTPUT rev1 — Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute
+0x0410 TYPE                     GS addr=SLOT       get=1     set=1      fl=DEFERRED,RESTART build=None | Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM
+0x0411 PIN                      GS addr=PIN_OUTPUT get=1     set=1      fl=DEFERRED,RESTART build=None | GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks
+0x0412 PIN_AVAIL                G  addr=PIN_OUTPUT get=24    set=-      fl= build=None | Pins one pin output could take: status, flags, generation, valid and free masks
+0x0413 PIN_R                    GS addr=PIN_OUTPUT get=1     set=1      fl=DEFERRED,RESTART build=None | PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner
+0x0414 PWM_PIN_AVAIL            G  addr=PIN_OUTPUT get=40    set=-      fl= build=None | Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks
+0x0415 PWM_LEVEL                GS addr=SLOT       get=1     set=1      fl=DEFERRED,RESTART build=None | PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type
+0x0420 LATENCY                  GS addr=NONE       get=1     set=1      fl=DEFERRED,FLASH,RESTART build=None | Requested output latency option ID; NOT_PWM options are refused while a slot is PWM
+0x0421 LATENCY_STATUS           G  addr=NONE       get=12    set=-      fl= build=None | Requested and effective latency, ring target, batch, pending flag, option count
+0x0422 LATENCY_OPTIONS          G  addr=NONE       get=var   set=-      fl= build=None | Every latency option, 8 bytes each, with its effective latency now
+0x0430 ADAT_TX_ENABLE           GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=PICO_RP2350 | ADAT output enable
+0x0431 ADAT_TX_PIN              GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=PICO_RP2350 | ADAT output GPIO; 0xFF restores the default
+0x0432 ADAT_TX_STATUS           G  addr=NONE       get=8     set=-      fl= build=PICO_RP2350 | ADAT output status packet
+0x0433 ADAT_TX_PIN_AVAIL        G  addr=NONE       get=24    set=-      fl= build=PICO_RP2350 | Pins the ADAT output could take: status, flags, generation, valid and free masks
+0x0440 DAC_MUTE_CONFIG          GS addr=NONE       get=16    set=16     fl=DEFERRED,FLASH,RESTART build=None | DAC hardware mute pin, polarity and timing
+0x0441 DAC_MUTE_TEST            S  addr=NONE       get=-     set=0      fl=DEFERRED,RESTART build=None | Pulse the DAC hardware mute pin for about one second
+0x0442 DAC_MUTE_PIN_AVAIL       G  addr=NONE       get=24    set=-      fl= build=None | Pins the DAC hardware mute could take: status, flags, generation, valid and free masks
+## PAGE 0x05 ROUTE rev1 — Matrix, per-output controls, delays, channel names, preamp, master and user volume
+0x0510 MATRIX_ROUTE             GS addr=IN_OUT     get=8     set=8      fl= build=None | One crosspoint: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB
+0x0520 OUTPUT_ENABLE            GS addr=OUTPUT     get=1     set=1      fl= build=None | Output enable, non-zero enables
+0x0521 OUTPUT_GAIN              GS addr=OUTPUT     get=4     set=4      fl= build=None | Output gain, f32 dB
+0x0522 OUTPUT_MUTE              GS addr=OUTPUT     get=1     set=1      fl= build=None | Output mute, byte stored as sent
+0x0523 OUTPUT_DELAY             GS addr=OUTPUT     get=4     set=4      fl= build=None | Output delay, f32 ms, negative clamps to 0
+0x0524 OUTPUT_ENABLE_CONFLICT   G  addr=OUTPUT     get=1     set=-      fl= build=None | 1 when enabling this output would collide with the core 1 mode; no output does, so always 0
+0x0530 CHANNEL_DELAY            GS addr=CHANNEL    get=4     set=4      fl= build=None | Channel delay, f32 ms, negative clamps to 0
+0x0531 CHANNEL_NAME             GS addr=CHANNEL    get=32    set=1-32   fl= build=None | Channel name, 32 bytes NUL padded; SET stores at most 31
+0x0540 PREAMP                   GS addr=INPUT      get=4     set=4      fl= build=None | Input channel preamp, f32 dB, non-finite is VC_ERR_VALUE
+0x0550 MASTER_VOLUME            GS addr=NONE       get=4     set=4      fl= build=None | Master volume ceiling, f32 dB, clamped to -128..0 (-128 mutes)
+0x0551 MASTER_VOLUME_MODE       GS addr=NONE       get=1     set=1      fl=DEFERRED,FLASH,RESTART build=None | 0 independent, 1 per preset; other values store 0
+0x0552 MASTER_VOLUME_SAVE       S  addr=NONE       get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Save the live master volume as the independent value
+0x0553 MASTER_VOLUME_SAVED      G  addr=NONE       get=4     set=-      fl= build=None | Saved independent master volume, f32 dB
+0x0560 USER_VOLUME              GS addr=NONE       get=4     set=4      fl= build=None | User volume, f32 dB, clamped to -60..0, 1/256 dB steps
+0x0561 USER_MUTE                GS addr=NONE       get=1     set=1      fl= build=None | User mute, non-zero mutes
+## PAGE 0x06 FILTER rev1 — EQ and crossover bands, bypasses
+0x0610 BAND                     GS addr=CH_BAND    get=16    set=16     fl=DEFERRED build=None | One PEQ or crossover band: u8 type, u8 bypass, u16 qp_x512, f32 freq, f32 Q, f32 gain dB
+0x0611 BAND_BYPASS              GS addr=CH_BAND    get=1     set=1      fl=DEFERRED build=None | Bypass one band, exactly 1 bypasses
+0x0612 EQ_BYPASS                GS addr=NONE       get=1     set=1      fl= build=None | Master EQ bypass, non-zero bypasses
+## PAGE 0x07 DYN rev1 — Limiter, leveller, loudness
+0x0710 LIMITER_ENABLE           GS addr=OUTPUT_ALL get=4     set=4      fl= build=None | Limiter enable as f32 (non-zero enables); linked outputs follow
+0x0711 LIMITER_THRESHOLD        GS addr=OUTPUT_ALL get=4     set=4      fl= build=None | Limiter threshold, f32 dB, clamped to -30..0
+0x0712 LIMITER_RELEASE          GS addr=OUTPUT_ALL get=4     set=4      fl= build=None | Limiter release, f32 ms, clamped to 10..1000
+0x0713 LIMITER_LINK_GROUP       GS addr=OUTPUT_ALL get=4     set=4      fl= build=None | Limiter link group as f32, rounded and clamped to 0..4 (0 unlinked)
+0x0718 LIMITER_METERS           G  addr=NONE       get=var   set=-      fl= build=None | Gain reduction per output, u16 in 0.01 dB
+0x0719 LIMITER_STATUS           G  addr=NONE       get=4     set=-      fl= build=None | u8 engaged, u8 lookahead samples, u8 block samples, u8 output count
+0x0720 LEVELLER_ENABLE          GS addr=NONE       get=1     set=1      fl= build=None | Leveller enable, non-zero enables
+0x0721 LEVELLER_AMOUNT          GS addr=NONE       get=4     set=4      fl= build=None | Leveller amount, f32 percent, clamped
+0x0722 LEVELLER_SPEED           GS addr=NONE       get=1     set=1      fl= build=None | Leveller speed index; out of range is VC_ERR_VALUE
+0x0723 LEVELLER_MAX_GAIN        GS addr=NONE       get=4     set=4      fl= build=None | Leveller maximum gain, f32 dB, clamped
+0x0724 LEVELLER_LOOKAHEAD       GS addr=NONE       get=1     set=1      fl= build=None | Leveller lookahead, non-zero enables
+0x0725 LEVELLER_GATE            GS addr=NONE       get=4     set=4      fl= build=None | Leveller gate threshold, f32 dB, clamped
+0x0726 LEVELLER_MASKS           GS addr=NONE       get=2     set=2      fl= build=None | Leveller u8 detector mask, u8 apply mask
+0x0730 LOUDNESS_ENABLE          GS addr=NONE       get=1     set=1      fl= build=None | Loudness compensation enable, non-zero enables
+0x0731 LOUDNESS_REF             GS addr=NONE       get=4     set=4      fl= build=None | Loudness reference SPL, f32, clamped
+0x0732 LOUDNESS_INTENSITY       GS addr=NONE       get=4     set=4      fl= build=None | Loudness intensity, f32 percent, clamped
+0x0733 LOUDNESS_MASK            GS addr=NONE       get=2     set=2      fl= build=None | Loudness output mask, u16
+## PAGE 0x08 FX rev3 — Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer
+0x0810 CROSSFEED_ENABLE         GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Crossfeed on or off (u8 bool)
+0x0811 CROSSFEED_PRESET         GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Crossfeed preset (u8, 0 to CROSSFEED_PRESET_CUSTOM)
+0x0812 CROSSFEED_FREQ           GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Custom preset cutoff in Hz (f32, clamped)
+0x0813 CROSSFEED_FEED           GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Custom preset feed level in dB (f32, clamped)
+0x0814 CROSSFEED_ITD            GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Interaural time delay on or off (u8 bool)
+0x0815 CROSSFEED_OUTPUTS        GS addr=NONE       get=1     set=1      fl= build=None | Output pairs crossfeed applies to (u8 mask, masked to the slot count)
+0x0820 SUBHARM_ENABLE           GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Subharmonic synth on or off (u8 bool)
+0x0821 SUBHARM_LOW              GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | 24-36 Hz band level in dB (f32, clamped)
+0x0822 SUBHARM_HIGH             GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | 36-56 Hz band level in dB (f32, clamped)
+0x0823 SUBHARM_TOP              GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | 56-80 Hz band level in dB (f32, clamped)
+0x0824 SUBHARM_BOOST            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | LF boost in dB (f32, clamped)
+0x0825 SUBHARM_MASK             GS addr=NONE       get=2     set=2      fl= build=None | Outputs the synth feeds (u16 mask)
+0x0826 SUBHARM_SELECT           GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Selectivity mode (u8, clamped to SUBHARM_SELECT_MODE_MAX)
+0x0827 SUBHARM_DEPTH            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Selectivity depth in percent (f32, clamped)
+0x0828 SUBHARM_HOLD             GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Selectivity hold in ms (f32, clamped)
+0x0829 SUBHARM_CEILING          GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Output ceiling in dBFS (f32, clamped)
+0x082A SUBHARM_LINK             GS addr=NONE       get=1     set=1      fl= build=None | Link output pairs (u8 bool)
+0x082B SUBHARM_SOLO             GS addr=NONE       get=1     set=1      fl= build=None | Monitor the synth alone (u8 bool, never persisted)
+0x082E SUBHARM_HEADROOM         G  addr=NONE       get=4     set=-      fl= build=None | Worst-case gain of the current settings in dB (f32)
+0x082F SUBHARM_METER            G  addr=NONE       get=var   set=-      fl= build=None | Synth output level per output (u16 each, 0 to 32767)
+0x0840 PSYBASS_ENABLE           GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Psychoacoustic bass on or off (u8 bool)
+0x0841 PSYBASS_CUTOFF           GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Cutoff in Hz (f32, clamped)
+0x0842 PSYBASS_HARMONICS        GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Harmonic mix level in dB (f32, clamped)
+0x0843 PSYBASS_DRIVE            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Odd-path drive in dB (f32, clamped)
+0x0844 PSYBASS_CHARACTER        GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Even to odd character in percent (f32, clamped)
+0x0845 PSYBASS_ORIGINAL         GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Original low-band level in dB (f32, clamped)
+0x0846 PSYBASS_MASK             GS addr=NONE       get=2     set=2      fl= build=None | Outputs psychoacoustic bass applies to (u16 mask)
+0x0860 TUBE_ENABLE              GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Tube preamp on or off (f32)
+0x0861 TUBE_OUTPUT_MASK         GS addr=NONE       get=4     set=4      fl= build=None | Outputs the tube applies to (f32, rounded to u16)
+0x0862 TUBE_TYPE                GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Tube type (f32, rounded and clamped); a stock type also rewrites its row
+0x0863 TUBE_DRIVE               GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Drive in dB (f32, clamped)
+0x0864 TUBE_BIAS                GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Bias in percent (f32, clamped)
+0x0865 TUBE_ASYM                GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Asymmetry in dB (f32, clamped)
+0x0866 TUBE_HARDNESS            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Hardness in percent (f32, clamped)
+0x0867 TUBE_SAG                 GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Sag in percent (f32, clamped)
+0x0868 TUBE_RECTIFIER           GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Rectifier type (f32, rounded and clamped)
+0x0869 TUBE_XFMR_ENABLE         GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Output transformer on or off (f32)
+0x086A TUBE_XFMR_DAMPING        GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Transformer damping (f32, clamped)
+0x086B TUBE_XFMR_RES            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Transformer resonance in Hz (f32, clamped)
+0x086C TUBE_MIX                 GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Wet mix in percent (f32, clamped)
+0x086D TUBE_TRIM                GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Output trim in dB (f32, clamped)
+0x0880 UPMIX_CONFIG             GS addr=INDEX      get=44    set=44     fl=DEFERRED build=PICO_RP2350 | Config of profile wValue, UpmixConfigPacket bytes 0 to 43
+0x0881 UPMIX_STATUS             G  addr=NONE       get=32    set=-      fl= build=PICO_RP2350 | Live upmixer telemetry (UpmixStatus)
+0x0882 UPMIX_ROUTE              GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Routing of one generated channel, wValue = (profile << 8) | channel (UpmixRoute; trim clamped, reserved flag b
+0x0883 UPMIX_CONFIG_EXT         GS addr=INDEX      get=36    set=36     fl=DEFERRED build=PICO_RP2350 | Sources, active counts, back offset and routes of profile wValue, UpmixConfigPacket bytes 44 to 79
+0x0890 UPMIX_ENABLE             GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Upmixer on or off (f32)
+0x0891 UPMIX_CENTER_MODE        GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Centre mode (f32, rounded and clamped)
+0x0892 UPMIX_SURROUND_MODE      GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Surround mode (f32, rounded and clamped to 0-2)
+0x0893 UPMIX_STRENGTH           GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Strength in percent (f32)
+0x0894 UPMIX_CENTER_WIDTH       GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Centre width in percent (f32)
+0x0895 UPMIX_THRESHOLD          GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Correlation threshold in percent (f32)
+0x0896 UPMIX_ATTACK             GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Steering attack in ms (f32)
+0x0897 UPMIX_RELEASE            GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Steering release in ms (f32)
+0x0898 UPMIX_DET_HPF            GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Detector high-pass in Hz (f32)
+0x0899 UPMIX_SUR_DELAY          GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Surround delay in ms (f32)
+0x089A UPMIX_SUR_HPF            GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Surround high-pass in Hz (f32)
+0x089B UPMIX_SUR_LPF            GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Surround low-pass in Hz (f32)
+0x089C UPMIX_DECORR             GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Surround decorrelation in percent (f32)
+0x089D UPMIX_PRESENCE           GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Centre presence in dB (f32)
+0x089E UPMIX_SOURCE_A           GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Source A input channel (f32, rounded; above 7 refused)
+0x089F UPMIX_SOURCE_B           GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Source B input channel (f32, rounded; above 7 refused)
+0x08A0 UPMIX_ACTIVE_COUNTS      GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Input counts served, bit k = 2(k+1) channels (f32, rounded; bits above 3 refused)
+0x08A1 UPMIX_BACK_OFFSET        GS addr=INDEX      get=4     set=4      fl=DEFERRED build=PICO_RP2350 | Back pair arrival after the sides in ms (f32, stored as sent, used clamped to 0-10)
+0x08B0 SPATIAL_CONFIG           GS addr=NONE       get=32    set=32     fl=DEFERRED build=None | Whole spatializer config (SpatialConfigPacket); floats clamped, a mode above 1 or a non-finite float refused
+0x08B1 SPATIAL_ENABLE           GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Spatializer on or off (u8 bool)
+0x08B2 SPATIAL_MODE             GS addr=NONE       get=1     set=1      fl=DEFERRED build=None | Mode: 0 width, 1 crosstalk cancellation (u8; above 1 refused)
+0x08B3 SPATIAL_PAIRS            GS addr=NONE       get=1     set=1      fl= build=None | Output pairs it runs on (u8 mask, masked to the pair count)
+0x08B4 SPATIAL_WIDTH            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Side width above the shelf corner in percent (f32, clamped 0-200)
+0x08B5 SPATIAL_BASS_WIDTH       GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Side width below the shelf corner in percent (f32, clamped 0-200)
+0x08B6 SPATIAL_SHELF            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Width shelf corner in Hz (f32, clamped 100-1500)
+0x08B7 SPATIAL_SPAN             GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Speaker half-angle for crosstalk cancellation in degrees (f32, clamped 5-30)
+0x08B8 SPATIAL_ATTEN            GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Crosstalk cancellation attenuation per pass in dB (f32, clamped 2.5-20)
+0x08B9 SPATIAL_MID              GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Crosstalk cancellation mid-path amount in percent (f32, clamped 0-100)
+0x08BA SPATIAL_TRIM             GS addr=NONE       get=4     set=4      fl=DEFERRED build=None | Spatializer output trim in dB (f32, clamped -12-0)
+## PAGE 0x09 MEAS rev1 — Level meters, clip flags, spectrum analyser, signal generator
+0x0910 LEVELS                   G  addr=NONE       get=var   set=-      fl= build=None | Peaks per channel (u16 each), cpu0, cpu1, u32 clip flags, active input count
+0x0911 CLIP_FLAGS               G  addr=NONE       get=4     set=-      fl= build=None | Latched clip flags (u32); reading does not clear them
+0x0912 CLIP_CLEAR               S  addr=NONE       get=-     set=0      fl= build=None | Clear the latched clip flags
+0x0920 RTA_CONFIG               GS addr=NONE       get=12    set=12     fl=DEFERRED build=None | Analyser config (RtaConfig); applied by the main loop
+0x0921 RTA_CAPS                 G  addr=NONE       get=16    set=-      fl= build=None | Analyser capabilities (RtaCaps)
+0x0922 RTA_BAND_CENTRES         G  addr=INDEX      get=var   set=-      fl= build=None | Band centre table chunk n: up to 32 u16 Hz values
+0x0923 RTA_BANDS                G  addr=INDEX      get=82    set=-      fl=KEEPALIVE build=None | Latest band frame for one channel at the tap (RtaBandFrame)
+0x0924 RTA_BINS                 G  addr=OFFSET     get=var   set=-      fl=KEEPALIVE build=None | Published bin frame from a byte offset, read in chunks
+0x0925 RTA_STATUS               G  addr=NONE       get=24    set=-      fl= build=None | Analyser status (RtaStatus); not a keepalive
+0x0926 RTA_BANDS_ALL            G  addr=NONE       get=var   set=-      fl=USB_ONLY,BULK,KEEPALIVE build=None | Band frames of every live channel, back to back
+0x0928 RTA_START                S  addr=NONE       get=-     set=0      fl= build=None | Start the analyser
+0x0929 RTA_STOP                 S  addr=NONE       get=-     set=0      fl= build=None | Stop the analyser
+0x092A RTA_RESET                S  addr=NONE       get=-     set=0      fl= build=None | Clear averages and peaks
+0x0940 SIGGEN_CONFIG            GS addr=NONE       get=36    set=36     fl= build=None | Signal generator config (SiggenConfig); restarts a running generator
+0x0941 SIGGEN_STATUS            G  addr=NONE       get=16    set=-      fl= build=None | Signal generator status (SiggenStatus)
+0x0942 SIGGEN_CAPS              G  addr=NONE       get=8     set=-      fl= build=None | Signal generator capabilities header (SiggenCapsHeader)
+0x0943 SIGGEN_TYPE_DESC         G  addr=INDEX      get=62    set=-      fl= build=None | Description of one signal type (SiggenTypeDesc)
+0x0948 SIGGEN_START             S  addr=NONE       get=-     set=0      fl= build=None | Start, or restart, with the applied config
+0x0949 SIGGEN_STOP              S  addr=NONE       get=-     set=0      fl= build=None | Fade out, then stop
+0x094A SIGGEN_STOP_NOW          S  addr=NONE       get=-     set=0      fl= build=None | Stop at once, no fade
+## PAGE 0x0A CS rev1 — Control Surfaces
+0x0A10 CAPS                     G  addr=NONE       get=52    set=-      fl= build=None | Capability header and component type table
+0x0A11 NOUN_DESC                G  addr=CS_NOUN    get=12    set=-      fl= build=None | Descriptor of one noun
+0x0A12 STATUS                   G  addr=NONE       get=41    set=-      fl= build=None | Last deferred result, dirty flag, per-slot and IR status
+0x0A13 EXT_STATUS               G  addr=NONE       get=24    set=-      fl= build=None | Group and macro limits, validity and the running macro
+0x0A18 SAVE                     S  addr=NONE       get=-     set=0      fl=DEFERRED,FLASH,RESTART build=None | Persist the whole live configuration
+0x0A19 REVERT                   S  addr=NONE       get=-     set=0      fl=DEFERRED build=None | Discard the live preview and re-apply the stored configuration
+0x0A20 BINDING                  GS addr=CS_SLOT    get=24    set=24     fl=DEFERRED build=None | One binding, live preview
+0x0A21 SLOT_NAME                GS addr=CS_SLOT    get=32    set=1-32   fl=DEFERRED build=None | Slot name, NUL padded; a single NUL clears it
+0x0A22 BINDING_PIN_AVAIL        G  addr=CS_SLOT_TYPE get=80    set=-      fl= build=None | Pins a binding of one type in one slot could take: status, flags, generation, masks, shareable
+0x0A30 IR_CMD                   GS addr=CS_SUB     get=16    set=16     fl=DEFERRED build=None | One IR command, live preview
+0x0A31 IR_LEARN_STATUS          G  addr=NONE       get=8     set=-      fl= build=None | Learn state, protocol and the last learned code
+0x0A32 IR_LEARN_ARM             S  addr=NONE       get=-     set=0      fl= build=None | Arm IR learn on the live receiver
+0x0A33 IR_LEARN_CANCEL          S  addr=NONE       get=-     set=0      fl= build=None | Cancel IR learn
+0x0A40 GROUP                    GS addr=CS_GROUP   get=40    set=40     fl=DEFERRED build=None | One target group, live preview
+0x0A50 MACRO                    G  addr=CS_MACRO   get=132   set=-      fl= build=None | Whole macro: header and every step
+0x0A51 MACRO_HEADER             GS addr=CS_MACRO   get=36    set=36     fl=DEFERRED build=None | Macro name and step count
+0x0A52 MACRO_STEP               GS addr=CS_MACRO_STEP get=12    set=12     fl=DEFERRED build=None | One macro step, address (step << 8) | macro
+0x0A58 MACRO_FIRE               S  addr=CS_MACRO   get=-     set=0      fl=DEFERRED build=None | Run a macro; an empty macro is a no-op
+0x0A59 MACRO_CANCEL             S  addr=NONE       get=-     set=0      fl= build=None | Stop the running macro
+0x0A60 AUX_STATE                GS addr=CS_SLOT    get=1     set=1      fl= build=None | Aux output on or off
+0x0A61 AUX_LEVEL                GS addr=CS_SLOT    get=2     set=2      fl= build=None | Aux PWM level, 8.8 percent, clamped to 100
+0x0A62 AUX_ALL                  G  addr=NONE       get=48    set=-      fl= build=None | 16 state bytes then 16 levels; non-aux slots read zero
+0x0A70 DISPLAY_CONFIG           GS addr=NONE       get=12    set=12     fl=DEFERRED build=None | Display mode, timing, brightness, flags and text scroll step
+0x0A71 DISPLAY_CAPS             G  addr=NONE       get=4     set=-      fl= build=None | Display page count and model count
+0x0A72 DISPLAY_PAGE             GS addr=CS_PAGE    get=4     set=4      fl=DEFERRED build=None | One display page; all zero is empty
+0x0A73 DISPLAY_STATUS           G  addr=NONE       get=8     set=-      fl= build=None | Link state, shown page, live model and I2C NAK count
+## PAGE 0x0B XPORT rev1 — UART and I2C control transports
+0x0B10 UART_CONFIG              GS addr=NONE       get=8     set=8      fl=SET_USB_ONLY,DEFERRED,FLASH,RESTART build=None | Stored UART control config; the apply result is in STATUS
+0x0B11 I2C_CONFIG               GS addr=NONE       get=8     set=8      fl=SET_USB_ONLY,DEFERRED,FLASH,RESTART build=None | Stored I2C target control config; the apply result is in STATUS
+0x0B12 STATUS                   G  addr=NONE       get=8     set=-      fl= build=None | Last apply result and live state of each control transport
+0x0B13 UART_PIN_AVAIL           G  addr=NONE       get=72    set=-      fl= build=None | UART TX and RX pins by instance: status, flags, generation, valid and free masks
+0x0B14 I2C_PIN_AVAIL            G  addr=NONE       get=72    set=-      fl= build=None | I2C SDA and SCL pins by instance: status, flags, generation, valid and free masks
+## PAGE 0x0C CLOCK rev1 — I2S clock pins and modes, MCK
+0x0C10 I2S_BCK_PIN              GS addr=ROLE       get=1     set=1      fl=DEFERRED,RESTART build=None | BCK GPIO of role 0 master or unified, 1 slave (LRCLK is BCK + 1); 0xFF restores the default
+0x0C11 I2S_CLOCK_PIN_MODE       GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=None | 0 one clock pair for both modes, 1 a separate slave pair
+0x0C12 I2S_CLOCK_MODE           GS addr=NONE       get=1     set=1      fl=DEFERRED,RESTART build=None | I2S clock mode, 0 master or 1 slave
+0x0C13 I2S_SLAVE_STATUS         G  addr=NONE       get=16    set=-      fl= build=None | I2S slave clock lock state and measured rate
+0x0C14 I2S_BCK_PIN_AVAIL        G  addr=ROLE       get=24    set=-      fl= build=None | BCK pins one clock pair could take (LRCLK is BCK + 1): status, flags, generation, valid and free masks
+0x0C20 MCK_ENABLE               GS addr=NONE       get=1     set=1      fl= build=None | MCK output enable
+0x0C21 MCK_PIN                  GS addr=NONE       get=1     set=1      fl= build=None | MCK GPIO, a clk_gpout pin; 0xFF restores the default
+0x0C22 MCK_MULTIPLIER           GS addr=NONE       get=1     set=1      fl= build=None | MCK multiplier, 0 for 128x or 1 for 256x
+0x0C23 MCK_PIN_AVAIL            G  addr=NONE       get=24    set=-      fl= build=None | Pins MCK could take: status, flags, generation, valid and free masks
+## PAGE 0x0D RADIO rev1 — Wireless radio status, Wi-Fi join and settings, Bluetooth status
+0x0D10 STATUS                   G  addr=NONE       get=32    set=-      fl= build=DSPI_RADIO | u8 state, error, failing step, step; u32 boot ms; u16 chip id; u8 rev, flags; u8[6] MAC; u16 boots, ups, failu
+0x0D11 FW_VERSION               G  addr=NONE       get=80    set=-      fl= build=DSPI_RADIO | Radio firmware 'ver' string, NUL padded
+0x0D12 BUS_STATS                G  addr=NONE       get=52    set=-      fl= build=DSPI_RADIO | u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, 
+0x0D13 RESTART                  S  addr=NONE       get=-     set=0      fl=USB_ONLY,RESTART build=DSPI_RADIO | Power-cycle the radio and boot it again
+0x0D14 PRESENCE                 G  addr=NONE       get=8     set=-      fl= build=DSPI_RADIO | u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed 
+0x0D20 WIFI_SSID                GS addr=NONE       get=33    set=1-32   fl=SET_USB_ONLY build=DSPI_RADIO | GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT
+0x0D21 WIFI_PASSPHRASE          S  addr=INDEX      get=-     set=1-32   fl=USB_ONLY build=DSPI_RADIO | SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits be
+0x0D22 WIFI_COUNTRY             GS addr=NONE       get=6     set=2      fl=DEFERRED,FLASH,RESTART build=DSPI_RADIO | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two l
+0x0D23 WIFI_COMMIT              S  addr=NONE       get=-     set=1      fl=SET_USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO | SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join
+0x0D24 WIFI_FORGET              S  addr=NONE       get=-     set=1      fl=SET_USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO | SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing 
+0x0D25 WIFI_STATUS              G  addr=NONE       get=40    set=-      fl= build=DSPI_RADIO | u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth fail
+0x0D26 WIFI_ENABLE              GS addr=NONE       get=1     set=1      fl=DEFERRED,FLASH build=DSPI_RADIO | u8 0 or 1: join the stored network
+0x0D27 WIFI_SCAN                GS addr=NONE       get=16    set=1-33   fl= build=DSPI_RADIO | GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 di
+0x0D28 WIFI_SCAN_RESULTS        G  addr=INDEX      get=var   set=-      fl= build=DSPI_RADIO | wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], B
+0x0D30 NET_STATUS               G  addr=NONE       get=68    set=-      fl= build=DSPI_RADIO | u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 l
+0x0D31 MDNS_STATUS              G  addr=NONE       get=56    set=-      fl= build=DSPI_RADIO | u8 state (0 off, 1 joining group, 2 probing, 3 announcing, 4 on, 5 goodbye), flags (1 UDP control on, 2 groups
+0x0D40 CTRL_CONFIG              GS addr=NONE       get=8     set=4      fl=SET_USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO | GET u8 stored enable bits (1 UDP, 2 BLE, 4 open mode: no token check), flags (1 token provisioned, 2 write que
+0x0D41 CTRL_TOKEN               S  addr=NONE       get=-     set=8      fl=USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO | SET only: the 8-byte wireless control token; all zero removes it. Never readable
+0x0D42 CTRL_STATUS              G  addr=NONE       get=40    set=-      fl= build=DSPI_RADIO | u8 flags (1 UDP on, 2 token provisioned, 4 peer registered, 8 address bound), wire version; u16 port; u8[4] pe
+0x0D43 AIRPLAY_CONFIG           GS addr=NONE       get=4     set=1      fl=SET_USB_ONLY,DEFERRED,FLASH build=defined(DSPI_RADIO_AIRPLAY) | GET u8 stored enable (0 or 1), flags (1 write queued, 2 receiver on), queued enable, 0. SET u8 0 or 1: store t
+0x0D44 AIRPLAY_STATUS           G  addr=NONE       get=92    set=-      fl= build=defined(DSPI_RADIO_AIRPLAY) | u8 flags (1 on, 2 working memory leased, 4 large-frame buffer lent, 8 session key ready, 16 advertised, 32 on 
+0x0D45 AIRPLAY_STREAM           GS addr=INDEX      get=240   set=1-3    fl= build=defined(DSPI_RADIO_AIRPLAY) | GET wValue 0 this session, 1 every session: u8 flags (1 leased, 2 ring on, 4 playing, 8 timeline locked, 16 ke
+0x0D46 CTRL_HOLDER              G  addr=NONE       get=56    set=-      fl= build=DSPI_RADIO | u8 flags (1 held, 2 open mode live, 4 holder anonymous, 8 control-taken notice owed), 0; u16 holder ms left; u
+0x0D47 TELEMETRY                GS addr=NONE       get=24    set=10     fl= build=DSPI_RADIO | SET (UDP holder only, else VC_ERR_BLOCKED): u16 interval ms (0 ends it, else clamped to 33 to 5000), u16 secti
+0x0D50 BT_STATUS                G  addr=NONE       get=92    set=-      fl= build=DSPI_RADIO | u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, ma
+0x0D54 BT_AUDIO_STATUS          G  addr=NONE       get=256   set=-      fl= build=DSPI_RADIO | u8 flags (1 on, 2 host running, 4 controller ready, 8 phone connected, 16 link encrypted, 32 streaming, 64 on 
+0x0D55 BT_CONFIG                GS addr=NONE       get=4     set=1      fl=SET_USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO | GET u8 stored config (1 audio sink on, 2 discoverable, 4 connectable, 8 auto switch: reachable whatever the in
+0x0D56 BT_REMOTE                GS addr=NONE       get=8     set=1      fl= build=DSPI_RADIO | SET u8 action, a press and release sent to the phone (1 play, 2 pause, 3 stop, 4 next track, 5 previous track,
+0x0D57 BT_NOW_PLAYING           G  addr=NONE       get=172   set=-      fl= build=DSPI_RADIO | u8 flags (1 AVRCP channel open, 2 the phone is registered for track changes, 4 for play status changes, 8 it r
+## PAGE 0xF0 DIAG rev1 — Bench and diagnostic commands with no stability promise
+0xF010 CLOCK_DIAG               G  addr=NONE       get=var   set=-      fl= build=DSPI_CLOCK_DIAG | Latest 1 Hz ClockDiagPacket snapshot
+0xF020 LOOPBACK_STATS           G  addr=NONE       get=8     set=-      fl= build=DSPI_LOOPBACK | Loopback capture overflow and underrun frame counts
+0xF030 LOOP_PROF_SECTION        G  addr=INDEX      get=4     set=-      fl= build=DSPI_LOOP_PROF | Worst time of main-loop section wValue (LOOP_PROF_SECTION_LIST)
+0xF031 LOOP_PROF_JOB            G  addr=INDEX      get=4     set=-      fl= build=DSPI_LOOP_PROF | Worst step of background job wValue (BG_JOB_LIST)
+0xF032 LOOP_PROF_COMMAND        G  addr=PAGE_CMD   get=4     set=-      fl= build=DSPI_LOOP_PROF | Worst handler time of paged command wValue, GET and SET together
+0xF033 LOOP_PROF_BG_PACE        GS addr=NONE       get=2     set=2      fl= build=DSPI_LOOP_PROF | Background pacing n: above 1, one unit per step on one pass in n; 0 sets 1
+0xF034 LOOP_PROF_RESET          S  addr=NONE       get=-     set=0      fl= build=DSPI_LOOP_PROF | Zero every section, job and command worst time
+0xF040 EQ_PROF                  G  addr=NONE       get=48    set=-      fl= build=DSPI_EQ_PROF | Per core: u64 cycles, u32 calls, u32 samples, u32 min call cycles, u32 its samples
+0xF041 EQ_PROF_RESET_MIN        S  addr=NONE       get=-     set=0      fl= build=DSPI_EQ_PROF | Restart the per-call minimum on both cores
+0xF050 WIRECAP_ARM              S  addr=NONE       get=-     set=10     fl= build=DSPI_WIRECAP | Start a one-shot pin capture: u8 base, u8 count, u16 div int, u8 div frac, u8 0, u32 bytes (0 aborts)
+0xF051 WIRECAP_STATUS           G  addr=NONE       get=32    set=-      fl= build=DSPI_WIRECAP | Capture state, RXSTALL flag, pins, clk_sys Hz, divider, PIO, bytes, buffer size, sequence
+0xF052 WIRECAP_READ             G  addr=INDEX      get=var   set=-      fl= build=DSPI_WIRECAP | Captured bytes, 256-byte chunk wValue
+0xF053 WIRECAP_CLKGEN           GS addr=NONE       get=24    set=5      fl= build=DSPI_WIRECAP | I2S clock generator on GPIO 24/25: SET u8 enable, u32 rate; GET status
+0xF054 WIRECAP_CLKGEN_GLITCH    S  addr=NONE       get=-     set=2      fl= build=DSPI_WIRECAP | Inject one clock glitch: u8 kind (1 runt, 2 missing BCK, 3 LRCLK early, 4 late), u8 cells
+0xF055 WIRECAP_RATE             S  addr=NONE       get=-     set=4      fl= build=DSPI_WIRECAP | Request an output rate change through the host path, u32 Hz (USB input only)
+0xF060 AC3_BENCH_RUN            S  addr=NONE       get=-     set=5      fl= build=DSPI_AC3_BENCH | Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10)
+0xF061 AC3_BENCH_RESULT         G  addr=NONE       get=48    set=-      fl= build=DSPI_AC3_BENCH | Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings
+0xF062 DTS_PROF                 G  addr=INDEX      get=40    set=-      fl= build=DSPI_AC3_BENCH | Stage wValue, +0x100 for the bench copy: u64 cycles, u32 calls, units, min, max, u64 handler cycles, u32 XIP a
+0xF063 DTS_PROF_INFO            G  addr=INDEX      get=64    set=-      fl= build=DSPI_AC3_BENCH | wValue 0 live, 1 bench copy: u32 stages, clk_sys Hz, XIP acc/hit x3, meter us, u64 bench cycles, u32 frames, m
+0xF064 DTS_PROF_RESET           S  addr=NONE       get=-     set=0      fl= build=DSPI_AC3_BENCH | Zero the live DTS stage totals
+0xF065 DTS_PROF_IRQ             G  addr=INDEX      get=8     set=-      fl= build=DSPI_AC3_BENCH | Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows
+0xF070 RADIO_BUS_PAUSE          GS addr=NONE       get=28    set=3      fl= build=DSPI_RADIO_BENCH | SET u8 fn (1 F1, 2 F2), u16 hold ms: one stalled read across passes. GET u8 state, fn, u16 ms, u32 runs, misma
+0xF071 RADIO_UPLOAD_VERIFY      GS addr=NONE       get=20    set=0      fl=USB_ONLY,RESTART build=DSPI_RADIO_BENCH | SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mis
+0xF072 BT_SNOOP_READ            G  addr=OFFSET     get=var   set=-      fl= build=DSPI_RADIO_BENCH | HCI capture since the last radio restart from byte offset wValue: u16 bytes logged, records dropped, then up t
+0xF074 USB_HEALTH               G  addr=NONE       get=52    set=-      fl= build=DSPI_RADIO_BENCH | u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last S
+0xF075 RADIO_CTRL_ENABLE        GS addr=NONE       get=1     set=1      fl=USB_ONLY,DEFERRED,FLASH build=DSPI_RADIO_BENCH | u8 stored wireless control enable bits (RADIO_CTRL_*), kept by factory reset; SET queues a write
+0xF076 RADIO_POLL_PEAKS         GS addr=NONE       get=60    set=0      fl= build=DSPI_RADIO_BENCH | u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (ser
+0xF077 RADIO_NET_RENEW          S  addr=NONE       get=-     set=1      fl=USB_ONLY build=DSPI_RADIO_BENCH | SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease
+0xF078 RADIO_TCP_STATUS         G  addr=NONE       get=44    set=-      fl= build=DSPI_RADIO_BENCH | u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window,
+0xF079 RADIO_BIG_STATUS         GS addr=NONE       get=44    set=1-5    fl= build=DSPI_RADIO_BENCH | GET u32 datagrams, payload bytes, sum of payload bytes as little-endian u32 words, sequence numbers missed, ou
+0xF07A RADIO_RSA_BENCH          GS addr=NONE       get=40    set=1      fl= build=defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY) | SET u8 op (1 RSA sign, 2 RSA-OAEP unwrap, 3 AES-CBC over 32 x 1,408 B) starts it as a background job (steps ca
+0xF07B RADIO_PATH_PROF          GS addr=NONE       get=56    set=1-2    fl= build=DSPI_RADIO_BENCH | GET u32 large frames; u16 last and worst us for the checks and checksums, the datagram hook, the whole frame; 
+0xF07C RADIO_SBC_BENCH          GS addr=NONE       get=32    set=1      fl= build=DSPI_RADIO_BENCH | SET u8 passes over the 24 bench frames (0 means 1) starts the decode as a background job, one SBC block per un
+0xF07D USB_EP0_STATE            G  addr=NONE       get=32    set=-      fl= build=DSPI_RADIO_BENCH | u32 SETUPs the USB IRQ saw (queued or not), SETUPs queued, EP0 STALLs armed, SIE_STATUS, INTE; u16 EP0 IN, OUT
+0xF07E BT_INJECT                GS addr=NONE       get=16    set=6      fl= build=DSPI_RADIO_BENCH | SET u8 mode (0 stop: the queue plays out as after a suspend; 1 start at 44.1 kHz; 2 start at 48 kHz; 3 and 4 t
+0xF07F BT_PROF                  GS addr=INDEX      get=256   set=0      fl= build=DSPI_BT_PROF | GET wValue first bucket: u32 us since the last clear, main-loop passes since it, clk_sys Hz; u8 buckets (41), 
+0xF080 BT_HEADROOM              GS addr=INDEX      get=256   set=0      fl= build=DSPI_RADIO_BENCH | Both pages start u8 flags (1 Bluetooth selected, 2 running, 4 settled: windows count, 8 reference taken), bins
+0xF081 RADIO_SBC_PROF           G  addr=INDEX      get=92    set=-      fl= build=DSPI_SBC_PROF | wValue 0 Q31 frames, 1 PCM16 frames. u8 stages (6), wValue, u16 0; u32 clk_sys Hz, frames, fastest frame cycle
+307

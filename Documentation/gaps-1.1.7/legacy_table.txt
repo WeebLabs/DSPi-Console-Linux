@@ -1,0 +1,246 @@
+0x03 OUTPUT_LATENCY                     W+R  OUT OUTPUT.LATENCY(0x0420) | IN split(old>>0&0xFFFF){0:OUTPUT.LATENCY_STATUS(0x0421) wV=0; 1:OUTPUT.LATENCY_OPTIONS(0x0422) wV=0} 
+0x04 SET_CS_AUX_STATE                   W    OUT CS.AUX_STATE(0x0A60) wV=old&0xFF | IN - 
+0x05 GET_CS_AUX_STATE                   R    OUT - | IN split(old>>0&0xFFFF){65535:CS.AUX_ALL(0x0A62) wV=0; else:CS.AUX_STATE(0x0A60)} 
+0x06 SET_CS_AUX_LEVEL                   W    OUT CS.AUX_LEVEL(0x0A61) wV=old&0xFF | IN - 
+0x07 GET_CS_AUX_LEVEL                   R    OUT - | IN CS.AUX_LEVEL(0x0A61) 
+0x08 RTA_SET_CONFIG                     W    OUT MEAS.RTA_CONFIG(0x0920) | IN - note="1.1.6 STALLed a rejected config, so this rejection is not swallowed"
+0x09 RTA_GET_CONFIG                     R    OUT - | IN MEAS.RTA_CONFIG(0x0920) 
+0x0A RTA_GET_CAPS                       R    OUT - | IN split(old>>0&0xFFFF){0:MEAS.RTA_CAPS(0x0921) wV=0; else:MEAS.RTA_BAND_CENTRES(0x0922) wV=old} 
+0x0B RTA_GET_BANDS                      R    OUT - | IN MEAS.RTA_BANDS(0x0923) 
+0x0C RTA_GET_BINS                       R    OUT - | IN MEAS.RTA_BINS(0x0924) 
+0x0D RTA_GET_STATUS                     R    OUT - | IN MEAS.RTA_STATUS(0x0925) 
+0x0E RTA_CONTROL                        WR   OUT - | IN split(old>>0&0xFF){0:act_addr:{"target": "MEAS.RTA_STOP(0x0929)", "status": "ack1", "addr": {"const": 0}}; 1:act_addr:{"target": "MEAS.RTA_START(0x0928)", "status": "ack1", "addr": {"const": 0}}; 2:act_addr:{"target": "MEAS.RTA_RESET(0x092A)", "status": "ack1", "addr": {"const": 0}}} 
+0x0F RTA_GET_BANDS_ALL                  R    OUT - | IN MEAS.RTA_BANDS_ALL(0x0926) 
+0x10 SET_SUBHARM                        W    OUT FX.SUBHARM_ENABLE(0x0820) | IN - 
+0x11 GET_SUBHARM                        R    OUT - | IN FX.SUBHARM_ENABLE(0x0820) 
+0x12 SET_SUBHARM_LOW                    W    OUT FX.SUBHARM_LOW(0x0821) | IN - 
+0x13 GET_SUBHARM_LOW                    R    OUT - | IN FX.SUBHARM_LOW(0x0821) 
+0x14 SET_SUBHARM_HIGH                   W    OUT FX.SUBHARM_HIGH(0x0822) | IN - 
+0x15 GET_SUBHARM_HIGH                   R    OUT - | IN FX.SUBHARM_HIGH(0x0822) 
+0x16 SET_SUBHARM_BOOST                  W    OUT FX.SUBHARM_BOOST(0x0824) | IN - 
+0x17 GET_SUBHARM_BOOST                  R    OUT - | IN FX.SUBHARM_BOOST(0x0824) 
+0x18 SET_SUBHARM_MASK                   W    OUT FX.SUBHARM_MASK(0x0825) | IN - 
+0x19 GET_SUBHARM_MASK                   R    OUT - | IN FX.SUBHARM_MASK(0x0825) 
+0x1A GET_SUBHARM_HEADROOM               R    OUT - | IN FX.SUBHARM_HEADROOM(0x082E) 
+0x1B SET_SUBHARM_TOP                    W    OUT FX.SUBHARM_TOP(0x0823) | IN - 
+0x1C GET_SUBHARM_TOP                    R    OUT - | IN FX.SUBHARM_TOP(0x0823) 
+0x1D SET_SUBHARM_SELECT                 W    OUT FX.SUBHARM_SELECT(0x0826) | IN - 
+0x1E GET_SUBHARM_SELECT                 R    OUT - | IN FX.SUBHARM_SELECT(0x0826) 
+0x1F GET_SUBHARM_METER                  R    OUT - | IN FX.SUBHARM_METER(0x082F) 
+0x20 SET_CS_GROUP                       W    OUT CS.GROUP(0x0A40) | IN - 
+0x21 GET_CS_GROUP                       R    OUT - | IN CS.GROUP(0x0A40) 
+0x22 SET_CS_MACRO                       W    OUT CS.MACRO_HEADER(0x0A51) | IN - 
+0x23 GET_CS_MACRO                       R    OUT - | IN CS.MACRO(0x0A50) 
+0x24 SET_CS_MACRO_STEP                  W    OUT CS.MACRO_STEP(0x0A52) | IN - 
+0x25 CS_MACRO_FIRE                      WR   OUT - | IN split(old>>0&0xFFFF){65535:act_addr:{"target": "CS.MACRO_CANCEL(0x0A59)", "status": "ack1", "addr": {"const": 0}}; else:act_addr:{"target": "CS.MACRO_FIRE(0x0A58)", "status": "ack1"}} 
+0x26 GET_CS_EXT_STATUS                  R    OUT - | IN CS.EXT_STATUS(0x0A13) wV=0 
+0x27 SET_CS_DISPLAY_CFG                 W    OUT CS.DISPLAY_CONFIG(0x0A70) wV=0 | IN - 
+0x28 GET_CS_DISPLAY_CFG                 R    OUT - | IN custom:{"fn": "cs_display_cfg", "uses": ["CS.DISPLAY_CAPS(0x0A71):G", "CS.DISPLAY_CONFIG(0x0A70):G"]} 
+0x29 SET_CS_DISPLAY_PAGE                W    OUT CS.DISPLAY_PAGE(0x0A72) | IN - 
+0x2A GET_CS_DISPLAY_PAGE                R    OUT - | IN CS.DISPLAY_PAGE(0x0A72) 
+0x2B GET_CS_DISPLAY_STATUS              R    OUT - | IN CS.DISPLAY_STATUS(0x0A73) wV=0 
+0x2C SET_SUBHARM_SOLO                   W    OUT FX.SUBHARM_SOLO(0x082B) | IN - 
+0x2D GET_SUBHARM_SOLO                   R    OUT - | IN FX.SUBHARM_SOLO(0x082B) 
+0x2E SET_SUBHARM_LINK                   W    OUT FX.SUBHARM_LINK(0x082A) | IN - 
+0x2F GET_SUBHARM_LINK                   R    OUT - | IN FX.SUBHARM_LINK(0x082A) 
+0x30 SET_PSYBASS                        W    OUT FX.PSYBASS_ENABLE(0x0840) | IN - 
+0x31 GET_PSYBASS                        R    OUT - | IN FX.PSYBASS_ENABLE(0x0840) 
+0x32 SET_PSYBASS_CUTOFF                 W    OUT FX.PSYBASS_CUTOFF(0x0841) | IN - 
+0x33 GET_PSYBASS_CUTOFF                 R    OUT - | IN FX.PSYBASS_CUTOFF(0x0841) 
+0x34 SET_PSYBASS_HARMONICS              W    OUT FX.PSYBASS_HARMONICS(0x0842) | IN - 
+0x35 GET_PSYBASS_HARMONICS              R    OUT - | IN FX.PSYBASS_HARMONICS(0x0842) 
+0x36 SET_PSYBASS_DRIVE                  W    OUT FX.PSYBASS_DRIVE(0x0843) | IN - 
+0x37 GET_PSYBASS_DRIVE                  R    OUT - | IN FX.PSYBASS_DRIVE(0x0843) 
+0x38 SET_PSYBASS_CHARACTER              W    OUT FX.PSYBASS_CHARACTER(0x0844) | IN - 
+0x39 GET_PSYBASS_CHARACTER              R    OUT - | IN FX.PSYBASS_CHARACTER(0x0844) 
+0x3A SET_PSYBASS_ORIGINAL               W    OUT FX.PSYBASS_ORIGINAL(0x0845) | IN - 
+0x3B GET_PSYBASS_ORIGINAL               R    OUT - | IN FX.PSYBASS_ORIGINAL(0x0845) 
+0x3C SET_PSYBASS_MASK                   W    OUT FX.PSYBASS_MASK(0x0846) | IN - 
+0x3D GET_PSYBASS_MASK                   R    OUT - | IN FX.PSYBASS_MASK(0x0846) 
+0x3E SET_TUBE_PARAM                     W    OUT split(old>>0&0xFF){0:FX.TUBE_ENABLE(0x0860) wV=0; 1:FX.TUBE_OUTPUT_MASK(0x0861) wV=0; 2:FX.TUBE_TYPE(0x0862) wV=0; 3:FX.TUBE_DRIVE(0x0863) wV=0; 4:FX.TUBE_BIAS(0x0864) wV=0; 5:FX.TUBE_ASYM(0x0865) wV=0; 6:FX.TUBE_HARDNESS(0x0866) wV=0; 7:FX.TUBE_SAG(0x0867) wV=0; 8:FX.TUBE_RECTIFIER(0x0868) wV=0; 9:FX.TUBE_XFMR_ENABLE(0x0869) wV=0; 10:FX.TUBE_XFMR_DAMPING(0x086A) wV=0; 11:FX.TUBE_XFMR_RES(0x086B) wV=0; 12:FX.TUBE_MIX(0x086C) wV=0; 13:FX.TUBE_TRIM(0x086D) wV=0} | IN - 
+0x3F GET_TUBE_PARAM                     R    OUT - | IN split(old>>0&0xFF){0:FX.TUBE_ENABLE(0x0860) wV=0; 1:FX.TUBE_OUTPUT_MASK(0x0861) wV=0; 2:FX.TUBE_TYPE(0x0862) wV=0; 3:FX.TUBE_DRIVE(0x0863) wV=0; 4:FX.TUBE_BIAS(0x0864) wV=0; 5:FX.TUBE_ASYM(0x0865) wV=0; 6:FX.TUBE_HARDNESS(0x0866) wV=0; 7:FX.TUBE_SAG(0x0867) wV=0; 8:FX.TUBE_RECTIFIER(0x0868) wV=0; 9:FX.TUBE_XFMR_ENABLE(0x0869) wV=0; 10:FX.TUBE_XFMR_DAMPING(0x086A) wV=0; 11:FX.TUBE_XFMR_RES(0x086B) wV=0; 12:FX.TUBE_MIX(0x086C) wV=0; 13:FX.TUBE_TRIM(0x086D) wV=0} 
+0x42 SET_EQ_PARAM                       W    OUT custom:{"fn": "set_eq_param", "uses": ["FILTER.BAND(0x0610):G", "FILTER.BAND(0x0610):S"]} | IN - 
+0x43 GET_EQ_PARAM                       R    OUT - | IN custom:{"fn": "get_eq_param", "uses": ["FILTER.BAND(0x0610):G"]} 
+0x44 SET_PREAMP                         W    OUT custom:{"fn": "set_preamp_legacy", "uses": ["SYS.PLATFORM(0x0120):G", "ROUTE.PREAMP(0x0540):S"], "retired": true} | IN - 
+0x45 GET_PREAMP                         R    OUT - | IN ROUTE.PREAMP(0x0540) wV=0 
+0x46 SET_BYPASS                         W    OUT FILTER.EQ_BYPASS(0x0612) | IN - 
+0x47 GET_BYPASS                         R    OUT - | IN FILTER.EQ_BYPASS(0x0612) 
+0x48 SET_DELAY                          W    OUT ROUTE.CHANNEL_DELAY(0x0530) | IN - 
+0x49 GET_DELAY                          R    OUT - | IN ROUTE.CHANNEL_DELAY(0x0530) 
+0x4A UPMIX_SET_CONFIG                   W    OUT FX.UPMIX_CONFIG(0x0880) wV=0 | IN - note="1.1.6 STALLed a wrong length (and every request on RP2040), so this rejection is not swallowed"
+0x4B UPMIX_GET_CONFIG                   R    OUT - | IN FX.UPMIX_CONFIG(0x0880) wV=0 
+0x4C UPMIX_SET_PARAM                    W    OUT split(old>>0&0xFFFF){0:FX.UPMIX_ENABLE(0x0890) wV=0; 1:FX.UPMIX_CENTER_MODE(0x0891) wV=0; 2:FX.UPMIX_SURROUND_MODE(0x0892) wV=0; 3:FX.UPMIX_STRENGTH(0x0893) wV=0; 4:FX.UPMIX_CENTER_WIDTH(0x0894) wV=0; 5:FX.UPMIX_THRESHOLD(0x0895) wV=0; 6:FX.UPMIX_ATTACK(0x0896) wV=0; 7:FX.UPMIX_RELEASE(0x0897) wV=0; 8:FX.UPMIX_DET_HPF(0x0898) wV=0; 9:FX.UPMIX_SUR_DELAY(0x0899) wV=0; 10:FX.UPMIX_SUR_HPF(0x089A) wV=0; 11:FX.UPMIX_SUR_LPF(0x089B) wV=0; 12:FX.UPMIX_DECORR(0x089C) wV=0; 13:FX.UPMIX_PRESENCE(0x089D) wV=0} | IN - note="1.1.6 STALLed a short payload, an unknown index and every request on RP2040, so paged refusals are not swallowed"
+0x4D UPMIX_GET_PARAM                    R    OUT - | IN split(old>>0&0xFFFF){0:FX.UPMIX_ENABLE(0x0890) wV=0; 1:FX.UPMIX_CENTER_MODE(0x0891) wV=0; 2:FX.UPMIX_SURROUND_MODE(0x0892) wV=0; 3:FX.UPMIX_STRENGTH(0x0893) wV=0; 4:FX.UPMIX_CENTER_WIDTH(0x0894) wV=0; 5:FX.UPMIX_THRESHOLD(0x0895) wV=0; 6:FX.UPMIX_ATTACK(0x0896) wV=0; 7:FX.UPMIX_RELEASE(0x0897) wV=0; 8:FX.UPMIX_DET_HPF(0x0898) wV=0; 9:FX.UPMIX_SUR_DELAY(0x0899) wV=0; 10:FX.UPMIX_SUR_HPF(0x089A) wV=0; 11:FX.UPMIX_SUR_LPF(0x089B) wV=0; 12:FX.UPMIX_DECORR(0x089C) wV=0; 13:FX.UPMIX_PRESENCE(0x089D) wV=0} 
+0x4E UPMIX_GET_STATUS                   R    OUT - | IN FX.UPMIX_STATUS(0x0881) 
+0x50 GET_STATUS                         R    OUT - | IN custom:{"fn": "get_status", "uses": ["MEAS.LEVELS(0x0910):G", "SYS.SYSTEM_STATUS(0x0140):G", "SYS.SPDIF_TX_STATS(0x0145):G", "SYS.USB_AUDIO_STATUS(0x0141):G", "SYS.PIPELINE_STATS(0x0143):G", "INPUT.STATUS(0x0311):G", "DIAG.LOOPBACK_STATS(0xF020):G"], "fields": {" 
+0x51 SAVE_PARAMS                        WR   OUT - | IN custom:{"fn": "save_params", "uses": ["STORE.PRESET_ACTIVE(0x0214):G", "STORE.PRESET_SAVE(0x0210):S"], "retired": true} 
+0x52 SAVE_OUTPUT_CONFIG                 WR   OUT - | IN act_addr:{"target": "STORE.OUTPUT_CONFIG_SAVE(0x0221)", "status": "preset", "addr": {"const": 0}} 
+0x53 FACTORY_RESET                      WR   OUT - | IN act_addr:{"target": "STORE.FACTORY_RESET(0x0230)", "status": "flash", "addr": {"const": 0}} 
+0x54 SET_INPUT_SOURCE_NAME              W    OUT INPUT.SOURCE_NAME(0x0312) | IN - 
+0x55 GET_INPUT_SOURCE_NAME              R    OUT - | IN INPUT.SOURCE_NAME(0x0312) 
+0x56 SET_DEVICE_NAME                    W    OUT SYS.DEVICE_NAME(0x0124) | IN - 
+0x57 GET_DEVICE_NAME                    R    OUT - | IN SYS.DEVICE_NAME(0x0124) 
+0x58 SET_LOUDNESS                       W    OUT DYN.LOUDNESS_ENABLE(0x0730) | IN - 
+0x59 GET_LOUDNESS                       R    OUT - | IN DYN.LOUDNESS_ENABLE(0x0730) 
+0x5A SET_LOUDNESS_REF                   W    OUT DYN.LOUDNESS_REF(0x0731) | IN - 
+0x5B GET_LOUDNESS_REF                   R    OUT - | IN DYN.LOUDNESS_REF(0x0731) 
+0x5C SET_LOUDNESS_INTENSITY             W    OUT DYN.LOUDNESS_INTENSITY(0x0732) | IN - 
+0x5D GET_LOUDNESS_INTENSITY             R    OUT - | IN DYN.LOUDNESS_INTENSITY(0x0732) 
+0x5E SET_CROSSFEED                      W    OUT FX.CROSSFEED_ENABLE(0x0810) | IN - 
+0x5F GET_CROSSFEED                      R    OUT - | IN FX.CROSSFEED_ENABLE(0x0810) 
+0x60 SET_CROSSFEED_PRESET               W    OUT FX.CROSSFEED_PRESET(0x0811) | IN - 
+0x61 GET_CROSSFEED_PRESET               R    OUT - | IN FX.CROSSFEED_PRESET(0x0811) 
+0x62 SET_CROSSFEED_FREQ                 W    OUT FX.CROSSFEED_FREQ(0x0812) | IN - 
+0x63 GET_CROSSFEED_FREQ                 R    OUT - | IN FX.CROSSFEED_FREQ(0x0812) 
+0x64 SET_CROSSFEED_FEED                 W    OUT FX.CROSSFEED_FEED(0x0813) | IN - 
+0x65 GET_CROSSFEED_FEED                 R    OUT - | IN FX.CROSSFEED_FEED(0x0813) 
+0x66 SET_CROSSFEED_ITD                  W    OUT FX.CROSSFEED_ITD(0x0814) | IN - 
+0x67 GET_CROSSFEED_ITD                  R    OUT - | IN FX.CROSSFEED_ITD(0x0814) 
+0x68 SET_ADAT_INPUT_ENABLE              WR   OUT - | IN act_value:{"target": "INPUT.ADAT_RX_ENABLE(0x0340)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin", "status_overrides": {"VC_ERR_STATE": 2}} 
+0x69 GET_ADAT_INPUT_ENABLE              R    OUT - | IN INPUT.ADAT_RX_ENABLE(0x0340) 
+0x6A SET_ADAT_INPUT_PIN                 WR   OUT - | IN act_value:{"target": "INPUT.ADAT_RX_PIN(0x0341)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin", "status_overrides": {"VC_ERR_STATE": 2}} 
+0x6B GET_ADAT_INPUT_PIN                 R    OUT - | IN INPUT.ADAT_RX_PIN(0x0341) note="RP2040 1.1.6 stored and returned the pin; the boot default 0xFF is the closest fill"
+0x6C SET_ADAT_INPUT_CLOCK_MODE          WR   OUT - | IN act_value:{"target": "INPUT.ADAT_RX_CLOCK_MODE(0x0342)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} note="RP2040 1.1.6 accepted this (0x00) so presets round-trip; an RP2350-only target answers 0x03 there"
+0x6D GET_ADAT_INPUT_CLOCK_MODE          R    OUT - | IN INPUT.ADAT_RX_CLOCK_MODE(0x0342) 
+0x6E GET_ADAT_INPUT_STATUS              R    OUT - | IN INPUT.ADAT_RX_STATUS(0x0343) 
+0x70 SET_MATRIX_ROUTE                   W    OUT custom:{"fn": "set_matrix_route", "uses": ["ROUTE.MATRIX_ROUTE(0x0510):S"]} | IN - 
+0x71 GET_MATRIX_ROUTE                   R    OUT - | IN custom:{"fn": "get_matrix_route", "uses": ["ROUTE.MATRIX_ROUTE(0x0510):G"]} 
+0x72 SET_OUTPUT_ENABLE                  W    OUT ROUTE.OUTPUT_ENABLE(0x0520) | IN - 
+0x73 GET_OUTPUT_ENABLE                  R    OUT - | IN ROUTE.OUTPUT_ENABLE(0x0520) 
+0x74 SET_OUTPUT_GAIN                    W    OUT ROUTE.OUTPUT_GAIN(0x0521) | IN - 
+0x75 GET_OUTPUT_GAIN                    R    OUT - | IN ROUTE.OUTPUT_GAIN(0x0521) 
+0x76 SET_OUTPUT_MUTE                    W    OUT ROUTE.OUTPUT_MUTE(0x0522) | IN - 
+0x77 GET_OUTPUT_MUTE                    R    OUT - | IN ROUTE.OUTPUT_MUTE(0x0522) 
+0x78 SET_OUTPUT_DELAY                   W    OUT ROUTE.OUTPUT_DELAY(0x0523) | IN - 
+0x79 GET_OUTPUT_DELAY                   R    OUT - | IN ROUTE.OUTPUT_DELAY(0x0523) 
+0x7A GET_CORE1_MODE                     R    OUT - | IN SYS.CORE1_MODE(0x0123) 
+0x7B GET_CORE1_CONFLICT                 R    OUT - | IN ROUTE.OUTPUT_ENABLE_CONFLICT(0x0524) note="golden 1.1.6: wValue past the last output answered 0x00, undocumented, so it is not zero-filled"
+0x7C SET_OUTPUT_PIN                     WR   OUT - | IN act_packed:{"target": "OUTPUT.PIN(0x0411)", "addr": {"shift": 0, "mask": 255}, "value": {"shift": 8, "mask": 255}, "encode": "u8", "status": "pin"} 
+0x7D GET_OUTPUT_PIN                     R    OUT - | IN OUTPUT.PIN(0x0411) 
+0x7E GET_SERIAL                         R    OUT - | IN SYS.SERIAL(0x0121) 
+0x7F GET_PLATFORM                       R    OUT - | IN SYS.PLATFORM(0x0120) 
+0x80 GET_BUILD_INFO                     R    OUT - | IN SYS.BUILD_INFO(0x0122) 
+0x81 LIMITER                            W+R  OUT split(old>>0&0xFF){0:DYN.LIMITER_ENABLE(0x0710) wV=(old>>8)&0xFF; 1:DYN.LIMITER_THRESHOLD(0x0711) wV=(old>>8)&0xFF; 2:DYN.LIMITER_RELEASE(0x0712) wV=(old>>8)&0xFF; 3:DYN.LIMITER_LINK_GROUP(0x0713) wV=(old>>8)&0xFF} | IN split(old>>0&0xFF){0:DYN.LIMITER_ENABLE(0x0710) wV=(old>>8)&0xFF; 1:DYN.LIMITER_THRESHOLD(0x0711) wV=(old>>8)&0xFF; 2:DYN.LIMITER_RELEASE(0x0712) wV=(old>>8)&0xFF; 3:DYN.LIMITER_LINK_GROUP(0x0713) wV=(old>>8)&0xFF; 128:DYN.LIMITER_METERS(0x0718) wV=0; 129:DYN.LIMITER_STATUS(0x0719) wV=0} 
+0x82 GET_CLOCK_DIAG                     R    OUT - | IN DIAG.CLOCK_DIAG(0xF010) 
+0x83 CLEAR_CLIPS                        WR   OUT - | IN custom:{"fn": "clear_clips", "uses": ["MEAS.CLIP_FLAGS(0x0911):G", "MEAS.CLIP_CLEAR(0x0912):S"]} 
+0x84 SET_CS_BINDING                     W    OUT CS.BINDING(0x0A20) | IN - 
+0x85 GET_CS_BINDING                     R    OUT - | IN CS.BINDING(0x0A20) 
+0x86 GET_CS_CAPS                        R    OUT - | IN split(old>>0&0xFFFF){65535:CS.CAPS(0x0A10) wV=0; else:CS.NOUN_DESC(0x0A11)} 
+0x87 GET_CS_STATUS                      R    OUT - | IN CS.STATUS(0x0A12) wV=0 
+0x88 SET_I2S_CLOCK_MODE                 W    OUT CLOCK.I2S_CLOCK_MODE(0x0C12) | IN - 
+0x89 GET_I2S_CLOCK_MODE                 R    OUT - | IN CLOCK.I2S_CLOCK_MODE(0x0C12) 
+0x8A GET_I2S_SLAVE_STATUS               R    OUT - | IN CLOCK.I2S_SLAVE_STATUS(0x0C13) 
+0x8B SET_CS_NAME                        W    OUT CS.SLOT_NAME(0x0A21) | IN - 
+0x8C GET_CS_NAME                        R    OUT - | IN CS.SLOT_NAME(0x0A21) wV=old&0xFF 
+0x8D SET_CS_IR_CMD                      W    OUT CS.IR_CMD(0x0A30) | IN - 
+0x8E GET_CS_IR_CMD                      R    OUT - | IN CS.IR_CMD(0x0A30) 
+0x8F CS_IR_LEARN                        WR   OUT - | IN split(old>>0&0xFFFF){0:act_addr:{"target": "CS.IR_LEARN_CANCEL(0x0A33)", "status": "ack1", "addr": {"const": 0}}; 1:act_addr:{"target": "CS.IR_LEARN_ARM(0x0A32)", "status": "ack1", "addr": {"const": 0}}; 2:CS.IR_LEARN_STATUS(0x0A31) wV=0} 
+0x90 PRESET_SAVE                        WR   OUT - | IN act_addr:{"target": "STORE.PRESET_SAVE(0x0210)", "status": "preset", "addr": {"shift": 0, "mask": 255}} 
+0x91 PRESET_LOAD                        WR   OUT - | IN act_addr:{"target": "STORE.PRESET_LOAD(0x0211)", "status": "preset", "addr": {"shift": 0, "mask": 255}} 
+0x92 PRESET_DELETE                      WR   OUT - | IN act_addr:{"target": "STORE.PRESET_DELETE(0x0212)", "status": "preset", "addr": {"shift": 0, "mask": 255}} 
+0x93 PRESET_GET_NAME                    R    OUT - | IN STORE.PRESET_NAME(0x0213) wV=old&0xFF 
+0x94 PRESET_SET_NAME                    W    OUT STORE.PRESET_NAME(0x0213) | IN - 
+0x95 PRESET_GET_DIR                     R    OUT - | IN STORE.DIRECTORY(0x0215) 
+0x96 PRESET_SET_STARTUP                 W    OUT STORE.STARTUP(0x0216) | IN - 
+0x97 PRESET_GET_STARTUP                 R    OUT - | IN custom:{"fn": "preset_get_startup", "uses": ["STORE.STARTUP(0x0216):G", "STORE.DIRECTORY(0x0215):G"]} 
+0x98 SET_OUTPUT_CONFIG_MODE             W    OUT STORE.OUTPUT_CONFIG_MODE(0x0220) | IN - 
+0x99 GET_OUTPUT_CONFIG_MODE             R    OUT - | IN STORE.OUTPUT_CONFIG_MODE(0x0220) 
+0x9A PRESET_GET_ACTIVE                  R    OUT - | IN STORE.PRESET_ACTIVE(0x0214) 
+0x9B SET_CHANNEL_NAME                   W    OUT ROUTE.CHANNEL_NAME(0x0531) | IN - 
+0x9C GET_CHANNEL_NAME                   R    OUT - | IN ROUTE.CHANNEL_NAME(0x0531) 
+0x9D CS_SAVE                            WR   OUT - | IN act_addr:{"target": "CS.SAVE(0x0A18)", "status": "ack1", "addr": {"const": 0}} 
+0x9E CS_REVERT                          WR   OUT - | IN act_addr:{"target": "CS.REVERT(0x0A19)", "status": "ack1", "addr": {"const": 0}} 
+0xA0 GET_ALL_PARAMS                     R    OUT - | IN STORE.ALL_PARAMS(0x0240) 
+0xA1 SET_ALL_PARAMS                     W    OUT custom:{"fn": "set_all_params", "uses": ["STORE.ALL_PARAMS(0x0240):S"], "bulk": true, "len": 6136} | IN - note="1.1.6 ACKed and ignored 64 bytes or fewer, STALLed any other length but 6136 at SETUP, and dropped a bad header after the ACK"
+0xA2 GET_ALL_PARAMS_CHUNK               R    OUT - | IN STORE.ALL_PARAMS_CHUNK(0x0241) 
+0xA3 SET_ALL_PARAMS_CHUNK               W    OUT STORE.ALL_PARAMS_CHUNK(0x0241) | IN - note="1.1.6 STALLed an out-of-order chunk at SETUP, so this rejection is not swallowed"
+0xA4 SIGGEN_SET_CONFIG                  W    OUT MEAS.SIGGEN_CONFIG(0x0940) | IN - note="1.1.6 STALLed a rejected config, so this rejection is not swallowed"
+0xA5 SIGGEN_GET_CONFIG                  R    OUT - | IN MEAS.SIGGEN_CONFIG(0x0940) 
+0xA6 SIGGEN_CONTROL                     WR   OUT - | IN split(old>>0&0xFF){0:act_addr:{"target": "MEAS.SIGGEN_STOP(0x0949)", "status": "ack1", "addr": {"const": 0}}; 1:act_addr:{"target": "MEAS.SIGGEN_START(0x0948)", "status": "ack1", "addr": {"const": 0}}; 2:act_addr:{"target": "MEAS.SIGGEN_STOP_NOW(0x094A)", "status": "ack1", "addr": {"const": 0}}} 
+0xA7 SIGGEN_GET_STATUS                  R    OUT - | IN MEAS.SIGGEN_STATUS(0x0941) 
+0xA8 SIGGEN_GET_CAPS                    R    OUT - | IN split(old>>0&0xFFFF){65535:MEAS.SIGGEN_CAPS(0x0942) wV=0; else:MEAS.SIGGEN_TYPE_DESC(0x0943)} 
+0xA9 SET_SUBHARM_DEPTH                  W    OUT FX.SUBHARM_DEPTH(0x0827) | IN - 
+0xAA GET_SUBHARM_DEPTH                  R    OUT - | IN FX.SUBHARM_DEPTH(0x0827) 
+0xAB SET_SUBHARM_HOLD                   W    OUT FX.SUBHARM_HOLD(0x0828) | IN - 
+0xAC GET_SUBHARM_HOLD                   R    OUT - | IN FX.SUBHARM_HOLD(0x0828) 
+0xAD SET_SUBHARM_CEILING                W    OUT FX.SUBHARM_CEILING(0x0829) | IN - 
+0xAE GET_SUBHARM_CEILING                R    OUT - | IN FX.SUBHARM_CEILING(0x0829) 
+0xB0 GET_BUFFER_STATS                   R    OUT - | IN SYS.BUFFER_STATS(0x0142) 
+0xB1 RESET_BUFFER_STATS                 WR   OUT - | IN act_value:{"target": "SYS.STATS_RESET(0x014F)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "ack1"} 
+0xB2 GET_USB_ERROR_STATS                R    OUT - | IN custom:{"fn": "usb_error_stats", "uses": [], "retired": true} 
+0xB3 RESET_USB_ERROR_STATS              WR   OUT - | IN custom:{"fn": "reset_usb_error_stats", "uses": [], "retired": true} 
+0xB4 SET_LEVELLER_ENABLE                W    OUT DYN.LEVELLER_ENABLE(0x0720) | IN - 
+0xB5 GET_LEVELLER_ENABLE                R    OUT - | IN DYN.LEVELLER_ENABLE(0x0720) 
+0xB6 SET_LEVELLER_AMOUNT                W    OUT DYN.LEVELLER_AMOUNT(0x0721) | IN - 
+0xB7 GET_LEVELLER_AMOUNT                R    OUT - | IN DYN.LEVELLER_AMOUNT(0x0721) 
+0xB8 SET_LEVELLER_SPEED                 W    OUT DYN.LEVELLER_SPEED(0x0722) | IN - 
+0xB9 GET_LEVELLER_SPEED                 R    OUT - | IN DYN.LEVELLER_SPEED(0x0722) 
+0xBA SET_LEVELLER_MAX_GAIN              W    OUT DYN.LEVELLER_MAX_GAIN(0x0723) | IN - 
+0xBB GET_LEVELLER_MAX_GAIN              R    OUT - | IN DYN.LEVELLER_MAX_GAIN(0x0723) 
+0xBC SET_LEVELLER_LOOKAHEAD             W    OUT DYN.LEVELLER_LOOKAHEAD(0x0724) | IN - 
+0xBD GET_LEVELLER_LOOKAHEAD             R    OUT - | IN DYN.LEVELLER_LOOKAHEAD(0x0724) 
+0xBE SET_LEVELLER_GATE                  W    OUT DYN.LEVELLER_GATE(0x0725) | IN - 
+0xBF GET_LEVELLER_GATE                  R    OUT - | IN DYN.LEVELLER_GATE(0x0725) 
+0xC0 SET_OUTPUT_TYPE                    WR   OUT - | IN act_packed:{"target": "OUTPUT.TYPE(0x0410)", "addr": {"shift": 0, "mask": 255}, "value": {"shift": 8, "mask": 255}, "encode": "u8", "status": "pin", "status_overrides": {"VC_ERR_VALUE": 1}} 
+0xC1 GET_OUTPUT_TYPE                    R    OUT - | IN OUTPUT.TYPE(0x0410) 
+0xC2 SET_I2S_BCK_PIN                    WR   OUT - | IN act_packed:{"target": "CLOCK.I2S_BCK_PIN(0x0C10)", "addr": {"shift": 8, "mask": 255}, "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xC3 GET_I2S_BCK_PIN                    R    OUT - | IN CLOCK.I2S_BCK_PIN(0x0C10) 
+0xC4 SET_MCK_ENABLE                     WR   OUT - | IN act_value:{"target": "CLOCK.MCK_ENABLE(0x0C20)", "value": {"shift": 0, "mask": 65535}, "encode": "bool", "status": "pin"} 
+0xC5 GET_MCK_ENABLE                     R    OUT - | IN CLOCK.MCK_ENABLE(0x0C20) 
+0xC6 SET_MCK_PIN                        WR   OUT - | IN act_value:{"target": "CLOCK.MCK_PIN(0x0C21)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xC7 GET_MCK_PIN                        R    OUT - | IN CLOCK.MCK_PIN(0x0C21) 
+0xC8 SET_MCK_MULTIPLIER                 WR   OUT - | IN act_value:{"target": "CLOCK.MCK_MULTIPLIER(0x0C22)", "value": {"shift": 0, "mask": 65535}, "encode": "u8_sat", "status": "pin", "status_overrides": {"VC_ERR_VALUE": 1}} 
+0xC9 GET_MCK_MULTIPLIER                 R    OUT - | IN CLOCK.MCK_MULTIPLIER(0x0C22) 
+0xCA SET_ADAT_ENABLE                    WR   OUT - | IN act_value:{"target": "OUTPUT.ADAT_TX_ENABLE(0x0430)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xCB GET_ADAT_ENABLE                    R    OUT - | IN OUTPUT.ADAT_TX_ENABLE(0x0430) 
+0xCC SET_ADAT_PIN                       WR   OUT - | IN act_value:{"target": "OUTPUT.ADAT_TX_PIN(0x0431)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xCD GET_ADAT_PIN                       R    OUT - | IN OUTPUT.ADAT_TX_PIN(0x0431) 
+0xCE GET_ADAT_STATUS                    R    OUT - | IN OUTPUT.ADAT_TX_STATUS(0x0432) 
+0xD0 SET_PREAMP_CH                      W    OUT ROUTE.PREAMP(0x0540) | IN - 
+0xD1 GET_PREAMP_CH                      R    OUT - | IN ROUTE.PREAMP(0x0540) 
+0xD2 SET_MASTER_VOLUME                  W    OUT ROUTE.MASTER_VOLUME(0x0550) | IN - 
+0xD3 GET_MASTER_VOLUME                  R    OUT - | IN ROUTE.MASTER_VOLUME(0x0550) 
+0xD4 SET_MASTER_VOLUME_MODE             W    OUT ROUTE.MASTER_VOLUME_MODE(0x0551) | IN - 
+0xD5 GET_MASTER_VOLUME_MODE             R    OUT - | IN ROUTE.MASTER_VOLUME_MODE(0x0551) 
+0xD6 SAVE_MASTER_VOLUME                 WR   OUT - | IN act_addr:{"target": "ROUTE.MASTER_VOLUME_SAVE(0x0552)", "status": "preset", "addr": {"const": 0}} 
+0xD7 GET_SAVED_MASTER_VOLUME            R    OUT - | IN ROUTE.MASTER_VOLUME_SAVED(0x0553) 
+0xD8 SET_BAND_BYPASS                    W    OUT FILTER.BAND_BYPASS(0x0611) | IN - 
+0xD9 GET_BAND_BYPASS                    R    OUT - | IN FILTER.BAND_BYPASS(0x0611) 
+0xDA SET_USER_VOLUME                    W    OUT ROUTE.USER_VOLUME(0x0560) | IN - 
+0xDB GET_USER_VOLUME                    R    OUT - | IN ROUTE.USER_VOLUME(0x0560) 
+0xDC SET_USER_MUTE                      W    OUT ROUTE.USER_MUTE(0x0561) | IN - 
+0xDD GET_USER_MUTE                      R    OUT - | IN ROUTE.USER_MUTE(0x0561) 
+0xDE SET_LEVELLER_MASKS                 W    OUT DYN.LEVELLER_MASKS(0x0726) | IN - 
+0xDF GET_LEVELLER_MASKS                 R    OUT - | IN DYN.LEVELLER_MASKS(0x0726) 
+0xE0 SET_INPUT_SOURCE                   W    OUT INPUT.SOURCE(0x0310) | IN - 
+0xE1 GET_INPUT_SOURCE                   R    OUT - | IN INPUT.SOURCE(0x0310) 
+0xE2 GET_SPDIF_RX_STATUS                R    OUT - | IN INPUT.SPDIF_RX_STATUS(0x0320) 
+0xE3 GET_SPDIF_RX_CH_STATUS             R    OUT - | IN INPUT.SPDIF_RX_CH_STATUS(0x0321) 
+0xE4 SET_SPDIF_RX_PIN                   WR   OUT - | IN act_packed:{"target": "INPUT.SPDIF_RX_PIN(0x0322)", "addr": {"shift": 8, "mask": 255}, "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xE5 GET_SPDIF_RX_PIN                   R    OUT - | IN INPUT.SPDIF_RX_PIN(0x0322) 
+0xE6 SET_LG_SOUND_SYNC_ENABLE           W    OUT INPUT.LG_SOUND_SYNC_ENABLE(0x0350) | IN - 
+0xE7 GET_LG_SOUND_SYNC_ENABLE           R    OUT - | IN INPUT.LG_SOUND_SYNC_ENABLE(0x0350) 
+0xE8 GET_LG_SOUND_SYNC_STATUS           R    OUT - | IN INPUT.LG_SOUND_SYNC_STATUS(0x0351) 
+0xE9 SET_SPDIF_INPUT_ENABLE             WR   OUT - | IN custom:{"fn": "spdif_input_enable_legacy", "uses": ["INPUT.SPDIF_RX_COUNT(0x0326):G", "INPUT.SPDIF_RX_COUNT(0x0326):S", "INPUT.SPDIF_RX_ENABLE(0x0327):S"], "retired": true} note="1.1.7 has no per-input enable. The S/PDIF block holds inputs 1 to INPUT.SPDIF_RX_COUNT(0x0326) while INPUT.SPDIF_RX_ENABLE(0x0327) is on, so enabling input N means a count of 
+0xEA SET_DAC_HW_MUTE_CONFIG             W    OUT OUTPUT.DAC_MUTE_CONFIG(0x0440) | IN - 
+0xEB GET_DAC_HW_MUTE_CONFIG             R    OUT - | IN OUTPUT.DAC_MUTE_CONFIG(0x0440) 
+0xEC TEST_DAC_HW_MUTE                   WR   OUT - | IN act_addr:{"target": "OUTPUT.DAC_MUTE_TEST(0x0441)", "status": "pin", "addr": {"const": 0}, "status_overrides": {"VC_ERR_STATE": 3}} 
+0xED SET_INPUT_RATE                     W    OUT INPUT.I2S_RX_RATE(0x0332) | IN - 
+0xEE GET_INPUT_RATE                     R    OUT - | IN custom:{"fn": "get_input_rate", "uses": ["SYS.SYSTEM_STATUS(0x0140):G", "INPUT.I2S_RX_RATE(0x0332):G"]} 
+0xEF GET_SPDIF_INPUT_CONFIG             R    OUT - | IN INPUT.SPDIF_RX_CONFIG(0x0324) 
+0xF0 ENTER_BOOTLOADER                   WR   OUT - | IN act_addr:{"target": "SYS.ENTER_BOOTLOADER(0x0130)", "status": "ack1", "addr": {"const": 0}} 
+0xF1 SET_I2S_RX_PIN                     WR   OUT - | IN act_packed:{"target": "INPUT.I2S_RX_PIN(0x0330)", "addr": {"shift": 8, "mask": 255}, "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xF2 GET_I2S_RX_PIN                     R    OUT - | IN INPUT.I2S_RX_PIN(0x0330) 
+0xF3 SET_I2S_INPUT_CHANNELS             WR   OUT - | IN act_value:{"target": "INPUT.I2S_RX_CHANNELS(0x0331)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin", "status_overrides": {"VC_ERR_VALUE": 1, "VC_ERR_UNSUPPORTED": 3}} 
+0xF4 GET_I2S_INPUT_CHANNELS             R    OUT - | IN INPUT.I2S_RX_CHANNELS(0x0331) 
+0xF5 SET_UART_CONFIG                    W    OUT XPORT.UART_CONFIG(0x0B10) | IN - 
+0xF6 GET_UART_CONFIG                    R    OUT - | IN XPORT.UART_CONFIG(0x0B10) 
+0xF7 SET_I2C_CONFIG                     W    OUT XPORT.I2C_CONFIG(0x0B11) | IN - 
+0xF8 GET_I2C_CONFIG                     R    OUT - | IN XPORT.I2C_CONFIG(0x0B11) 
+0xF9 GET_CTRL_IFACE_STATUS              R    OUT - | IN XPORT.STATUS(0x0B12) 
+0xFA SET_LOUDNESS_MASK                  W    OUT DYN.LOUDNESS_MASK(0x0733) | IN - 
+0xFB GET_LOUDNESS_MASK                  R    OUT - | IN DYN.LOUDNESS_MASK(0x0733) 
+0xFC SET_CROSSFEED_OUTPUTS              W    OUT FX.CROSSFEED_OUTPUTS(0x0815) | IN - 
+0xFD GET_CROSSFEED_OUTPUTS              R    OUT - | IN FX.CROSSFEED_OUTPUTS(0x0815) 
+0xFE SET_I2S_CLOCK_PIN_MODE             WR   OUT - | IN act_value:{"target": "CLOCK.I2S_CLOCK_PIN_MODE(0x0C11)", "value": {"shift": 0, "mask": 255}, "encode": "u8", "status": "pin"} 
+0xFF GET_I2S_CLOCK_PIN_MODE             R    OUT - | IN CLOCK.I2S_CLOCK_PIN_MODE(0x0C11) 
