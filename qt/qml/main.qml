@@ -659,6 +659,8 @@ ApplicationWindow {
     AutoEqBrowserWindow { id: autoeqWindow }
     AutoEqRebuildWindow { id: autoeqRebuildWindow }
     WhatsNewWindow { id: whatsNewWindow; onVisibleChanged: if (visible) onboarding.whatsNewShown = Qt.application.version }
+    // Software Update prompts (in Settings instead while it has the focus)
+    SoftwareUpdatePrompts { primary: true; app: root; isTarget: !(settingsWindow.visible && settingsWindow.active) }
 
     function openToolWindow(name) {
         if (name.indexOf("url:") === 0) { Qt.openUrlExternally(name.substring(4)); return }
@@ -914,7 +916,7 @@ ApplicationWindow {
         onChosen: {
             var action = pending
             pending = null
-            if (!action || key === "cancel") return
+            if (!action || key === "cancel") { updater.quitCancelled(); return }
             if (key === "save") {
                 var status = root.saveActivePreset()
                 if (status !== 0) {
@@ -945,7 +947,7 @@ ApplicationWindow {
         iconTint: "#ff9f0a"
         title: "Save Failed"
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "quit", text: "Quit", role: "destructive" }]
-        onChosen: if (key === "quit") { root.closeConfirmed = true; root.close() }
+        onChosen: if (key === "quit") { root.closeConfirmed = true; root.close() } else updater.quitCancelled()
     }
 
     // ── AutoEQ database ──

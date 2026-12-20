@@ -49,6 +49,8 @@ AppWindow {
         { title: "Application", pages: [
             { id: "about", title: "About", icon: isMacOS ? "gear" : "info", tint: isMacOS ? "#646971" : "#8e8e93",
               source: "settings/pages/AboutPage.qml", keywords: "version links github discord patreon ko-fi youtube" },
+            { id: "softwareUpdate", title: "Software Update", icon: "arrow-down-circle", tint: "#5d6a7a",
+              source: "settings/pages/SoftwareUpdatePage.qml", keywords: "update upgrade new version release beta check download install appimage" },
             { id: "advanced", title: "Advanced", icon: isMacOS ? "gears" : "wrench", tint: isMacOS ? "#727880" : "#636366",
               source: "settings/pages/AdvancedPage.qml", keywords: "channel names reset device serial firmware" }
         ]},
@@ -412,6 +414,9 @@ AppWindow {
             }
         }
     }
+
+    // Software Update answers a check made from Settings here
+    SoftwareUpdatePrompts { isTarget: settingsWindow.visible && settingsWindow.active }
 
     Shortcut { sequence: "Alt+Left"; onActivated: settingsWindow.goBack() }
     Shortcut { sequence: "Alt+Right"; onActivated: settingsWindow.goForward() }

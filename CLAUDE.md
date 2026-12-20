@@ -37,7 +37,10 @@ version comes from `setApplicationVersion` in `qt/src/main.cpp` (packages use
 in `packaging/linux/io.github.weeblabs.DSPiConsole.metainfo.xml` and `pkgver` /
 `_commit` in `packaging/arch/PKGBUILD` (then regenerate `.SRCINFO`). Releases are
 tagged `v<version>` and named `DSPi Console v<version>`, like the macOS and
-Windows repos.
+Windows repos. The in-app updater installs an AppImage only with its Ed25519
+signature: `build-release.sh` signs it with `packaging/linux/update-signing.sh`
+(key in `~/.config/dspi-console-release/`, public half in
+`qt/src/AppUpdater.cpp`); upload the `.AppImage.sig` with the release.
 
 ## Git
 

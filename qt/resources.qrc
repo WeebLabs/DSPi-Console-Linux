@@ -14,6 +14,8 @@
         <file>qml/AutoEqRebuildWindow.qml</file>
         <file>qml/AutoEqBrowserWindow.qml</file>
         <file>qml/WhatsNewWindow.qml</file>
+        <file>qml/SoftwareUpdateWindow.qml</file>
+        <file>qml/SoftwareUpdatePrompts.qml</file>
         <file>qml/GettingStartedView.qml</file>
         <file>whatsnew.json</file>
         <file>dspi-console.svg</file>
@@ -133,6 +135,7 @@
         <file>qml/settings/SettingsSwitchRow.qml</file>
         <file>qml/settings/SettingsValueRow.qml</file>
         <file>qml/settings/pages/AboutPage.qml</file>
+        <file>qml/settings/pages/SoftwareUpdatePage.qml</file>
         <file>qml/settings/pages/AdvancedPage.qml</file>
         <file>qml/settings/pages/GlobalParametersPage.qml</file>
         <file>qml/settings/pages/GraphingPage.qml</file>
