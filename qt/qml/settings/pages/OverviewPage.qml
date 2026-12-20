@@ -3,9 +3,10 @@ import QtQuick.Controls 2.15
 import "../"
 import "../../components"
 
-// Which GPIO does what: a map of the wirable pins coloured by role, then a
-// list per role. Read-only; change pins on the Inputs, Outputs, I2S and
-// Control Interfaces pages.
+// Which GPIO does what, as the device reports it (macOS PinOverviewTab): a
+// map of the board's GPIOs coloured by role, a list per role, and the pins
+// kept for functions that are switched off. Read-only; change pins on the
+// Inputs, Outputs, I2S and Control Interfaces pages.
 SettingsPage {
     id: page
     title: "Overview"
@@ -24,35 +25,73 @@ SettingsPage {
 
     // Not bound to bridge.connected directly: that notifies on every status poll
     readonly property bool connected: bridge.connected
-    readonly property var owners: { bridge.hardware; controlSurfaces.revision; return connected ? bridge.pinOwners() : [] }
+    readonly property var map: bridge.pinMap
+    readonly property string unavailable: map && map.unavailableReason ? map.unavailableReason : ""
+    readonly property var gpios: connected && map && map.gpios ? map.gpios : []
+
+    // Claims of one kind as rows, one per pin; several owners of one pin
+    // (shared buttons, the ADAT loopback) are joined
+    function rows(active) {
+        var byPin = {}, claims = connected && map && map.claims ? map.claims : []
+        for (var i = 0; i < claims.length; i++) {
+            var c = claims[i]
+            if (c.active !== active) continue
+            var row = byPin[c.gpio]
+            if (!row) byPin[c.gpio] = { pin: c.gpio, owner: c.owner, role: c.group, names: [c.owner] }
+            else if (row.names.indexOf(c.owner) < 0) {
+                row.names.push(c.owner)
+                row.owner = row.names.join(", ")
+            }
+        }
+        var out = []
+        for (var k in byPin) out.push(byPin[k])
+        return out.sort(function (a, b) { return a.pin - b.pin })
+    }
+    readonly property var owners: rows(true)
+    readonly property var stored: rows(false)
     readonly property var byPin: {
         var m = {}
-        for (var i = 0; i < owners.length; i++) if (m[owners[i].pin] === undefined) m[owners[i].pin] = owners[i]
+        for (var i = 0; i < owners.length; i++) m[owners[i].pin] = owners[i]
         return m
     }
-    readonly property int used: {
-        var n = 0, pins = bridge.validPins
-        for (var i = 0; i < pins.length; i++) if (byPin[pins[i]] !== undefined) n++
-        return n
+    readonly property int freeCount: gpios.length - owners.length
+
+    PinMapWatch {}
+
+    // ── Not connected ──
+    SettingsSection {
+        visible: !page.connected
+        title: "Pins"
+        SettingsRow {
+            title: "No Device Connected"
+            detail: "Pin assignments live on the device. Connect a DSPi to see which GPIOs are in use."
+        }
+    }
+
+    // ── The device cannot report its pins ──
+    SettingsSection {
+        visible: page.connected && page.unavailable !== ""
+        title: "Pins"
+        SettingsRow { title: page.unavailable }
     }
 
     // ── Map ──
     SettingsSection {
-        title: bridge.connected ? page.used + " of " + bridge.validPins.length + " GPIOs in use" : "Pins"
-        footnote: bridge.connected ? (bridge.validPins.length - page.used) + " free. GPIO 23-25 are wired inside the Pico and not offered."
-                                   : "Pin assignments live on the device. Connect a DSPi to see which GPIOs are in use."
+        visible: page.connected && page.unavailable === "" && page.owners.length > 0
+        title: page.owners.length + " of " + page.gpios.length + " GPIOs in use"
+        footnote: page.freeCount > 0 ? page.freeCount + " free" : "None free"
 
         Item {
             width: parent.width
-            height: map.height + 28
+            height: chips.height + 28
             Flow {
-                id: map
+                id: chips
                 x: 14
                 y: 14
                 width: parent.width - 28
                 spacing: 6
                 Repeater {
-                    model: bridge.validPins
+                    model: page.gpios
                     Rectangle {
                         readonly property var owner: page.byPin[modelData]
                         width: 52
@@ -74,7 +113,7 @@ SettingsPage {
                         }
                         ToolTip.visible: chipHover.containsMouse
                         ToolTip.delay: 300
-                        ToolTip.text: "GPIO " + modelData + ": " + (owner ? owner.owner : "free")
+                        ToolTip.text: owner ? owner.owner : "GP" + modelData + " - available"
                     }
                 }
             }
@@ -101,11 +140,10 @@ SettingsPage {
 
     // ── Per role ──
     Repeater {
-        model: bridge.connected ? page.roles : []
+        model: page.connected && page.unavailable === "" ? page.roles : []
         SettingsSection {
             id: roleSection
             readonly property var members: page.owners.filter(function(o) { return o.role === modelData.key })
-                                                      .sort(function(a, b) { return a.pin - b.pin })
             visible: members.length > 0
             title: modelData.title
             Repeater {
@@ -118,8 +156,23 @@ SettingsPage {
         }
     }
 
+    // ── Stored pins of functions that are off ──
+    SettingsSection {
+        visible: page.connected && page.unavailable === "" && page.owners.length > 0 && page.stored.length > 0
+        title: "Stored, Not in Use"
+        footnote: "Pins kept for functions that are switched off. They hold nothing until the function is switched on."
+        Repeater {
+            model: page.stored
+            SettingsValueRow {
+                title: modelData.owner
+                titleColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
+                value: "GPIO " + modelData.pin
+            }
+        }
+    }
+
     Text {
-        visible: bridge.connected && page.owners.length === 0
+        visible: page.connected && page.unavailable === "" && page.owners.length === 0
         text: "No GPIOs are currently claimed."
         font.pixelSize: 13
         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)

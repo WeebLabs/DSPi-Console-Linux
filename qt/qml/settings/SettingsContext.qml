@@ -139,31 +139,8 @@ QtObject {
 
     // ── Pins ──
 
-    // Who holds a GPIO ("" = free), as the firmware reserves it
-    function ownerOf(pin) {
-        var owners = bridge.pinOwners()
-        for (var i = 0; i < owners.length; i++)
-            if (owners[i].pin === pin) return owners[i].owner
-        return ""
-    }
-    // Picker options for a GPIO: the wirable pins nothing else holds, plus
-    // `pin` itself. accept(p) narrows the list; owners named in `sharable`
-    // don't count as holding their pin.
-    function pinOptions(pin, accept, sharable, allowUnset, unsetText) {
-        var owners = bridge.pinOwners(), taken = {}
-        for (var i = 0; i < owners.length; i++)
-            if (!sharable || sharable.indexOf(owners[i].owner) < 0) taken[owners[i].pin] = true
-        var list = []
-        if (allowUnset) list.push({ text: unsetText || "Not set", value: 0xFF })
-        var pins = bridge.validPins
-        for (var k = 0; k < pins.length; k++) {
-            var p = pins[k]
-            if (p !== pin && (taken[p] || (accept && !accept(p)))) continue
-            list.push({ text: "GPIO " + p, value: p })
-        }
-        if (pin !== 0xFF && pins.indexOf(pin) < 0) list.push({ text: "GPIO " + pin, value: pin })
-        return list
-    }
+    // Who holds a GPIO ("" = free), from the device's claim list
+    function ownerOf(pin) { return bridge.pinOwner(pin, 0, 0) }
     function optionIndex(options, value) {
         for (var i = 0; i < options.length; i++) if (options[i].value === value) return i
         return -1

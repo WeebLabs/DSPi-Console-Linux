@@ -367,8 +367,12 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
         if o.input_enable_mask & INPUT_ENABLE_I2S != n.input_enable_mask & INPUT_ENABLE_I2S {
             c.push(format!("I2S input: {}", on(n.input_enable_mask & INPUT_ENABLE_I2S != 0)));
         }
+        // macOS PresetSnapshot: the block switch, then the count
         if o.input_enable_mask & INPUT_ENABLE_SPDIF != n.input_enable_mask & INPUT_ENABLE_SPDIF {
-            c.push(format!("S/PDIF inputs: {}", on(n.input_enable_mask & INPUT_ENABLE_SPDIF != 0)));
+            c.push(format!("S/PDIF input: {}", on(n.input_enable_mask & INPUT_ENABLE_SPDIF != 0)));
+        }
+        if o.spdif_rx_count.clamp(1, 4) != n.spdif_rx_count.clamp(1, 4) {
+            c.push(format!("S/PDIF inputs: {} → {}", o.spdif_rx_count.clamp(1, 4), n.spdif_rx_count.clamp(1, 4)));
         }
         if o.decode_config_p1 != n.decode_config_p1 { c.push("AC-3 / DTS decode settings changed".into()); }
         if o.i2s_bck_pin != n.i2s_bck_pin { c.push(format!("BCK pin: GPIO {} → GPIO {}", o.i2s_bck_pin, n.i2s_bck_pin)); }
@@ -381,8 +385,6 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
             c.push(format!("S/PDIF RX pin: GPIO {} → GPIO {}", o.spdif_rx_pins[0], n.spdif_rx_pins[0]));
         }
         for k in 1..4 {
-            let (oe, ne) = (o.spdif_inputs_enabled >> k & 1 == 1, n.spdif_inputs_enabled >> k & 1 == 1);
-            if oe != ne { c.push(format!("S/PDIF {} input: {}", k + 1, on(ne))); }
             if o.spdif_rx_pins[k] != n.spdif_rx_pins[k] {
                 c.push(format!("S/PDIF {} RX pin: GPIO {} → GPIO {}", k + 1, o.spdif_rx_pins[k], n.spdif_rx_pins[k]));
             }

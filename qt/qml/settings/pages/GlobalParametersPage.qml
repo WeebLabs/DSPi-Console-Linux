@@ -186,8 +186,9 @@ SettingsPage {
                 if (checked && ctx.dacHoldMs < 1) ctx.edit("dacHoldMs", 5)
                 // No pin yet: take the first free one
                 if (checked && ctx.dacPin === 0xFF) {
-                    var o = ctx.pinOptions(0xFF)
-                    if (o.length > 0) ctx.edit("dacPin", o[0].value)
+                    var rows = bridge.pinChoices("dac", 9 /* DAC mute */, 0, 0, -1, 255, 0)
+                    for (var i = 0; i < rows.length; i++)
+                        if (!rows[i].note) { ctx.edit("dacPin", rows[i].pin); break }
                 }
             }
         }
@@ -203,8 +204,12 @@ SettingsPage {
             visible: ctx ? ctx.dacEnabled : false
             title: "Mute Pin"
             detail: "GPIO wired to the DAC or amplifier's mute input."
+            // No "None" entry: the switch is the master switch, and the apply
+            // claims the pin, so held pins are shown but cannot be picked
+            key: "dac"
+            fn: 9
+            mode: 0
             pin: ctx ? ctx.dacPin : 0xFF
-            sharable: ["DAC Mute"]
             onChosen: ctx.edit("dacPin", pin)
         }
         SettingsChoiceRow {

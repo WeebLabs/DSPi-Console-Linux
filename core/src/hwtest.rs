@@ -702,3 +702,339 @@ fn hw_ring_health() {
         thread::sleep(Duration::from_millis(100));
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// Pins and I/O (firmware 1.1.7 pin map)
+// ═══════════════════════════════════════════════════════════════════
+
+use crate::pinmap::{self, AvailKey, PickerMode, PinSupport, PINMAP_RETRY_LATER, PINMAP_RETRY_SOON};
+
+/// Refresh the pin map, retrying a BUSY answer the way the app does.
+fn pin_refresh(core: &mut DspiCore, force: bool) {
+    for _ in 0..20 {
+        let r = core.refresh_pin_map(force);
+        if r & (PINMAP_RETRY_SOON | PINMAP_RETRY_LATER) == 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    panic!("the pin map stayed busy");
+}
+
+/// A watched, freshly swept pin map.
+fn pin_core() -> DspiCore {
+    let mut core = paged();
+    core.pin_map.watch(true);
+    pin_refresh(&mut core, true);
+    assert_eq!(core.pin_map().support, PinSupport::Supported);
+    core
+}
+
+/// The RP2350 default output data pins (macOS resetPins).
+const OUTPUT_PIN_DEFAULTS: [u8; 4] = [6, 7, 8, 9];
+
+/// The board back to its default output pins and plain types.
+fn restore_outputs(core: &mut DspiCore, types: &[u8]) {
+    for (slot, &t) in types.iter().enumerate() {
+        if core.state.output_types[slot] != t {
+            let _ = core.set_output_type(slot as u8, t);
+        }
+    }
+    let n = (core.state.num_pin_outputs as usize).min(OUTPUT_PIN_DEFAULTS.len());
+    let moves: Vec<(usize, u8)> = (0..n).map(|i| (i, OUTPUT_PIN_DEFAULTS[i])).collect();
+    let (problems, notes) = core.move_output_pins(&moves, true);
+    eprintln!("restore outputs: problems {problems:?} notes {notes:?}");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// SYS.PIN_STATE / PIN_CLAIMS read and decode, and agree with the state the
+/// app read; every availability answer decodes at the same generation.
+#[test]
+#[ignore]
+fn hw_pin_map_read() {
+    let mut core = pin_core();
+    let snap = core.pin_map().clone();
+    let st = snap.state.expect("PIN_STATE");
+    eprintln!("pin state {st:?}");
+    eprintln!("gpios {:?}", st.gpios());
+    for c in &snap.claims {
+        eprintln!("  claim {c:?} -> {}", core.pin_namer().owner_name(c));
+    }
+    assert_eq!(st.claim_count as usize, snap.claims.len());
+    assert!(!snap.claims.is_empty());
+    // Every pin output slot holds its pin (fn OUTPUT or PWM, active)
+    for slot in 0..core.state.num_pin_outputs {
+        let pin = core.state.output_pins[slot as usize];
+        assert!(
+            snap.claims.iter().any(|c| c.gpio == pin && c.index == slot && c.active
+                && (c.function == pinmap::function::OUTPUT || c.function == pinmap::function::PWM_OUT)),
+            "output slot {slot} on GPIO {pin} is not claimed"
+        );
+        assert!(st.gpios().contains(&pin));
+    }
+    eprintln!("swept at {:?}", snap.swept_generation);
+    assert_eq!(snap.swept_generation, Some(st.generation));
+    for (k, a) in &snap.avail {
+        eprintln!(
+            "  {:<10} status {} flags {:#x} groups {} gen {} valid {:?} free {:?}",
+            k.name(), a.status, a.flags, a.masks.len(), a.generation, a.valid_pins(0), a.free_pins(0)
+        );
+        assert_eq!(a.generation, st.generation, "{} answered at another generation", k.name());
+    }
+    // Each function the board has answered
+    for k in [AvailKey::Output(0), AvailKey::Pwm(0), AvailKey::Bck(0), AvailKey::SpdifRx(0), AvailKey::I2sRx(0), AvailKey::DacMute, AvailKey::Uart, AvailKey::I2c] {
+        assert!(snap.avail.contains_key(&k), "no availability for {}", k.name());
+    }
+    // The current output pin is valid for its slot and not free to anyone else
+    let o0 = &snap.avail[&AvailKey::Output(0)];
+    let p0 = core.state.output_pins[0];
+    assert!(o0.is_valid(p0, 0));
+    // A picker for output 1 lists the other outputs' pins disabled, with the owner named
+    let rows = core.pin_choices("output:0", Some(PickerMode::Claim), pinmap::function::OUTPUT, 0, 0, None, Some(p0), false);
+    let p1 = core.state.output_pins[1];
+    let held = rows.iter().find(|r| r.pin == p1).expect("output 2's pin listed");
+    eprintln!("output 1 picker, GPIO {p1}: {held:?}");
+    assert!(!held.enabled);
+    assert_eq!(held.note.as_deref(), Some("Output 2"));
+    assert!(rows.iter().find(|r| r.pin == p0).unwrap().enabled, "the current pin stays pickable");
+    // Control Surfaces: the per-slot, per-type answers for a watched slot
+    core.cs_fetch_all().expect("CS caps");
+    core.pin_map.watch_cs(0, true);
+    pin_refresh(&mut core, true);
+    let cs = core.pin_map().cs.clone();
+    for ((slot, t), a) in &cs {
+        eprintln!("  cs {slot}:{t} status {} flags {:#x} groups {} free {:?} shareable {:#x}",
+                  a.status, a.flags, a.masks.len(), a.free_pins(0), a.shareable);
+    }
+    if core.cs.types.iter().skip(1).any(|t| t.1 > 0) {
+        assert!(!cs.is_empty(), "no Control Surfaces answers for a watched slot");
+        assert!(cs.keys().all(|&(slot, _)| slot == 0));
+    }
+    core.pin_map.watch_cs(0, false);
+    let json = serde_json::to_string(&core.pin_map_json()).unwrap();
+    eprintln!("pin map JSON {} bytes", json.len());
+    assert!(json.contains("\"owner\":\"Output 1\""));
+}
+
+/// Moving output pins (macOS movePins), a swap included; a held pin is
+/// refused and the holder named; NOTIFY 0x11 reports the new generation.
+#[test]
+#[ignore]
+fn hw_pin_move() {
+    let mut core = pin_core();
+    let types: Vec<u8> = core.state.output_types[..core.state.num_pin_outputs as usize].to_vec();
+    let (a, b) = (core.state.output_pins[0], core.state.output_pins[1]);
+    let gen0 = core.pin_map().pin_generation().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    core.process_notifications();
+
+    // A pin another output holds: PIN_IN_USE, and who holds it
+    let st = core.set_output_pin(0, b).unwrap();
+    eprintln!("output 1 -> GPIO {b}: status {st}");
+    assert_eq!(st, PIN_CONFIG_PIN_IN_USE);
+    let why = core.describe_pin_conflict(Some((pinmap::function::OUTPUT, 0)), &[b]).expect("holder");
+    eprintln!("conflict: {why}");
+    assert_eq!(why, format!("GPIO {b} is held by Output 2"));
+    assert_eq!(core.state.output_pins[0], a, "a refused pin must not be stored");
+
+    // A swap through a free pin, in order
+    let (problems, notes) = core.move_output_pins(&[(0, b), (1, a)], false);
+    eprintln!("swap: problems {problems:?} notes {notes:?}");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!((core.state.output_pins[0], core.state.output_pins[1]), (b, a));
+    let got = reread(&mut core);
+    assert_eq!((got.output_pins[0], got.output_pins[1]), (b, a));
+
+    // NOTIFY 0x11 with the new generation
+    thread::sleep(Duration::from_millis(300));
+    let r = core.process_notifications();
+    eprintln!("after the swap: flags {:#x}, pin generation {}", r.flags, r.pin_generation);
+    assert_ne!(r.flags & crate::notify::NOTIFY_PIN_MAP, 0, "no pin map notification");
+    assert_ne!(r.pin_generation, gen0);
+    pin_refresh(&mut core, false);
+    let snap = core.pin_map().clone();
+    assert_eq!(snap.pin_generation(), Some(r.pin_generation));
+    assert!(snap.claims.iter().any(|c| c.gpio == b && c.index == 0 && c.active));
+    assert!(snap.claims.iter().any(|c| c.gpio == a && c.index == 1 && c.active));
+
+    restore_outputs(&mut core, &types);
+    assert_eq!((core.state.output_pins[0], core.state.output_pins[1]), (6, 7));
+}
+
+/// The input blocks: each switch on and off with the device's status for
+/// every case; a count cut below the live S/PDIF input refused.
+#[test]
+#[ignore]
+fn hw_input_blocks() {
+    let mut core = pin_core();
+    let mask0 = core.state.input_enable_mask;
+    let count0 = core.state.spdif_rx_count;
+    assert_eq!(core.set_input_source_and_wait(INPUT_SOURCE_USB).unwrap(), PIN_CONFIG_SUCCESS);
+    let limit = core.spdif_input_limit();
+    eprintln!("mask {mask0:#x} count {count0} limit {limit}");
+
+    // S/PDIF block off and on
+    assert_eq!(core.set_spdif_rx_enable(false).unwrap(), PIN_CONFIG_SUCCESS);
+    assert!(!core.input_source_selectable(INPUT_SOURCE_SPDIF));
+    assert_eq!(core.set_spdif_rx_enable(true).unwrap(), PIN_CONFIG_SUCCESS);
+    assert!(core.input_source_selectable(INPUT_SOURCE_SPDIF));
+
+    // Its pin held elsewhere: stored while off, refused on enable with PIN_IN_USE
+    let rx0 = core.state.spdif_rx_pins[0];
+    let held = core.state.output_pins[0];
+    assert_eq!(core.set_spdif_rx_enable(false).unwrap(), PIN_CONFIG_SUCCESS);
+    let st = core.set_spdif_rx_pin(0, held).unwrap();
+    eprintln!("S/PDIF 1 -> GPIO {held} while off: {st}");
+    if st == PIN_CONFIG_SUCCESS {
+        pin_refresh(&mut core, true);
+        let warn = core.pin_start_warning("spdif:0", pinmap::function::SPDIF_RX, 0, Some(held));
+        eprintln!("start warning: {warn:?}");
+        let st = core.set_spdif_rx_enable(true).unwrap();
+        eprintln!("enable with a held pin: {st}");
+        assert_eq!(st, PIN_CONFIG_PIN_IN_USE);
+        assert_eq!(core.set_spdif_rx_pin(0, rx0).unwrap(), PIN_CONFIG_SUCCESS);
+    }
+    assert_eq!(core.set_spdif_rx_enable(true).unwrap(), PIN_CONFIG_SUCCESS);
+
+    if limit > 1 {
+        // A second input, made the source; the count cannot drop below it,
+        // and the block cannot switch off under it
+        assert_eq!(core.set_spdif_rx_count(2).unwrap(), PIN_CONFIG_SUCCESS);
+        assert!(core.input_source_selectable(INPUT_SOURCE_SPDIF2));
+        assert_eq!(core.set_input_source_and_wait(INPUT_SOURCE_SPDIF2).unwrap(), PIN_CONFIG_SUCCESS);
+        let st = core.set_spdif_rx_count(1).unwrap();
+        eprintln!("count 1 under S/PDIF 2: {st}");
+        assert_eq!(st, PIN_CONFIG_OUTPUT_ACTIVE);
+        assert_eq!(core.state.spdif_rx_count, 2, "a refused count must not be stored");
+        let st = core.set_spdif_rx_enable(false).unwrap();
+        eprintln!("block off under S/PDIF 2: {st}");
+        assert_eq!(st, PIN_CONFIG_OUTPUT_ACTIVE);
+        assert_eq!(core.set_input_source_and_wait(INPUT_SOURCE_USB).unwrap(), PIN_CONFIG_SUCCESS);
+        assert_eq!(core.set_spdif_rx_count(1).unwrap(), PIN_CONFIG_SUCCESS);
+        assert!(!core.input_source_selectable(INPUT_SOURCE_SPDIF2));
+    }
+
+    // I2S block
+    let st = core.set_i2s_input_enable(true).unwrap();
+    eprintln!("I2S on: {st}");
+    assert!(st == PIN_CONFIG_SUCCESS || st == PIN_CONFIG_PIN_IN_USE);
+    if st == PIN_CONFIG_SUCCESS {
+        assert!(core.input_source_selectable(INPUT_SOURCE_I2S));
+        assert_eq!(core.set_input_source_and_wait(INPUT_SOURCE_I2S).unwrap(), PIN_CONFIG_SUCCESS);
+        let st = core.set_i2s_input_enable(false).unwrap();
+        eprintln!("I2S off while the source: {st}");
+        assert_eq!(st, PIN_CONFIG_OUTPUT_ACTIVE);
+        assert_eq!(core.set_input_source_and_wait(INPUT_SOURCE_USB).unwrap(), PIN_CONFIG_SUCCESS);
+    } else {
+        eprintln!("I2S held: {:?}", core.describe_pin_conflict(None, &[core.state.i2s_bck_pin, core.state.i2s_bck_pin + 1]));
+    }
+    // The source switch is applied on the device's main loop: the block
+    // stays the live source for a moment
+    let mut st = PIN_CONFIG_OUTPUT_ACTIVE;
+    for _ in 0..20 {
+        st = core.set_i2s_input_enable(false).unwrap();
+        if st != PIN_CONFIG_OUTPUT_ACTIVE {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("I2S off after the source moved: {st}");
+    assert_eq!(st, PIN_CONFIG_SUCCESS);
+    assert!(!core.input_source_selectable(INPUT_SOURCE_I2S));
+
+    // ADAT input (RP2350): refused with no pin, then on with a free pin
+    if core.state.platform_id == 1 {
+        assert_eq!(core.set_adat_input_enabled(false).unwrap(), PIN_CONFIG_SUCCESS);
+        assert_eq!(core.set_adat_input_pin(0xFF).unwrap(), PIN_CONFIG_SUCCESS);
+        let st = core.set_adat_input_enabled(true).unwrap();
+        eprintln!("ADAT input on with no pin: {st}");
+        assert_ne!(st, PIN_CONFIG_SUCCESS);
+        pin_refresh(&mut core, true);
+        let rows = core.pin_choices("adatRx", Some(PickerMode::Claim), pinmap::function::ADAT_RX, 0, 0, None, None, false);
+        let free = rows.iter().find(|r| r.enabled && r.note.is_none()).expect("a free pin").pin;
+        assert_eq!(core.set_adat_input_pin(free).unwrap(), PIN_CONFIG_SUCCESS);
+        let st = core.set_adat_input_enabled(true).unwrap();
+        eprintln!("ADAT input on GPIO {free}: {st}");
+        assert_eq!(st, PIN_CONFIG_SUCCESS);
+        assert!(core.input_source_selectable(INPUT_SOURCE_ADAT));
+        // Its pin cannot change while on
+        let st = core.set_adat_input_pin(0xFF).unwrap();
+        eprintln!("ADAT pin cleared while on: {st}");
+        assert_ne!(st, PIN_CONFIG_SUCCESS);
+        assert_eq!(core.set_adat_input_enabled(false).unwrap(), PIN_CONFIG_SUCCESS);
+        assert_eq!(core.set_adat_input_pin(0xFF).unwrap(), PIN_CONFIG_SUCCESS);
+    }
+
+    // Back to how it was
+    if mask0 & INPUT_ENABLE_I2S != 0 {
+        let _ = core.set_i2s_input_enable(true);
+    }
+    let _ = core.set_spdif_rx_count(count0.clamp(1, 4));
+    let _ = core.set_spdif_rx_enable(mask0 & INPUT_ENABLE_SPDIF != 0);
+    let got = reread(&mut core);
+    eprintln!("restored: mask {:#x} count {}", got.input_enable_mask, got.spdif_rx_count);
+}
+
+/// A slot switched to PWM: L/R pins on one slice, the PWM claims, the
+/// quality level; then back.
+#[test]
+#[ignore]
+fn hw_pwm_slot() {
+    let mut core = pin_core();
+    let types: Vec<u8> = core.state.output_types[..core.state.num_pin_outputs as usize].to_vec();
+    let slot = core.state.num_pin_outputs - 1;
+    let s = slot as usize;
+    let level0 = core.state.pwm_levels[s];
+    // PWM needs 3 ms or more
+    core.fetch_output_latency().unwrap();
+    let latency0 = core.state.latency.requested_id;
+    if latency0 < 4 {
+        core.set_output_latency(4).unwrap();
+        wait_latency(&mut core);
+    }
+
+    // The pair picker: even GPIO and the next, free
+    pin_refresh(&mut core, true);
+    let rows = core.pin_choices(&format!("pwm:{slot}"), Some(PickerMode::Claim), pinmap::function::PWM_OUT, slot, 0, None,
+                                Some(core.state.output_pins[s]), false);
+    eprintln!("PWM rows for slot {slot}: {:?}", rows.iter().map(|r| (r.pin, r.enabled, r.note.clone())).collect::<Vec<_>>());
+    let pair = rows.iter().find(|r| r.enabled && r.note.is_none() && r.pin % 2 == 0).expect("a free PWM pair").pin;
+    let (problems, notes) = core.move_output_pins(&[(s, pair)], false);
+    eprintln!("slot {slot} to GPIO {pair}: {problems:?} {notes:?}");
+    assert!(problems.is_empty());
+    let st = core.set_output_pin_r(slot, pair + 1).unwrap();
+    assert_eq!(st, PIN_CONFIG_SUCCESS);
+    let st = core.set_output_type(slot, OUTPUT_TYPE_PWM).unwrap();
+    eprintln!("slot {slot} to PWM: {st}");
+    assert_eq!(st, PIN_CONFIG_SUCCESS);
+    core.set_pwm_level(slot, 0).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let got = reread(&mut core);
+    eprintln!("types {:?} pins {:?} R {:?} levels {:?}", got.output_types, got.output_pins, got.output_pins_r, got.pwm_levels);
+    assert_eq!(got.output_types[s], OUTPUT_TYPE_PWM);
+    assert_eq!((got.output_pins[s], got.output_pins_r[s]), (pair, pair + 1));
+    assert_eq!(got.pwm_levels[s], 0);
+    pin_refresh(&mut core, true);
+    let claims = core.pin_map().claims.clone();
+    let mine: Vec<_> = claims.iter().filter(|c| c.index == slot && c.function == pinmap::function::PWM_OUT && c.active).collect();
+    eprintln!("PWM claims {mine:?}");
+    assert!(mine.iter().any(|c| c.gpio == pair && c.role == 0));
+    assert!(mine.iter().any(|c| c.gpio == pair + 1 && c.role == 1));
+    let names: Vec<String> = mine.iter().map(|c| core.pin_namer().owner_name(c)).collect();
+    eprintln!("owners {names:?}");
+    // The right pin is held: another output cannot take it
+    let st = core.set_output_pin(0, pair + 1).unwrap();
+    assert_eq!(st, PIN_CONFIG_PIN_IN_USE);
+    eprintln!("{:?}", core.describe_pin_conflict(Some((pinmap::function::OUTPUT, 0)), &[pair + 1]));
+
+    // Back
+    core.set_pwm_level(slot, level0).unwrap();
+    restore_outputs(&mut core, &types);
+    if core.state.latency.requested_id != latency0 {
+        core.set_output_latency(latency0).unwrap();
+        wait_latency(&mut core);
+    }
+    let got = reread(&mut core);
+    eprintln!("restored: types {:?} pins {:?} R {:?} levels {:?}", got.output_types, got.output_pins, got.output_pins_r, got.pwm_levels);
+    assert_eq!(&got.output_types[..types.len()], &types[..]);
+}

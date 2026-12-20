@@ -2,35 +2,29 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import "../components"
 
-// A row that picks a GPIO. Lists the user-wirable pins that nothing else
-// holds (the current pin always stays listed); `accept` narrows the list
-// further (e.g. MCK-capable pins), `allowUnset` adds "Not set" (0xFF).
+// A row that picks a GPIO from the device's availability answer for one
+// function (see PinPicker): held pins are listed with their owner, disabled
+// while the function is in use, marked "held by" while it is off.
 SettingsRow {
     id: row
-    property int pin: 0xFF
-    property var accept: null              // function(pin) -> bool
-    property var alsoTaken: []             // pins this page holds for something else
-    property var sharable: []              // owners this pin may share with
-    property bool allowUnset: false
-    property string unsetText: "Not set"
-    property int menuWidth: 120
+    property alias key: picker.key
+    property alias fn: picker.fn
+    property alias fnIndex: picker.fnIndex
+    property alias role: picker.role
+    property alias group: picker.group
+    property alias pin: picker.pin
+    property alias mode: picker.mode
+    property alias blocked: picker.blocked
+    property alias shareable: picker.shareable
+    property alias extraRows: picker.extraRows
+    property alias rowTitle: picker.rowTitle
+    property alias faceTitle: picker.faceTitle
+    property int menuWidth: 108
     signal chosen(int pin)
 
-    // The page's SettingsContext
-    readonly property var ctx: {
-        for (var p = parent; p; p = p.parent) if (p.ctx !== undefined) return p.ctx
-        return null
-    }
-    readonly property var options: {
-        bridge.hardware; controlSurfaces.revision   // re-evaluate when anything changes
-        return ctx ? ctx.pinOptions(pin, accept, sharable, allowUnset, unsetText) : []
-    }
-
-    StyledComboBox {
-        macForm: true
+    PinPicker {
+        id: picker
         width: isMacOS ? Math.max(92, implicitWidth) : row.menuWidth
-        model: row.options.map(function(o) { return o.text })
-        currentIndex: row.ctx ? row.ctx.optionIndex(row.options, row.pin) : -1
-        onActivated: if (row.options[index].value !== row.pin) row.chosen(row.options[index].value)
+        onPicked: row.chosen(pin)
     }
 }

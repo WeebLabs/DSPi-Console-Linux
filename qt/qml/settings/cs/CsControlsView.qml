@@ -65,8 +65,28 @@ Column {
         function onReloaded() { view.cancelLearn(); view.seed() }
         function onLearnFinished(state, protocol, code) { view.finishLearn(state, protocol, code) }
     }
-    Component.onCompleted: seed()
-    Component.onDestruction: { cancelLearn(); controlSurfaces.watchDisplay = false }
+    Component.onCompleted: { seed(); syncCsWatch() }
+    Component.onDestruction: {
+        cancelLearn(); controlSurfaces.watchDisplay = false
+        for (var i = 0; i < csWatched.length; i++) bridge.watchCsPins(csWatched[i], false)
+    }
+
+    // The device's pin answers are fetched for the open cards and the slot
+    // a new control would take (macOS watchesCsSlots)
+    readonly property var csWatchSlots: {
+        var list = []
+        for (var k in expanded) if (expanded[k]) list.push(Number(k))
+        if (firstFreeSlot >= 0 && list.indexOf(firstFreeSlot) < 0) list.push(firstFreeSlot)
+        return list
+    }
+    property var csWatched: []
+    onCsWatchSlotsChanged: syncCsWatch()
+    function syncCsWatch() {
+        var now = csWatchSlots, i
+        for (i = 0; i < csWatched.length; i++) if (now.indexOf(csWatched[i]) < 0) bridge.watchCsPins(csWatched[i], false)
+        for (i = 0; i < now.length; i++) if (csWatched.indexOf(now[i]) < 0) bridge.watchCsPins(now[i], true)
+        csWatched = now.slice()
+    }
 
     function setDraft(slot, b) { var d = drafts.slice(); d[slot] = b; drafts = d }
     function setIrDraft(sub, c) { var d = irDrafts.slice(); d[sub] = c; irDrafts = d }
@@ -453,12 +473,13 @@ Column {
                 visible: active
                 sourceComponent: Column {
                     width: parent ? parent.width : 400
-                    CsPickerRow {
+                    CsPinRow {
                         title: "GPIO"
                         detail: cs.pinDetail(cs.typeIr)
-                        options: { bridge.hardware; return cs.pinCandidates(card.slot, card.b, false).map(function (p) { return { value: p, text: "GPIO " + p } }) }
-                        value: card.b.gpio0
-                        onChosen: { var nb = cs.copy(card.b); nb.gpio0 = value; view.setDraft(card.slot, nb) }
+                        slot: card.slot
+                        type: cs.typeIr
+                        pin: card.b.gpio0
+                        onChosen: { var nb = cs.copy(card.b); nb.gpio0 = pin; view.setDraft(card.slot, nb) }
                     }
                     CsSwitchRow {
                         title: cs.invertTitle(cs.typeIr)
@@ -543,12 +564,13 @@ Column {
                             }
                         }
                     }
-                    CsPickerRow {
+                    CsPinRow {
                         title: "GPIO"
                         detail: cs.pinDetail(card.b.type)
-                        options: { bridge.hardware; return cs.pinCandidates(card.slot, card.b, false).map(function (p) { return { value: p, text: "GPIO " + p } }) }
-                        value: card.b.gpio0
-                        onChosen: aux.setB("gpio0", value)
+                        slot: card.slot
+                        type: card.b.type
+                        pin: card.b.gpio0
+                        onChosen: aux.setB("gpio0", pin)
                     }
                     CsSwitchRow {
                         title: cs.invertTitle(card.b.type)

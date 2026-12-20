@@ -114,6 +114,10 @@ QVariantMap CsController::apply(const QVariantMap &op) {
     QVariantMap r = call(QJsonDocument(QJsonObject::fromVariantMap(op)).toJson(QJsonDocument::Compact));
     reload();
     const QString kind = op.value("op").toString();
+    // A binding change, save or revert moves pins; forced, since a Control
+    // Surfaces busy state is not part of the pin generation (macOS)
+    if (kind == "binding" || kind == "save" || kind == "revert")
+        m_bridge->refreshPinMap(true);
     if (kind == "macroFire" && r.value("ok").toBool()) {
         m_macroPolls = 0;
         m_macroPoll.start();

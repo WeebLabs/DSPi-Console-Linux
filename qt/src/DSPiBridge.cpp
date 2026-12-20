@@ -1,6 +1,7 @@
 #include "DSPiBridge.h"
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QCoreApplication>
 #include <QDebug>
 #include <QSettings>
@@ -185,6 +186,7 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
             if (self->m_selectedSerial == ser) {
                 dspi_disconnect(self->m_core);
                 self->m_selectedSerial.clear();
+                self->loadPinMap();
                 self->markAllDirty();
                 emit self->stateChanged();
                 emit self->statusChanged();
@@ -437,6 +439,15 @@ void DSPiBridge::processNotifications()
         emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN);
     // A board or source name was stored (by anyone): its labels follow
     if (r.flags & NOTIFY_NAMES) rememberDeviceName();
+    // The pin map: a whole-state invalidation re-reads it whatever the
+    // generation says (and a preset load or bulk apply may have replaced
+    // pins); otherwise only when the generation moved (macOS)
+    if (r.flags & NOTIFY_PIN_RESYNC) {
+        refreshPinMap(true);
+        if (r.flags & NOTIFY_PIN_RESTORED) reportPinSubstitutions();
+    } else if ((r.flags & NOTIFY_PIN_MAP) && m_pinMap.value("generation").toUInt() != r.pin_generation) {
+        refreshPinMap(false);
+    }
     if (!(r.flags & NOTIFY_STATE)) {
         if (r.flags & NOTIFY_NAMES) emit stateChanged();
         return;
@@ -1303,6 +1314,13 @@ void DSPiBridge::selectDevice(const QString &serial) {
     else
         dspi_capture_baseline(m_core);
     rememberDeviceName();
+    // Generation, GPIO set and owners; the per-function sweep waits for a pin
+    // view to open. Boot validates the stored pins and may have replaced some.
+    m_pinRetrySoon = m_pinRetryLater = 0;
+    if (usable()) {
+        refreshPinMap(true);
+        reportPinSubstitutions();
+    }
     if (usable()) dspi_rta_start(m_core);     // probes for the spectrum analyser
     markAllDirty();
 
@@ -1321,6 +1339,7 @@ void DSPiBridge::selectDevice(const QString &serial) {
 void DSPiBridge::disconnectDevice() {
     dspi_disconnect(m_core);
     m_selectedSerial.clear();
+    loadPinMap();
     markAllDirty();
     emit stateChanged();
     emit statusChanged();
@@ -1778,15 +1797,149 @@ int DSPiBridge::hardwareEdited(int status) {
     if (status == PIN_CONFIG_SUCCESS && state()->output_config_mode == 0)
         m_hardwareUnsaved = true;
     emit stateChanged();
+    // Whatever the outcome the pins may have moved (or the refusal changed
+    // nothing, and the re-read costs one GET)
+    refreshPinMap(false);
     return status;
 }
 
-QVariantList DSPiBridge::validPins() const {
-    // GPIOs a user can wire on a Pico (23-25 are internal), as on macOS
-    QVariantList pins;
-    for (int g = 0; g <= 28; g++)
-        if (g < 23 || g > 25) pins.append(g);
-    return pins;
+// ── Pin map ──
+
+void DSPiBridge::loadPinMap() {
+    QVariantMap m;
+    if (deviceOpen()) {
+        QByteArray buf(16 * 1024, '\0');
+        uint32_t needed = dspi_pin_map_json(m_core, buf.data(), uint32_t(buf.size()));
+        if (needed > uint32_t(buf.size())) {
+            buf.resize(int(needed));
+            needed = dspi_pin_map_json(m_core, buf.data(), uint32_t(buf.size()));
+        }
+        buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
+        m = QJsonDocument::fromJson(buf).object().toVariantMap();
+    }
+    if (m == m_pinMap) return;
+    m_pinMap = m;
+    emit pinMapChanged();
+}
+
+void DSPiBridge::refreshPinMap(bool force) {
+    if (!usable()) {
+        loadPinMap();
+        return;
+    }
+    const uint32_t r = dspi_pin_map_refresh(m_core, force);
+    if (r & PINMAP_CHANGED) loadPinMap();
+    // A BUSY answer (a Control Surfaces revert holds two sets of bindings)
+    // retries shortly; a lock or timeout later, keeping the old data (macOS)
+    if (r & PINMAP_RETRY_SOON) {
+        if (!m_pinRetryPending && ++m_pinRetrySoon <= 20) {
+            m_pinRetryPending = true;
+            QTimer::singleShot(250, this, [this]() { m_pinRetryPending = false; refreshPinMap(true); });
+        }
+    } else if (r & PINMAP_RETRY_LATER) {
+        if (!m_pinRetryPending && ++m_pinRetryLater <= 5) {
+            m_pinRetryPending = true;
+            QTimer::singleShot(2000, this, [this]() { m_pinRetryPending = false; refreshPinMap(true); });
+        }
+    } else {
+        m_pinRetrySoon = m_pinRetryLater = 0;
+    }
+}
+
+void DSPiBridge::watchPinMap(bool on) {
+    dspi_pin_map_watch(m_core, on);
+    if (on) scheduleWatchRefresh();
+}
+
+void DSPiBridge::watchCsPins(int slot, bool on) {
+    if (slot < 0 || slot > 255) return;
+    dspi_pin_map_watch_cs(m_core, uint8_t(slot), on);
+    if (on) scheduleWatchRefresh();
+}
+
+// Every picker on a page watches: one refresh once they have all registered
+void DSPiBridge::scheduleWatchRefresh() {
+    if (m_pinWatchRefresh) return;
+    m_pinWatchRefresh = true;
+    QTimer::singleShot(0, this, [this]() { m_pinWatchRefresh = false; refreshPinMap(false); });
+}
+
+void DSPiBridge::reportPinSubstitutions() {
+    char buf[512];
+    if (dspi_pin_substitutions(m_core, buf, sizeof buf))
+        showNotice(QString::fromUtf8(buf), "The device replaced these functions' pins, or switched them off, because a "
+                   "stored pin was taken or invalid. Check them in Settings.", 12);
+}
+
+QVariantList DSPiBridge::pinChoices(const QString &key, int function, int index, int role, int group, int current,
+                                    int mode, bool shareable) const {
+    QByteArray buf(8192, '\0');
+    const QByteArray k = key.toUtf8();
+    uint32_t needed = dspi_pin_choices(m_core, k.constData(), int8_t(qBound(-1, mode, 1)), uint8_t(function),
+                                       uint8_t(index), uint8_t(role), int8_t(qBound(-1, group, 1)),
+                                       uint8_t(qBound(0, current, 255)), shareable, buf.data(), uint32_t(buf.size()));
+    if (needed > uint32_t(buf.size())) return {};
+    buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
+    return QJsonDocument::fromJson(buf).array().toVariantList();
+}
+
+QString DSPiBridge::pinOwner(int pin, int function, int index) const {
+    char buf[256];
+    if (pin < 0 || pin > 63) return {};
+    return dspi_pin_owner(m_core, uint8_t(pin), uint8_t(function), uint8_t(index), buf, sizeof buf)
+        ? QString::fromUtf8(buf) : QString();
+}
+
+QString DSPiBridge::pinStartWarning(const QString &key, int function, int index, int pin) const {
+    char buf[256];
+    if (pin < 0 || pin > 254) return {};
+    const QByteArray k = key.toUtf8();
+    return dspi_pin_start_warning(m_core, k.constData(), uint8_t(function), uint8_t(index), uint8_t(pin), buf, sizeof buf)
+        ? QString::fromUtf8(buf) : QString();
+}
+
+QString DSPiBridge::pinStoredNote(int pin, int function, int index) const {
+    char buf[256];
+    if (pin < 0 || pin > 63) return {};
+    return dspi_pin_stored_note(m_core, uint8_t(pin), uint8_t(function), uint8_t(index), buf, sizeof buf)
+        ? QString::fromUtf8(buf) : QString();
+}
+
+QString DSPiBridge::pinConflict(int function, int index, const QVariantList &pins) const {
+    if (!usable()) return {};
+    QVector<uint8_t> list;
+    for (const QVariant &v : pins)
+        if (v.toInt() >= 0 && v.toInt() < 64) list.append(uint8_t(v.toInt()));
+    char buf[512];
+    return dspi_pin_conflict(m_core, uint8_t(function), uint8_t(index), list.constData(), uint32_t(list.size()),
+                             buf, sizeof buf) ? QString::fromUtf8(buf) : QString();
+}
+
+QVariantMap DSPiBridge::moveOutputPins(const QVariantList &pins, bool resetRight) {
+    if (!usable()) return { { "problems", QStringList { "Device not connected" } }, { "notes", QStringList() } };
+    QVector<uint8_t> list;
+    for (const QVariant &v : pins) list.append(uint8_t(qBound(0, v.toInt(), 255)));
+    auto *s = state();
+    QByteArray before(reinterpret_cast<const char *>(s->output_pins), MAX_PHYSICAL_OUTPUTS);
+    before.append(reinterpret_cast<const char *>(s->output_pins_r), MAX_PHYSICAL_OUTPUTS);
+    before.append(reinterpret_cast<const char *>(s->output_types), MAX_PHYSICAL_OUTPUTS);
+    QByteArray buf(4096, '\0');
+    uint32_t needed = dspi_move_output_pins(m_core, list.constData(), uint32_t(list.size()), resetRight,
+                                            buf.data(), uint32_t(buf.size()));
+    buf.truncate(int(qBound<uint32_t>(1, needed, uint32_t(buf.size())) - 1));
+    QByteArray after(reinterpret_cast<const char *>(s->output_pins), MAX_PHYSICAL_OUTPUTS);
+    after.append(reinterpret_cast<const char *>(s->output_pins_r), MAX_PHYSICAL_OUTPUTS);
+    after.append(reinterpret_cast<const char *>(s->output_types), MAX_PHYSICAL_OUTPUTS);
+    // Unsaved only if something actually moved
+    hardwareEdited(before != after ? PIN_CONFIG_SUCCESS : PIN_CONFIG_INVALID_PIN);
+    return QJsonDocument::fromJson(buf).object().toVariantMap();
+}
+
+int DSPiBridge::setOutputPinR(int slot, int pin) { return hardwareEdited(dspi_set_output_pin_r(m_core, slot, pin)); }
+int DSPiBridge::setSpdifRxCount(int count) { return hardwareEdited(dspi_set_spdif_rx_count(m_core, count)); }
+
+void DSPiBridge::setPwmLevel(int slot, int level) {
+    hardwareEdited(dspi_set_pwm_level(m_core, slot, level) ? PIN_CONFIG_SUCCESS : 0xFF);
 }
 
 QVariantMap DSPiBridge::hardware() const {
@@ -1798,6 +1951,7 @@ QVariantMap DSPiBridge::hardware() const {
     m["outputPins"] = list(s->output_pins, s->num_pin_outputs);
     m["outputTypes"] = list(s->output_types, s->num_pin_outputs);
     m["outputPinsR"] = list(s->output_pins_r, s->num_pin_outputs);
+    m["pwmLevels"] = list(s->pwm_levels, s->num_pin_outputs);
     m["bckPin"] = int(s->i2s_bck_pin);
     m["bckPinSlave"] = int(s->i2s_bck_pin_slave);
     m["clockPinMode"] = int(s->i2s_clock_pin_mode);
@@ -1809,6 +1963,7 @@ QVariantMap DSPiBridge::hardware() const {
     m["spdifRxPins"] = list(s->spdif_rx_pins, 4);
     m["spdifMask"] = int(s->spdif_inputs_enabled);
     m["spdifEnabled"] = (s->input_enable_mask & INPUT_ENABLE_SPDIF) != 0;
+    m["spdifCount"] = int(s->spdif_rx_count);
     m["i2sEnabled"] = (s->input_enable_mask & INPUT_ENABLE_I2S) != 0;
     m["i2sRxPins"] = list(s->i2s_rx_pins, 4);
     m["i2sChannels"] = int(s->i2s_input_channels);
@@ -1841,57 +1996,6 @@ QVariantMap DSPiBridge::hardware() const {
     m["i2cStatus"] = int(s->ctrl_status.i2c_last_status);
     m["ctrlProtocol"] = int(s->ctrl_status.protocol_version);
     return m;
-}
-
-QVariantList DSPiBridge::pinOwners() const {
-    auto *s = state();
-    QVariantList owners;
-    auto add = [&](int pin, const QString &owner, const QString &role) {
-        if (pin < 0 || pin > 47) return;
-        QVariantMap m; m["pin"] = pin; m["owner"] = owner; m["role"] = role; owners.append(m);
-    };
-    int n = s->num_pin_outputs;
-    for (int i = 0; i < n && i < MAX_PHYSICAL_OUTPUTS; i++) {
-        const QString pair = QString("Output %1/%2").arg(2 * i + 1).arg(2 * i + 2);
-        // A PWM pair drives its R channel from a pin of its own
-        if (s->output_types[i] == 2) {
-            add(s->output_pins[i], pair + " L", "output");
-            add(s->output_pins_r[i], pair + " R", "output");
-        } else {
-            add(s->output_pins[i], pair, "output");
-        }
-    }
-    if (s->adat_out_enabled) add(s->adat_out_pin, "ADAT Output", "output");
-    // The bit clock pair is always held for I2S, as on macOS
-    add(s->i2s_bck_pin, "I2S BCK", "clock");
-    add(s->i2s_bck_pin + 1, "I2S LRCLK", "clock");
-    if (s->i2s_clock_pin_mode == 1) {
-        add(s->i2s_bck_pin_slave, "I2S Slave BCK", "clock");
-        add(s->i2s_bck_pin_slave + 1, "I2S Slave LRCLK", "clock");
-    }
-    if (s->mck_enabled) add(s->mck_pin, "I2S MCK", "clock");
-    for (int k = 0; k < 4; k++)
-        if (s->spdif_inputs_enabled & (1u << k))
-            add(s->spdif_rx_pins[k], (s->spdif_inputs_enabled & ~1u) ? QString("S/PDIF RX %1").arg(k + 1)
-                                                                    : QStringLiteral("S/PDIF RX"), "input");
-    for (int p = 0; p < qMin(4, int(s->i2s_input_channels) / 2); p++)
-        add(s->i2s_rx_pins[p], QString("I2S Data %1").arg(p + 1), "input");
-    if (s->adat_input_enabled && s->adat_input_pin != 0xFF) add(s->adat_input_pin, "ADAT Input", "input");
-    if (s->dac_mute_enabled && s->dac_mute_pin != 0xFF) add(s->dac_mute_pin, "DAC Mute", "other");
-    if (s->uart.enabled) {
-        add(s->uart.tx_pin, "UART TX", "control");
-        add(s->uart.rx_pin, "UART RX", "control");
-    }
-    if (s->i2c.enabled) {
-        add(s->i2c.sda_pin, "I2C SDA", "control");
-        add(s->i2c.scl_pin, "I2C SCL", "control");
-    }
-    // Control surface bindings hold their pins while they're live
-    uint8_t pins[2 * 16], bindingSlot[2 * 16];
-    const uint32_t uses = qMin<uint32_t>(dspi_cs_pin_uses(m_core, pins, bindingSlot, 32), 32);
-    for (uint32_t i = 0; i < uses; i++)
-        add(pins[i], QString("Control Surface %1").arg(bindingSlot[i] + 1), "control");
-    return owners;
 }
 
 int DSPiBridge::setOutputType(int slot, int kind) { return hardwareEdited(dspi_set_output_type(m_core, slot, kind)); }
@@ -1927,6 +2031,7 @@ void DSPiBridge::setLgSoundSync(bool enabled) {
 
 void DSPiBridge::setDacMute(bool enabled, bool activeLow, int pin, int holdMs, int releaseMs) {
     if (!dspi_set_dac_mute(m_core, enabled, activeLow, pin, holdMs, releaseMs)) {
+        refreshPinMap(false);
         emit dacMuteApplied(false);
         return;
     }
@@ -1941,16 +2046,12 @@ void DSPiBridge::setDacMute(bool enabled, bool activeLow, int pin, int holdMs, i
         // pin reads back disabled (or on the old pin): say who holds it
         // (macOS confirmDacHwMuteConfig)
         if (enabled && (!s->dac_mute_enabled || s->dac_mute_pin != pin)) {
-            QStringList holders;
-            for (const QVariant &v : pinOwners()) {
-                const QVariantMap o = v.toMap();
-                if (o["pin"].toInt() == pin && o["owner"].toString() != "DAC Mute") holders.append(o["owner"].toString());
-            }
+            const QString who = pinConflict(9 /* DAC mute */, 0, { pin });
             showNotice(s->dac_mute_enabled ? "DAC mute kept its old pin" : "DAC mute was not enabled",
-                       holders.isEmpty() ? QString("GPIO %1 could not be claimed").arg(pin)
-                                         : QString("GPIO %1 is held by %2").arg(pin).arg(holders.join(", ")));
+                       who.isEmpty() ? QString("GPIO %1 could not be claimed").arg(pin) : who);
         }
         emit stateChanged();
+        refreshPinMap(false);
         emit dacMuteApplied(kept);
     });
 }
@@ -1964,6 +2065,7 @@ void DSPiBridge::setUart(bool enabled, int txPin, int rxPin, bool notify, int ba
     QTimer::singleShot(250, this, [this]() {
         dspi_fetch_ctrl_ifaces(m_core);
         emit stateChanged();
+        refreshPinMap(false);
         emit ctrlIfaceApplied(0, state()->ctrl_status.uart_last_status);
     });
 }
@@ -1974,6 +2076,7 @@ void DSPiBridge::setI2c(bool enabled, int sdaPin, int sclPin, int address) {
     QTimer::singleShot(250, this, [this]() {
         dspi_fetch_ctrl_ifaces(m_core);
         emit stateChanged();
+        refreshPinMap(false);
         emit ctrlIfaceApplied(1, state()->ctrl_status.i2c_last_status);
     });
 }

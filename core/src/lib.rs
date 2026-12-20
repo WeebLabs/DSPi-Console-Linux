@@ -11,6 +11,7 @@
 
 pub mod bandwriter;
 pub mod pinio;
+pub mod pinmap;
 pub mod upmix;
 #[cfg(test)]
 mod hwtest;
@@ -54,6 +55,8 @@ pub struct DspiCore {
     pub(crate) cs: cs::CsState,
     /// The state when it last matched the active preset (unsaved changes)
     pub(crate) baseline: Option<Box<DspState>>,
+    /// The board's pin map, per connection
+    pub(crate) pin_map: pinmap::PinMapStore,
     hotplug_callback: Option<(DeviceEventCallback, *mut c_void)>,
 }
 
@@ -68,6 +71,7 @@ impl DspiCore {
             state: DspState::default(),
             cs: cs::CsState::default(),
             baseline: None,
+            pin_map: pinmap::PinMapStore::default(),
             hotplug_callback: None,
         }
     }
@@ -285,6 +289,7 @@ pub extern "C" fn dspi_select_device(core: *mut FfiCore, serial: *const c_char) 
             c.state = DspState::default();
             c.cs = cs::CsState::default();
             c.baseline = None;
+            c.pin_map.reset();
         }
         ok
     })
@@ -292,7 +297,10 @@ pub extern "C" fn dspi_select_device(core: *mut FfiCore, serial: *const c_char) 
 
 #[no_mangle]
 pub extern "C" fn dspi_disconnect(core: *mut FfiCore) {
-    with_core(core, |c| c.device_manager.disconnect());
+    with_core(core, |c| {
+        c.device_manager.disconnect();
+        c.pin_map.reset();
+    });
 }
 
 #[no_mangle]
@@ -1690,6 +1698,131 @@ pub extern "C" fn dspi_cs_pin_uses(core: *mut FfiCore, pins: *mut u8, slots: *mu
         }
     }
     uses.len() as u32
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// FFI — Pin map (pin availability from the board)
+// ═══════════════════════════════════════════════════════════════════
+
+/// A pin view appeared (`on`) or went away. While any is on screen a
+/// refresh also sweeps every function's availability.
+#[no_mangle]
+pub extern "C" fn dspi_pin_map_watch(core: *mut FfiCore, on: bool) {
+    with_core(core, |c| c.pin_map.watch(on));
+}
+
+/// A Control Surfaces slot editor appeared or went away: a refresh fetches
+/// every binding type's availability for the slot.
+#[no_mangle]
+pub extern "C" fn dspi_pin_map_watch_cs(core: *mut FfiCore, slot: u8, on: bool) {
+    with_core(core, |c| c.pin_map.watch_cs(slot, on));
+}
+
+/// Re-read the pin map if its generation moved (`force`: whatever the
+/// generation says). Returns `PINMAP_CHANGED`, `PINMAP_RETRY_SOON` (a BUSY
+/// answer: retry in 250 ms) and `PINMAP_RETRY_LATER` (a lock or timeout:
+/// retry in 2 s) bits.
+#[no_mangle]
+pub extern "C" fn dspi_pin_map_refresh(core: *mut FfiCore, force: bool) -> u32 {
+    with_core(core, |c| c.refresh_pin_map(force))
+}
+
+/// The pin map as JSON {support, unavailableReason, generation, swept, gpios,
+/// claims [{gpio, fn, index, active, role, csType, owner, group}], avail and
+/// cs {key: {status, flags, inUse, startOk, unassigned, stateBlocked, groups,
+/// roles}}}. Returns the length needed.
+#[no_mangle]
+pub extern "C" fn dspi_pin_map_json(core: *mut FfiCore, buf: *mut c_char, len: u32) -> u32 {
+    let out = with_core(core, |c| c.pin_map_json());
+    copy_text(&out.to_string(), buf, len)
+}
+
+/// Rows for a pin picker as JSON [{pin, enabled, note}] (note null for a
+/// free pin). `key` is an availability key ("output:0", "pwm:1", "bck:0",
+/// "mck", "spdif:2", "i2s:0", "dac", "adatTx", "adatRx", "uart", "i2c",
+/// "cs:<slot>:<type>"); `mode` -1 follows the function's in-use flag, 0 claim,
+/// 1 store; `group` -1 = every group; `current` 0xFF = none; `shareable` adds
+/// a button's shareable pins. Returns the length needed.
+#[no_mangle]
+pub extern "C" fn dspi_pin_choices(core: *mut FfiCore, key: *const c_char, mode: i8, function: u8, index: u8, role: u8,
+                                   group: i8, current: u8, shareable: bool, buf: *mut c_char, len: u32) -> u32 {
+    let key = c_str(key).unwrap_or("");
+    let mode = match mode {
+        0 => Some(pinmap::PickerMode::Claim),
+        1 => Some(pinmap::PickerMode::Store),
+        _ => None,
+    };
+    let rows = with_core(core, |c| {
+        c.pin_choices(key, mode, function, index, role as usize, (group >= 0).then_some(group as usize),
+                      (current != 0xFF).then_some(current), shareable)
+    });
+    let out: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| serde_json::json!({ "pin": r.pin, "enabled": r.enabled, "note": r.note }))
+        .collect();
+    copy_text(&serde_json::Value::Array(out).to_string(), buf, len)
+}
+
+/// Active owners of `pin` other than `function` at `index` (function 0 =
+/// exclude nothing), from the cached claims. False when nobody else holds it.
+#[no_mangle]
+pub extern "C" fn dspi_pin_owner(core: *mut FfiCore, pin: u8, function: u8, index: u8, buf: *mut c_char, len: u32) -> bool {
+    let who = with_core(core, |c| c.pin_owner(pin, (function != 0).then_some((function, index))));
+    who.is_some_and(|w| copy_out(&w, buf, len))
+}
+
+/// For a function that is off: "GPIO n is held by X. Free it before
+/// enabling." when switching it on would be refused. False otherwise.
+#[no_mangle]
+pub extern "C" fn dspi_pin_start_warning(core: *mut FfiCore, key: *const c_char, function: u8, index: u8, pin: u8,
+                                         buf: *mut c_char, len: u32) -> bool {
+    let key = c_str(key).unwrap_or("");
+    let w = with_core(core, |c| c.pin_start_warning(key, function, index, Some(pin)));
+    w.is_some_and(|w| copy_out(&w, buf, len))
+}
+
+/// ". Held by X; free it before enabling" for a pin stored on a function
+/// that is off while another holds it; empty otherwise.
+#[no_mangle]
+pub extern "C" fn dspi_pin_stored_note(core: *mut FfiCore, pin: u8, function: u8, index: u8, buf: *mut c_char, len: u32) -> bool {
+    let note = with_core(core, |c| c.pin_stored_note(pin, function, index));
+    copy_out(&note, buf, len)
+}
+
+/// Who holds `pins` ("GPIO n is held by X; ..."), from a fresh claim list,
+/// leaving out `function` at `index` (function 0 = nobody). For the message
+/// of a start refused on pins. False when nobody else holds them.
+#[no_mangle]
+pub extern "C" fn dspi_pin_conflict(core: *mut FfiCore, function: u8, index: u8, pins: *const u8, count: u32,
+                                    buf: *mut c_char, len: u32) -> bool {
+    let pins: Vec<u8> = if pins.is_null() { vec![] } else { unsafe { std::slice::from_raw_parts(pins, count as usize) }.to_vec() };
+    let text = with_core(core, |c| c.describe_pin_conflict((function != 0).then_some((function, index)), &pins));
+    text.is_some_and(|t| copy_out(&t, buf, len))
+}
+
+/// "Pins changed on load: <functions>" when the last restore (boot, preset
+/// load, bulk apply) replaced stored pins or switched functions off, from a
+/// fresh SYS.PIN_STATE. False when it changed nothing.
+#[no_mangle]
+pub extern "C" fn dspi_pin_substitutions(core: *mut FfiCore, buf: *mut c_char, len: u32) -> bool {
+    let text = with_core(core, |c| c.pin_substitutions());
+    text.is_some_and(|t| copy_out(&t, buf, len))
+}
+
+/// Move output data pins through the pin I/O routine (swaps through a free
+/// pin, PWM slots parked while their pair moves). `pins[i]` is slot i's new
+/// pin, 0xFF to leave the slot alone; `reset_right` also restores every PWM
+/// right pin to its default (Reset Pins). Writes JSON {problems, notes}.
+/// Returns the length needed.
+#[no_mangle]
+pub extern "C" fn dspi_move_output_pins(core: *mut FfiCore, pins: *const u8, count: u32, reset_right: bool,
+                                        buf: *mut c_char, len: u32) -> u32 {
+    let list: Vec<(usize, u8)> = if pins.is_null() { vec![] } else {
+        unsafe { std::slice::from_raw_parts(pins, count as usize) }
+            .iter().enumerate().filter(|(_, &p)| p != 0xFF).map(|(i, &p)| (i, p)).collect()
+    };
+    let (problems, notes) = with_core(core, |c| c.move_output_pins(&list, reset_right));
+    copy_text(&serde_json::json!({ "problems": problems, "notes": notes }).to_string(), buf, len)
 }
 
 /// Boards in BOOTSEL (Raspberry Pi's ROM loader, not DSPi) on the USB bus:

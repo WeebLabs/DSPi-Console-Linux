@@ -32,6 +32,8 @@ use crate::DspiCore;
 
 /// ADAT input pin that is not set (it ships unset).
 pub const ADAT_INPUT_PIN_UNSET: u8 = 0xFF;
+/// Default PWM right pin per output slot: each default data pin's partner.
+pub const OUTPUT_PIN_R_DEFAULTS: [u8; 4] = [7, 6, 9, 8];
 const I2S_CLOCK_PIN_MODE_SPLIT: u8 = 1;
 const I2S_CLOCK_MODE_SLAVE: u8 = 1;
 
@@ -884,47 +886,12 @@ impl<'a> CorePinIoDevice<'a> {
 
     fn free(&mut self, cmd: &VendorCommand, value: usize) -> Option<u64> {
         let d = self.core.dev().ok()?.get_len(cmd, value as u16, 24).ok()?;
-        // Header 8 bytes, then (valid u64, free u64) per group and role
-        (d.len() >= 24).then(|| read_u64_le(&d, 16))
+        crate::pinmap::PinAvailability::decode(&d).map(|a| a.masks[0][0].free)
     }
 
-    fn claims(&mut self) -> Option<Vec<(u8, u8, u8, u8)>> {
+    fn claims(&mut self) -> Option<Vec<crate::pinmap::PinClaim>> {
         let d = self.core.dev().ok()?.get_len(&vc::SYS::PIN_CLAIMS, 0, 256).ok()?;
-        if d.len() < 8 {
-            return None;
-        }
-        let n = d[4] as usize;
-        if d.len() < 8 + 4 * n {
-            return None;
-        }
-        Some((0..n).map(|i| (d[8 + 4 * i], d[9 + 4 * i], d[10 + 4 * i], d[11 + 4 * i])).collect())
-    }
-
-    /// macOS `ownerName`: who a claim belongs to.
-    fn owner_name(&self, function: u8, index: u8, meta: u8) -> String {
-        let i = index as usize;
-        let role = (meta >> 2) & 3;
-        let s = &self.core.state;
-        match function {
-            1 => format!("Output {}", i + 1),
-            13 => format!("Output {} PWM {}", i + 1, if role == 1 { "R" } else { "L" }),
-            3 => match (i, role == 1) {
-                (0, false) => "I2S BCK".into(),
-                (0, true) => "I2S LRCLK".into(),
-                (_, false) => "I2S Slave BCK".into(),
-                (_, true) => "I2S Slave LRCLK".into(),
-            },
-            4 => "I2S MCK".into(),
-            5 => "ADAT Output".into(),
-            6 => "ADAT Input".into(),
-            7 => if s.spdif_rx_count > 1 { format!("S/PDIF {} RX", i + 1) } else { "S/PDIF RX".into() },
-            8 => if s.platform_id == 1 { format!("I2S RX {}", i + 1) } else { "I2S RX".into() },
-            9 => "DAC Mute".into(),
-            10 => "UART Control".into(),
-            11 => "I2C Control".into(),
-            12 => format!("Control Surface {}", i + 1),
-            f => format!("Function {f}"),
-        }
+        crate::pinmap::decode_claims(&d).map(|(_, c)| c)
     }
 
     fn wait_read(&mut self, cmd: &VendorCommand, value: u16, want: u8) -> bool {
@@ -937,12 +904,6 @@ impl<'a> CorePinIoDevice<'a> {
         }
         false
     }
-}
-
-fn read_u64_le(d: &[u8], o: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&d[o..o + 8]);
-    u64::from_le_bytes(b)
 }
 
 impl PinIoDevice for CorePinIoDevice<'_> {
@@ -1017,23 +978,11 @@ impl PinIoDevice for CorePinIoDevice<'_> {
     }
 
     fn claimed_pins(&mut self) -> Option<HashSet<u8>> {
-        Some(self.claims()?.into_iter().map(|c| c.0).collect())
+        Some(self.claims()?.into_iter().map(|c| c.gpio).collect())
     }
 
     fn conflict_text(&mut self, pins: &[u8]) -> Option<String> {
-        let claims = self.claims()?;
-        let parts: Vec<String> = pins
-            .iter()
-            .filter_map(|&pin| {
-                let owners: Vec<String> = claims
-                    .iter()
-                    .filter(|&&(g, _, _, meta)| g == pin && meta & 3 == 0)
-                    .map(|&(_, f, i, meta)| self.owner_name(f, i, meta))
-                    .collect();
-                (!owners.is_empty()).then(|| format!("GPIO {pin} is held by {}", owners.join(", ")))
-            })
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
+        self.core.describe_pin_conflict(None, pins)
     }
 
     fn still_current(&mut self) -> bool {
@@ -1083,6 +1032,39 @@ impl DspiCore {
         let mut routine = PinIoApply::new(&mut dev, current, target);
         routine.run();
         (std::mem::take(&mut routine.problems), std::mem::take(&mut routine.notes))
+    }
+
+    /// Move output data pins (slot, pin) through the shared routine, which
+    /// swaps pins through a free one and parks a PWM slot on S/PDIF while its
+    /// pair moves (macOS `movePins`). `reset_right` also puts every right pin
+    /// back to its default (Reset Pins). The moved slots' pins and types are
+    /// re-read afterwards. Returns (problems, notes).
+    pub fn move_output_pins(&mut self, pins: &[(usize, u8)], reset_right: bool) -> (Vec<String>, Vec<String>) {
+        let current = self.current_pin_io_config(self.spdif_input_limit());
+        let Some(mut output_pins) = current.output_pins.clone() else { return (vec![], vec![]) };
+        for &(i, p) in pins {
+            if i < output_pins.len() {
+                output_pins[i] = p;
+            }
+        }
+        let mut target = PinIoConfig { output_pins: Some(output_pins), ..Default::default() };
+        if reset_right {
+            if let Some(r) = &current.output_pins_r {
+                target.output_pins_r = Some(r.iter().enumerate()
+                    .map(|(i, &p)| OUTPUT_PIN_R_DEFAULTS.get(i).copied().unwrap_or(p)).collect());
+            }
+        }
+        let result = self.apply_pin_io(target);
+        for &(i, _) in pins {
+            let _ = self.fetch_output_pin(i as u8);
+            let _ = self.fetch_output_pin_r(i as u8);
+            if let Ok(t) = self.dev().and_then(|d| d.get_u8(&vc::OUTPUT::TYPE, i as u16)) {
+                if let Some(x) = self.state.output_types.get_mut(i) {
+                    *x = t;
+                }
+            }
+        }
+        result
     }
 
     /// How many S/PDIF inputs this build has (INPUT.SPDIF_RX_CONFIG byte 0,

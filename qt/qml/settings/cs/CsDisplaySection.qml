@@ -105,12 +105,25 @@ Column {
             ds.host.setDraft(ds.slot, nb)
         }
     }
-    CsPickerRow {
-        title: "SDA/SCL Pins"
-        detail: "Clock and data pins are chosen in fixed pairs."
-        options: { bridge.hardware; return ds.cs.i2cSdaCandidates(ds.slot, ds.b).map(function (p) { return { value: p, text: "GPIO " + p + " / " + (p + 1) } }) }
-        value: ds.b.gpio0
-        onChosen: { var nb = ds.cs.copy(ds.b); nb.gpio0 = value; nb.gpio1 = value + 1; ds.host.setDraft(ds.slot, nb) }
+    // One pin per role; picking a pin on the other bus moves its partner
+    // there (macOS csDisplayPinRow)
+    CsPinRow {
+        title: "SDA Pin"
+        detail: "Serial data line."
+        slot: ds.slot
+        type: ds.cs.typeDisplay
+        role: 0
+        pin: ds.b.gpio0
+        onChosen: ds.host.setDraft(ds.slot, ds.cs.withDisplayPin(ds.b, ds.slot, 0, pin))
+    }
+    CsPinRow {
+        title: "SCL Pin"
+        detail: "Serial clock line, on the same I2C bus as SDA."
+        slot: ds.slot
+        type: ds.cs.typeDisplay
+        role: 1
+        pin: ds.b.gpio1
+        onChosen: ds.host.setDraft(ds.slot, ds.cs.withDisplayPin(ds.b, ds.slot, 1, pin))
     }
     CsPickerRow {
         title: "Address"

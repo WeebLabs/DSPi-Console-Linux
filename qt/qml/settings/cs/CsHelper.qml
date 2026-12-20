@@ -744,22 +744,20 @@ QtObject {
         return defaultOperands(b)
     }
 
-    // A fresh binding of `type` in `slot`, with free pins chosen
+    // A fresh binding of `type` in `slot`, with free pins chosen from the
+    // device's answer for the slot and type (macOS makeBinding)
     function makeBinding(type, slot) {
         var b = emptyBinding()
         if (type === typeNone) return b
         b.type = type
-        var valid = bridge.validPins
         if (type === typeIr || isAuxType(type)) {
-            var free = freePins(slot, false)
-            b.gpio0 = free.length > 0 ? free[0] : (valid.length > 0 ? valid[0] : 0)
+            var free = freePins(slot, type, 0)
+            b.gpio0 = free.length > 0 ? free[0] : fallbackPin()
             return b
         }
         if (type === typeDisplay) {
-            var pairs = i2cSdaCandidates(slot, null)
-            var sda = pairs.length > 0 ? pairs[0] : 0
-            if (pairs.length === 0) for (var k = 0; k < valid.length; k++) if (valid[k] % 2 === 0) { sda = valid[k]; break }
-            b.gpio0 = sda; b.gpio1 = sda + 1
+            var pair = freeI2CPair(slot)
+            b.gpio0 = pair.sda; b.gpio1 = pair.scl
             b.index = 6          // OLED 128x64 (SSD1306)
             b.value = 0          // the model's usual address
             return b
@@ -768,64 +766,71 @@ QtObject {
         b.noun = vn.length > 0 ? vn[0] : nounMasterVolume
         b.action = defaultAction(type, b.noun)
         var td = typeDesc(type)
-        var adc = !!td && td.pinClass === 1, twoPin = !!td && td.pins >= 2
-        var pins = freePins(slot, adc)
-        b.gpio0 = pins.length > 0 ? pins[0] : (adc ? 26 : (valid.length > 0 ? valid[0] : 0))
-        b.gpio1 = twoPin ? (pins.length > 1 ? pins[1] : (b.gpio0 === 0 ? 1 : 0)) : 0xFF
+        var twoPin = !!td && td.pins >= 2
+        var pins = freePins(slot, type, 0), a = csAvail(slot, type)
+        var valid = a && a.masks.length > 0 && a.masks[0][0] ? a.masks[0][0].valid : []
+        b.gpio0 = pins.length > 0 ? pins[0] : valid.length > 0 ? valid[0] : fallbackPin()
+        if (twoPin) {
+            var second = freePins(slot, type, 1).filter(function (p) { return p !== b.gpio0 })
+            b.gpio1 = second.length > 0 ? second[0] : (b.gpio0 === 0 ? 1 : 0)
+        } else {
+            b.gpio1 = 0xFF
+        }
         return defaultOperands(b)
     }
 
     // ── Pins ──
+    // Every pin rule (mux pairs, ADC pins, PWM slices, button sharing, the
+    // I2C bus the control interface holds) is the device's: the rows come
+    // from CS.BINDING_PIN_AVAIL for the slot and type
     function slotOwner(slot) { return "Control Surface " + (slot + 1) }
-    // Who holds a pin, not counting `slot` itself ("" = free)
-    function pinOwner(pin, slot) {
-        var owners = bridge.pinOwners()
-        for (var i = 0; i < owners.length; i++)
-            if (owners[i].pin === pin && owners[i].owner !== slotOwner(slot)) return owners[i].owner
-        return ""
+    function csAvail(slot, type) {
+        var m = bridge.pinMap
+        return m && m.cs ? m.cs["cs:" + slot + ":" + type] : undefined
     }
-    function freePins(slot, adcOnly) {
-        var base = adcOnly ? adcPins : bridge.validPins
-        return base.filter(function (p) { return pinOwner(p, slot) === "" })
+    // A pin to seed with when the device has not answered yet
+    function fallbackPin() {
+        var g = bridge.pinMap && bridge.pinMap.gpios ? bridge.pinMap.gpios : []
+        return g.length > 0 ? g[0] : 0
     }
-    // Every live binding on `pin` (but `slot`) is a button: a button may share it
-    function pinButtonShareable(pin, slot) {
-        var saw = false
-        for (var s = 0; s < slotCount; s++) {
-            if (s === slot || !isSlotActive(s)) continue
-            var b = bindings[s]
-            if (b.gpio0 !== pin && !(b.gpio1 !== 0xFF && b.gpio1 === pin)) continue
-            if (b.type !== typeButton) return false
-            saw = true
+    // Free pins for a binding of `type` in `slot` and `role`, in pin order,
+    // across groups
+    function freePins(slot, type, role) {
+        var a = csAvail(slot, type), out = []
+        for (var g = 0; a && g < a.masks.length; g++) {
+            var m = a.masks[g][role || 0]
+            if (m) for (var i = 0; i < m.free.length; i++) if (out.indexOf(m.free[i]) < 0) out.push(m.free[i])
         }
-        return saw
+        return out.sort(function (x, y) { return x - y })
     }
-    function pinCandidates(slot, rec, isSecond) {
-        var td = typeDesc(rec.type)
-        var adc = !!td && td.pinClass === 1, twoPin = !!td && td.pins >= 2
-        var base = adc ? adcPins : bridge.validPins
-        var sibling = twoPin ? (isSecond ? rec.gpio0 : rec.gpio1) : -1
-        var current = isSecond ? rec.gpio1 : rec.gpio0
-        var list = base.filter(function (p) {
-            if (p === sibling) return false
-            if (p === current) return true
-            if (pinOwner(p, slot) === "") return true
-            return rec.type === typeButton && pinButtonShareable(p, slot)
-        })
-        if (list.indexOf(current) < 0) list.unshift(current)
-        return list
+    // The first free SDA/SCL pair on one I2C bus
+    function freeI2CPair(slot) {
+        var a = csAvail(slot, typeDisplay)
+        for (var g = 0; a && g < a.masks.length; g++) {
+            var sda = a.masks[g][0] ? a.masks[g][0].free : [], scl = a.masks[g][1] ? a.masks[g][1].free : []
+            if (sda.length > 0 && scl.length > 0) return { sda: sda[0], scl: scl[0] }
+        }
+        var f = fallbackPin()
+        return { sda: f, scl: f + 1 }
     }
-    // SDA is an even GPIO whose odd neighbour is SCL; the I2C control
-    // interface's bus is off limits while it runs
-    function i2cSdaCandidates(slot, rec) {
-        var valid = bridge.validPins, hw = bridge.hardware
-        var blocked = hw.i2cLive ? ((hw.i2cSda >> 1) & 1) : -1
-        return valid.filter(function (sda) {
-            if (blocked >= 0 && ((sda >> 1) & 1) === blocked) return false
-            if (sda % 2 !== 0 || valid.indexOf(sda + 1) < 0) return false
-            if (rec && rec.type === typeDisplay && sda === rec.gpio0) return true
-            return pinOwner(sda, slot) === "" && pinOwner(sda + 1, slot) === ""
-        })
+    // The group (I2C bus) of `pin` for `role` in the slot's display answer, or -1
+    function displayGroup(slot, pin, role) {
+        var a = csAvail(slot, typeDisplay)
+        for (var g = 0; a && g < a.masks.length; g++)
+            if (a.masks[g][role] && a.masks[g][role].valid.indexOf(pin) >= 0) return g
+        return -1
+    }
+    // Picking a display pin on the other bus moves its partner there
+    function withDisplayPin(b, slot, role, pin) {
+        var nb = copy(b)
+        if (role === 0) nb.gpio0 = pin; else nb.gpio1 = pin
+        var g = displayGroup(slot, pin, role)
+        var partner = role === 0 ? nb.gpio1 : nb.gpio0
+        if (g >= 0 && displayGroup(slot, partner, 1 - role) !== g) {
+            var a = csAvail(slot, typeDisplay), m = a.masks[g][1 - role]
+            if (m && m.free.length > 0) { if (role === 0) nb.gpio1 = m.free[0]; else nb.gpio0 = m.free[0] }
+        }
+        return nb
     }
 
     // ── Wording ──

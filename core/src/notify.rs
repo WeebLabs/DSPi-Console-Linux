@@ -84,6 +84,15 @@ pub const NOTIFY_NAMES: u32 = 1 << 11;
 pub const NOTIFY_PIN_MAP: u32 = 1 << 12;
 /// Radio, Bluetooth or now-playing state changed.
 pub const NOTIFY_RADIO: u32 = 1 << 13;
+/// The device declared its whole state stale (BULK_INVALIDATED): re-read the
+/// pin map whatever its generation says (a board that rebooted behind a hub
+/// restarts the generation at 0).
+pub const NOTIFY_PIN_RESYNC: u32 = 1 << 14;
+/// The stale state came from a preset load, factory reset or bulk apply, which
+/// validates its pins as a unit and may have replaced some: report
+/// substitutions (`dspi_pin_substitutions`). Not for the synthetic RESYNC
+/// (source 0).
+pub const NOTIFY_PIN_RESTORED: u32 = 1 << 15;
 
 /// What a batch of notifications changed.
 #[repr(C)]
@@ -218,6 +227,10 @@ impl DspiCore {
                 }
                 EVT_BULK_INVALIDATED => {
                     refresh = true;
+                    r.flags |= NOTIFY_PIN_RESYNC;
+                    if p.len() > 4 && p[4] != 0 {
+                        r.flags |= NOTIFY_PIN_RESTORED;
+                    }
                     // A preset load or factory reset: the new state is the preset
                     if p.len() > 4 && (p[4] == SRC_PRESET || p[4] == SRC_FACTORY) {
                         rebaseline = true;
@@ -448,6 +461,14 @@ mod tests {
         let r = c.process_notifications();
         assert_eq!(r.pin_generation, 9);
         assert_eq!(r.flags & (NOTIFY_PIN_MAP | NOTIFY_SPDIF_FORMAT), NOTIFY_PIN_MAP | NOTIFY_SPDIF_FORMAT);
+        // A preset load forces a pin re-read and a substitution report; the
+        // synthetic resync (source 0) only the re-read
+        deliver(&c, vec![0x02, EVT_BULK_INVALIDATED, 0, 3, SRC_PRESET, 0, 0, 0]);
+        let r = c.process_notifications();
+        assert_eq!(r.flags & (NOTIFY_PIN_RESYNC | NOTIFY_PIN_RESTORED), NOTIFY_PIN_RESYNC | NOTIFY_PIN_RESTORED);
+        deliver(&c, vec![0x02, EVT_BULK_INVALIDATED, 0, 4, 0, 0, 0, 0]);
+        let r = c.process_notifications();
+        assert_eq!(r.flags & (NOTIFY_PIN_RESYNC | NOTIFY_PIN_RESTORED), NOTIFY_PIN_RESYNC);
     }
 
     #[test]

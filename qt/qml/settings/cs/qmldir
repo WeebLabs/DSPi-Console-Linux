@@ -6,6 +6,7 @@ CsNote 1.0 CsNote.qml
 CsButton 1.0 CsButton.qml
 CsPicker 1.0 CsPicker.qml
 CsPickerRow 1.0 CsPickerRow.qml
+CsPinRow 1.0 CsPinRow.qml
 CsSwitchRow 1.0 CsSwitchRow.qml
 CsDelayRow 1.0 CsDelayRow.qml
 CsCard 1.0 CsCard.qml

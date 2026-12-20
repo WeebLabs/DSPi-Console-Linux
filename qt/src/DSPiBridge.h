@@ -108,7 +108,10 @@ class DSPiBridge : public QObject
     // Hardware IO (Settings): every pin, type, clock, input and control
     // interface setting in one map, and the GPIOs a user may assign
     Q_PROPERTY(QVariantMap hardware READ hardware NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList validPins READ validPins CONSTANT)
+    // The board's pin map (dspi_pin_map_json): support, GPIOs, named claims
+    // and each function's availability header. Changes only when the device's
+    // pin generation moves or a sweep completes, with pinMapChanged alone.
+    Q_PROPERTY(QVariantMap pinMap READ pinMap NOTIFY pinMapChanged)
     // Hardware edits made in independent mode that Save Output Config would keep
     Q_PROPERTY(bool hardwareUnsaved READ hardwareUnsaved NOTIFY stateChanged)
 
@@ -388,11 +391,37 @@ public:
     Q_INVOKABLE void setPsybassOutputMask(int mask);
     // ── Hardware IO. Setters return the PIN_CONFIG_* status (255 = no reply)
     QVariantMap hardware() const;
-    QVariantList validPins() const;
     bool hardwareUnsaved() const { return m_hardwareUnsaved; }
-    // [{pin, owner, role}] for every claimed GPIO; role: output, clock,
-    // input, control or other
-    Q_INVOKABLE QVariantList pinOwners() const;
+    // ── Pin map (macOS PinMap / PinOwnership / PinPicker). The device owns
+    // every pin rule; these read its answers.
+    QVariantMap pinMap() const { return m_pinMap; }
+    // A pin view appeared (on) or went away: while any is on screen the
+    // refresh sweeps every function's availability
+    Q_INVOKABLE void watchPinMap(bool on);
+    Q_INVOKABLE void watchCsPins(int slot, bool on);
+    // Re-read the map if its generation moved (force: whatever it says)
+    Q_INVOKABLE void refreshPinMap(bool force = false);
+    // Picker rows [{pin, enabled, note}] for an availability key ("output:0",
+    // "pwm:1", "bck:0", "mck", "spdif:2", "i2s:0", "dac", "adatTx", "adatRx",
+    // "uart", "i2c", "cs:<slot>:<type>"). mode -1 follows the in-use flag,
+    // 0 claim, 1 store; group -1 = every group; current 255 = none.
+    Q_INVOKABLE QVariantList pinChoices(const QString &key, int function, int index, int role = 0, int group = -1,
+                                        int current = 255, int mode = -1, bool shareable = false) const;
+    // Active owners of a pin other than (function, index); "" when free
+    Q_INVOKABLE QString pinOwner(int pin, int function = 0, int index = 0) const;
+    // "GPIO n is held by X. Free it before enabling." for a function that is off
+    Q_INVOKABLE QString pinStartWarning(const QString &key, int function, int index, int pin) const;
+    // ". Held by X; free it before enabling" after storing a held pin
+    Q_INVOKABLE QString pinStoredNote(int pin, int function, int index) const;
+    // "GPIO n is held by X; ..." from a fresh claim list; "" when nobody holds them
+    Q_INVOKABLE QString pinConflict(int function, int index, const QVariantList &pins) const;
+    // Move output data pins through the pin I/O routine (pins[slot], 255 =
+    // leave); resetRight restores the PWM right pins too. {problems, notes}
+    Q_INVOKABLE QVariantMap moveOutputPins(const QVariantList &pins, bool resetRight);
+    Q_INVOKABLE int setOutputPinR(int slot, int pin);
+    Q_INVOKABLE void setPwmLevel(int slot, int level);
+    // INPUT.SPDIF_RX_COUNT: how many S/PDIF inputs the block holds (1-4)
+    Q_INVOKABLE int setSpdifRxCount(int count);
     Q_INVOKABLE int setOutputType(int slot, int kind);
     Q_INVOKABLE int setI2sBckPin(int role, int pin);
     Q_INVOKABLE int setI2sClockPinMode(int mode);
@@ -530,6 +559,7 @@ signals:
     void dacMuteApplied(bool accepted);
     void noticeChanged();
     void ctrlIfaceApplied(int which, int status);
+    void pinMapChanged();
     // A value shown on the graph changed mid-drag (output gain): redraw
     // straight away, without the full stateChanged refresh
     void previewChanged();
@@ -611,6 +641,15 @@ private:
     QVariantMap m_knownNames;          // serial -> board name read this session
     void rememberDeviceName();
     static QString nameString(const uint8_t *name);
+
+    QVariantMap m_pinMap;
+    void loadPinMap();
+    void reportPinSubstitutions();
+    int m_pinRetrySoon = 0;            // BUSY retries in a row (limit 20)
+    int m_pinRetryLater = 0;           // lock / timeout retries in a row (limit 5)
+    bool m_pinRetryPending = false;
+    bool m_pinWatchRefresh = false;
+    void scheduleWatchRefresh();
 
     QTimer *m_latencyTimer = nullptr;  // polls a latency change until applied
     int m_latencyPolls = 0;

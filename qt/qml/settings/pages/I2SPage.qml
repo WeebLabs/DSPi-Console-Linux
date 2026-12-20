@@ -17,36 +17,84 @@ SettingsPage {
         return false
     }
     readonly property bool slaveMode: hw.i2sClockMode === 1
-    readonly property var mckPins: rp2350 ? [13, 15, 21] : [21]
+    readonly property bool slaveActive: slaveMode && hw.inputSource === 2
 
     property string status: ""
     property bool statusError: false
+    function say(text, error) {
+        status = text
+        statusError = error === true
+    }
     function report(code, pin, okText) {
         statusError = code !== 0
         status = code === 0 ? (okText || "") : ctx.statusText(code, pin)
     }
-    // A BCK candidate needs its LRCLK neighbour free, or held by the same
-    // clock pair that is moving
-    function pairFree(p, own) {
-        if (bridge.validPins.indexOf(p + 1) < 0) return false
-        var who = ctx.ownerOf(p + 1)
-        return who === "" || own.indexOf(who) >= 0
+    // The device refuses any pin for a function in this state: say why
+    // (macOS pinStateReason)
+    function stateReason(key, text) {
+        var a = bridge.pinMap && bridge.pinMap.avail ? bridge.pinMap.avail[key] : undefined
+        return a && a.stateBlocked ? text : ""
     }
-    readonly property var masterPair: ["I2S BCK", "I2S LRCLK"]
-    readonly property var slavePair: ["I2S Slave BCK", "I2S Slave LRCLK"]
+
+    // macOS: the BCK pin, clock pin mode, slave BCK and MCK setters' messages
+    function setBck(pin) {
+        var code = bridge.setI2sBckPin(0, pin)
+        if (code === 0) say("BCK pin set to GPIO " + pin + ", LRCLK = GPIO " + (pin + 1) + bridge.pinStoredNote(pin, 3, 0))
+        else if (code === 4) say("Switch the I2S outputs to S/PDIF before moving their clock pins", true)
+        else if (code === 2) {
+            var who = []
+            for (var p = pin; p <= pin + 1; p++) {
+                var o = bridge.pinOwner(p, 3, 0)
+                if (o !== "") who.push("GPIO " + p + " is held by " + o)
+            }
+            say(who.length === 0 ? "GPIO " + pin + " or " + (pin + 1) + " is already in use" : who.join("; "), true)
+        } else say("Failed to set BCK pin", true)
+    }
+    function setClockPinMode(mode) {
+        if (mode === hw.clockPinMode) return
+        var code = bridge.setI2sClockPinMode(mode), h = bridge.hardware
+        if (code === 0) say(mode === 1 ? "Separate clock pins - slave uses GPIO " + h.bckPinSlave + "/" + (h.bckPinSlave + 1)
+                                       : "Shared clock pins for master and slave")
+        else if (code === 2) say("Slave clock pair GPIO " + h.bckPinSlave + "/" + (h.bckPinSlave + 1) + " conflicts with another function - move it first", true)
+        else if (code === 4) say("Switch I2S output slots to S/PDIF before changing clock pins", true)
+        else say("Failed to change clock pins", true)
+    }
+    function setSlaveBck(pin) {
+        var code = bridge.setI2sBckPin(1, pin)
+        if (code === 0) say("Slave BCK pin set to GPIO " + pin + ", LRCLK = GPIO " + (pin + 1))
+        else if (code === 2) say("GPIO " + pin + " or " + (pin + 1) + " is already in use", true)
+        else if (code === 4) say("Can't move the slave clock pins while an I2S output is active", true)
+        else if (code === 1) say("GPIO " + pin + " isn't available on this device", true)
+        else say("Failed to set slave BCK pin", true)
+    }
+    function setMck(on) {
+        var code = bridge.setMckEnabled(on), pin = bridge.hardware.mckPin
+        var who = code === 2 ? bridge.pinOwner(pin, 4, 0) : ""
+        if (code === 0) say("Master clock " + (on ? "enabled" : "disabled"))
+        else if (code === 2 && who !== "") say("Can't enable the master clock: GPIO " + pin + " is held by " + who, true)
+        else say("Failed to " + (on ? "enable" : "disable") + " master clock", true)
+    }
+    function setMckPin(pin) {
+        var code = bridge.setMckPin(pin)
+        if (code === 0) say("MCK pin set to GPIO " + pin + bridge.pinStoredNote(pin, 4, 0))
+        else if (code === 4) say("Disable MCK before changing its pin", true)
+        else if (code === 1) say("GPIO " + pin + " has no clock output", true)
+        else say("Failed to set MCK pin", true)
+    }
 
     SettingsSection {
         title: "Bit Clock"
         enabled: bridge.connected
-        footnote: page.anyI2sOutput ? "Set every output to S/PDIF (Outputs) before moving the bit clock pins." : ""
 
         SettingsPinRow {
             title: "BCK Pin"
-            detail: "LRCLK: GPIO " + (page.hw.bckPin + 1) + " (BCK + 1)"
-            enabled: !page.anyI2sOutput
+            readonly property string reason: page.stateReason("bck:0", "The I2S outputs run on these pins. Switch them to S/PDIF to move the pair.")
+            detail: "LRCLK: GPIO " + (page.hw.bckPin + 1) + " (BCK + 1)" + (reason !== "" ? "\n" + reason : "")
+            key: "bck:0"
+            fn: 3
+            fnIndex: 0
             pin: page.hw.bckPin
-            accept: function(p) { return page.pairFree(p, page.masterPair) }
-            onChosen: page.report(bridge.setI2sBckPin(0, pin), pin, "BCK now on GPIO " + pin + ", LRCLK on GPIO " + (pin + 1) + ".")
+            onChosen: page.setBck(pin)
         }
         SettingsSegmentedRow {
             title: "Clock Pins"
@@ -55,17 +103,17 @@ SettingsPage {
             options: ["Unified", "Split"]
             value: page.hw.clockPinMode === 1 ? 1 : 0
             controlWidth: 168
-            onChosen: page.report(bridge.setI2sClockPinMode(index), page.hw.bckPinSlave,
-                                  index === 1 ? "Slave mode uses its own clock pins." : "Master and Slave share the clock pins.")
+            onChosen: page.setClockPinMode(index)
         }
         SettingsPinRow {
             title: "Slave BCK Pin"
             detail: page.hw.clockPinMode === 1 ? "LRCLK: GPIO " + (page.hw.bckPinSlave + 1) + " (BCK + 1)"
                                                : "Stored but inactive while clock pins are shared."
-            enabled: page.hw.clockPinMode === 1
+            key: "bck:1"
+            fn: 3
+            fnIndex: 1
             pin: page.hw.bckPinSlave
-            accept: function(p) { return page.pairFree(p, page.slavePair) }
-            onChosen: page.report(bridge.setI2sBckPin(1, pin), pin, "Slave BCK now on GPIO " + pin + ".")
+            onChosen: page.setSlaveBck(pin)
         }
     }
 
@@ -79,15 +127,17 @@ SettingsPage {
                                    : "Clock reference for external DACs."
             enabled: !page.slaveMode
             checked: page.hw.mckEnabled === true && !page.slaveMode
-            onToggled: page.report(bridge.setMckEnabled(checked), page.hw.mckPin, checked ? "MCK on GPIO " + page.hw.mckPin + "." : "MCK off.")
+            warning: { bridge.pinMap; return bridge.pinStartWarning("mck", 4, 0, page.hw.mckPin) }
+            onToggled: page.setMck(checked)
         }
         SettingsPinRow {
             title: "MCK Pin"
-            detail: page.hw.mckEnabled ? "Turn MCK off to change its pin." : "Pin on which MCK is generated."
-            enabled: !page.hw.mckEnabled && !page.slaveMode
+            detail: page.stateReason("mck", "Switch the master clock off to change its pin.")
+            key: "mck"
+            fn: 4
+            blocked: page.slaveActive
             pin: page.hw.mckPin
-            accept: function(p) { return page.mckPins.indexOf(p) >= 0 }
-            onChosen: page.report(bridge.setMckPin(pin), pin, "MCK pin is now GPIO " + pin + ".")
+            onChosen: page.setMckPin(pin)
         }
         SettingsChoiceRow {
             title: "MCK Multiplier"

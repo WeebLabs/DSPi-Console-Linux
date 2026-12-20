@@ -166,6 +166,7 @@
         <file>qml/settings/cs/CsNote.qml</file>
         <file>qml/settings/cs/CsPicker.qml</file>
         <file>qml/settings/cs/CsPickerRow.qml</file>
+        <file>qml/settings/cs/CsPinRow.qml</file>
         <file>qml/settings/cs/CsPill.qml</file>
         <file>qml/settings/cs/CsRecordEditor.qml</file>
         <file>qml/settings/cs/CsRemoteButtons.qml</file>
@@ -186,6 +187,8 @@
         <file>qml/components/ToggleSwitch.qml</file>
         <file>qml/components/StyledSlider.qml</file>
         <file>qml/components/StyledComboBox.qml</file>
+        <file>qml/components/PinPicker.qml</file>
+        <file>qml/components/PinMapWatch.qml</file>
         <file>qml/qmldir</file>
         <file>qml/components/SegmentedControl.qml</file>
         <file>qml/components/SectionLabel.qml</file>

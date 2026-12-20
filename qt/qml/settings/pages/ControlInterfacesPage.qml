@@ -13,9 +13,21 @@ SettingsPage {
 
     readonly property var hw: bridge.hardware
     readonly property var bauds: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000]
-    // Which UART block a pin's UART function belongs to (UART1 on 4-11 and
-    // 20-27, UART0 elsewhere); TX and RX must share one
-    function uartBlock(p) { var m = p % 16; return m >= 4 && m <= 11 ? 1 : 0 }
+    // Both pins of an interface must come from one hardware instance (a
+    // group in the device's reply): picking a pin of the other instance moves
+    // the partner to that instance's first free pin (macOS pinRow)
+    function groupOf(a, pin, role) {
+        for (var g = 0; a && g < a.masks.length; g++)
+            if (a.masks[g][role] && a.masks[g][role].valid.indexOf(pin) >= 0) return g
+        return -1
+    }
+    function partnerFor(key, role, pin, partner) {
+        var a = bridge.pinMap && bridge.pinMap.avail ? bridge.pinMap.avail[key] : undefined
+        var g = groupOf(a, pin, role), other = 1 - role
+        if (g < 0 || groupOf(a, partner, other) === g) return partner
+        var free = a.masks[g][other] ? a.masks[g][other].free : []
+        return free.length > 0 ? free[0] : partner
+    }
 
     Component.onCompleted: bridge.refreshCtrlIfaces()
 
@@ -52,7 +64,12 @@ SettingsPage {
         switch (code) {
         case 0: return name + " configuration applied and saved."
         case 1: return "A pin is out of range or lacks the required " + name + " function."
-        case 2: return "A pin is already claimed by another output or interface."
+        case 2: {
+            // Who holds them, from a fresh claim list (macOS describePinConflict)
+            var who = which === 0 ? bridge.pinConflict(10 /* UART */, 0, [uartTx, uartRx])
+                                  : bridge.pinConflict(11 /* I2C */, 0, [i2cSda, i2cScl])
+            return who !== "" ? who : "A pin is already claimed by another output or interface."
+        }
         case 5: return which === 0 ? "Baud rate is out of range (9600 - 1000000)." : "Address is out of range (0x08 - 0x77)."
         default: return "Failed to apply the " + name + " configuration."
         }
@@ -150,25 +167,29 @@ SettingsPage {
                 }
             }
         }
+        // The draft is enabled whenever these show and the apply claims the
+        // pins, so held pins are listed but cannot be picked
         SettingsPinRow {
             visible: page.uartEnabled
             title: "TX Pin"
-            detail: "GPIO transmitting to the controller's RX (a UART TX pin: GPIO number divisible by 4)."
+            detail: "GPIO transmitting to the controller's RX."
+            key: "uart"
+            fn: 10
+            role: 0
+            mode: 0
             pin: page.uartTx
-            alsoTaken: [page.uartRx]
-            sharable: ["UART TX", "UART RX"]
-            accept: function(p) { return p % 4 === 0 }
-            onChosen: { page.uartTx = pin; page.uartEdited = true }
+            onChosen: { page.uartRx = page.partnerFor("uart", 0, pin, page.uartRx); page.uartTx = pin; page.uartEdited = true }
         }
         SettingsPinRow {
             visible: page.uartEnabled
             title: "RX Pin"
-            detail: "GPIO receiving from the controller's TX (a UART RX pin: one above a TX pin)."
+            detail: "GPIO receiving from the controller's TX."
+            key: "uart"
+            fn: 10
+            role: 1
+            mode: 0
             pin: page.uartRx
-            alsoTaken: [page.uartTx]
-            sharable: ["UART TX", "UART RX"]
-            accept: function(p) { return p % 4 === 1 && page.uartBlock(p) === page.uartBlock(page.uartTx) }
-            onChosen: { page.uartRx = pin; page.uartEdited = true }
+            onChosen: { page.uartTx = page.partnerFor("uart", 1, pin, page.uartTx); page.uartRx = pin; page.uartEdited = true }
         }
         SettingsChoiceRow {
             visible: page.uartEnabled
@@ -222,21 +243,24 @@ SettingsPage {
         SettingsPinRow {
             visible: page.i2cEnabled
             title: "SDA Pin"
-            detail: "Serial data line (even GPIO). SCL is the next pin up."
+            detail: "Serial data line (even GPIO)."
+            key: "i2c"
+            fn: 11
+            role: 0
+            mode: 0
             pin: page.i2cSda
-            sharable: ["I2C SDA", "I2C SCL"]
-            accept: function(p) {
-                if (p % 2 !== 0 || bridge.validPins.indexOf(p + 1) < 0) return false
-                var who = page.ctx.ownerOf(p + 1)       // SCL rides on the next pin
-                return who === "" || who === "I2C SDA" || who === "I2C SCL"
-            }
-            onChosen: { page.i2cSda = pin; page.i2cScl = pin + 1; page.i2cEdited = true }
+            onChosen: { page.i2cScl = page.partnerFor("i2c", 0, pin, page.i2cScl); page.i2cSda = pin; page.i2cEdited = true }
         }
-        SettingsValueRow {
+        SettingsPinRow {
             visible: page.i2cEnabled
             title: "SCL Pin"
-            detail: "Serial clock line (next odd GPIO, same I2C block)."
-            value: "GPIO " + page.i2cScl
+            detail: "Serial clock line (odd GPIO, same instance as SDA)."
+            key: "i2c"
+            fn: 11
+            role: 1
+            mode: 0
+            pin: page.i2cScl
+            onChosen: { page.i2cSda = page.partnerFor("i2c", 1, pin, page.i2cSda); page.i2cScl = pin; page.i2cEdited = true }
         }
         SettingsRow {
             visible: page.i2cEnabled

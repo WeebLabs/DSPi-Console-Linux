@@ -145,16 +145,19 @@ Column {
     // ── Pins ──
     Repeater {
         model: ed.isBinding ? ((ed.cs.typeDesc(ed.type) || {}).pins >= 2 ? 2 : 1) : 0
-        CsPickerRow {
+        CsPinRow {
             readonly property bool second: index === 1
             readonly property bool twoPin: (ed.cs.typeDesc(ed.type) || {}).pins >= 2
             indent: ed.indent
             title: twoPin ? (second ? "GPIO B" : "GPIO A") : "GPIO"
             detail: twoPin ? (second ? "Encoder channel B." : "Encoder channel A.") : ed.cs.pinDetail(ed.type)
-            options: { bridge.hardware; return ed.cs.pinCandidates(ed.slot, ed.rec, second)
-                         .map(function (p) { return { value: p, text: p === 0xFF ? "None" : "GPIO " + p } }) }
-            value: second ? ed.rec.gpio1 : ed.rec.gpio0
-            onChosen: ed.change(second ? "gpio1" : "gpio0", value)
+            slot: ed.slot
+            type: ed.type
+            role: second ? 1 : 0
+            pin: second ? ed.rec.gpio1 : ed.rec.gpio0
+            sibling: twoPin ? (second ? ed.rec.gpio0 : ed.rec.gpio1) : -1
+            shareable: ed.type === ed.cs.typeButton
+            onChosen: ed.change(second ? "gpio1" : "gpio0", pin)
         }
     }
 

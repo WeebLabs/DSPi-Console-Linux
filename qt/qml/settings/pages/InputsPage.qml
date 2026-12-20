@@ -12,11 +12,11 @@ SettingsPage {
 
     readonly property var hw: bridge.hardware
     readonly property bool rp2350: hw.rp2350 === true
-    readonly property int spdifCount: {
-        var n = 0
-        for (var k = 0; k < 4; k++) if ((hw.spdifMask >> k) & 1) n = k + 1
-        return Math.max(1, n)
-    }
+    // S/PDIF inputs this build has (the device's limit) and how many the
+    // block holds
+    readonly property int spdifLimit: Math.max(1, bridge.pinMap && bridge.pinMap.spdifLimit ? bridge.pinMap.spdifLimit : 4)
+    readonly property bool multiSpdif: spdifLimit > 1
+    readonly property int spdifCount: multiSpdif ? Math.max(1, Math.min(hw.spdifCount || 1, spdifLimit)) : 1
     readonly property int i2sPairs: Math.max(1, Math.min(4, (hw.i2sChannels || 2) / 2))
     // Stereo pairs the board can take (multichannel I2S is RP2350 only)
     readonly property int i2sMaxPairs: rp2350 ? 4 : 1
@@ -29,10 +29,6 @@ SettingsPage {
     // Last outcome, shown under the sections
     property string status: ""
     property bool statusError: false
-    function report(code, pin, okText) {
-        statusError = code !== 0
-        status = code === 0 ? (okText || "") : ctx.statusText(code, pin)
-    }
 
     // Live lock state of the clocked inputs while they're the source
     readonly property bool watchI2s: hw.i2sClockMode === 1 && hw.inputSource === 2
@@ -67,34 +63,147 @@ SettingsPage {
         return "Waiting for the external clock."
     }
 
+    function say(text, error) {
+        status = text
+        statusError = error === true
+    }
+
     // An input block switch's outcome (macOS handleInputBlockStatus)
-    function blockStatus(code, done, what, source) {
-        statusError = code !== 0
+    function blockStatus(code, done, what, source, conflict) {
         switch (code) {
-        case 0: status = done; break
-        case 1: case 2: status = "Can't enable " + what + ": a pin it needs is in use or invalid"; break
-        case 4: status = "Switch the input source away from " + source + " first"; break
-        case 5: status = "The device doesn't support that value"; break
-        default: status = "Failed to change " + what
+        case 0: say(done); break
+        case 1: case 2: say("Can't enable " + what + ": " + (conflict || "a pin it needs is in use or invalid"), true); break
+        case 4: say("Switch the input source away from " + source + " first", true); break
+        case 5: say("The device doesn't support that value", true); break
+        default: say("Failed to change " + what, true)
         }
     }
 
-    // Instances: enable upwards / disable downwards, stopping at the first refusal
-    function setSpdifCount(n) {
-        var code = 0, failed = -1
-        if (n > spdifCount) {
-            for (var k = spdifCount; k < n && code === 0; k++) { code = bridge.setSpdifInputEnabled(k, true); failed = k }
-        } else {
-            for (var j = spdifCount - 1; j >= n && code === 0; j--) { code = bridge.setSpdifInputEnabled(j, false); failed = j }
+    // Who holds the pins of S/PDIF inputs from..to-1, or two of them sharing
+    // a pin (the device checks them as one unit) (macOS spdifClaimConflicts)
+    function spdifClaimConflicts(from, to) {
+        var pins = [], parts = []
+        for (var i = from; i < to; i++) pins.push(hw.spdifRxPins[i])
+        for (var n = 0; n < pins.length; n++)
+            for (var d = 0; d < n; d++)
+                if (pins[d] === pins[n]) {
+                    parts.push("GPIO " + pins[n] + " is set on both S/PDIF " + (from + d + 1) + " and " + (from + n + 1))
+                    break
+                }
+        var who = bridge.pinConflict(7 /* S/PDIF RX */, 0, pins)
+        if (who !== "") parts.unshift(who)
+        return parts.join("; ")
+    }
+
+    // The block count (1..N) in one SET: a raise while the block is on claims
+    // every new input's pin as one unit; a cut below the input that is
+    // playing is refused; while the block is off it is a plain store
+    function setSpdifCount(target) {
+        var from = spdifCount
+        if (target === from) return
+        var blockOn = hw.spdifEnabled === true
+        var code = bridge.setSpdifRxCount(target)
+        var conflict = code === 2 && blockOn && target > from ? spdifClaimConflicts(from, target) : ""
+        blockStatus(code, "S/PDIF inputs set to " + target,
+                    "S/PDIF " + (target > from ? "inputs " + (from + 1) + "-" + target : "input count"),
+                    "S/PDIF " + (target + 1) + " or above", conflict)
+    }
+    function setSpdifBlock(on) {
+        if (on === (hw.spdifEnabled === true)) return
+        var count = spdifCount
+        var code = bridge.setSpdifRxEnabled(on)
+        var conflict = code === 2 && on ? spdifClaimConflicts(0, count) : ""
+        blockStatus(code, "S/PDIF input " + (on ? "enabled" : "disabled"), "the S/PDIF input", "S/PDIF", conflict)
+    }
+    // On reserves the clock pair (when no I2S output already runs it) and the
+    // counted data pins as one unit
+    function setI2sBlock(on) {
+        if (on === (hw.i2sEnabled === true)) return
+        var pins = []
+        if (!anyI2sOutput) {
+            var slave = hw.clockPinMode === 1 && hw.i2sClockMode === 1
+            var bck = slave ? hw.bckPinSlave : hw.bckPin
+            pins = [bck, bck + 1]
         }
-        if (code === 0) { report(0, undefined, n + (n === 1 ? " S/PDIF input." : " S/PDIF inputs.")); return }
-        statusError = true
-        if (n > spdifCount && code === 2)
-            status = "Can't enable S/PDIF " + (failed + 1) + ": " + ctx.statusText(2, hw.spdifRxPins[failed])
-        else if (n < spdifCount && code === 4)    // OUTPUT_ACTIVE: that input is the source
-            status = "Switch the input source away from S/PDIF " + (failed + 1) + " before reducing the input count."
-        else
-            status = ctx.statusText(code)
+        for (var p = 0; p < i2sPairs; p++) pins.push(hw.i2sRxPins[p])
+        var code = bridge.setI2sInputEnabled(on)
+        var conflict = code === 2 && on ? bridge.pinConflict(8 /* I2S RX */, 0, pins) : ""
+        blockStatus(code, "I2S input " + (on ? "enabled" : "disabled"), "the I2S input", "I2S", conflict)
+    }
+    function setSpdifPin(index, pin) {
+        var code = bridge.setSpdifRxPin(index, pin)
+        if (code === 0) {
+            var off = !(hw.spdifEnabled === true && index < spdifCount)
+            say("S/PDIF " + (index + 1) + " RX pin set to GPIO " + pin + (off ? bridge.pinStoredNote(pin, 7, index) : ""))
+        } else if (code === 2) {
+            var who = bridge.pinOwner(pin, 7, index)
+            say(who !== "" ? "GPIO " + pin + " is already assigned to " + who : "GPIO " + pin + " is already in use", true)
+        } else if (code === 1) say("GPIO " + pin + " is not available on this platform", true)
+        else say("Failed to set S/PDIF " + (index + 1) + " RX pin", true)
+    }
+
+    // ── I2S input (macOS setI2SChannelCount, i2sRaiseConflicts, handleI2SInputStatus) ──
+    function i2sStatus(code, label, gpio, pair) {
+        if (code === 0) {
+            say(gpio !== undefined ? label + " set to GPIO " + gpio + bridge.pinStoredNote(gpio, 8, pair || 0) : label + " updated")
+            return
+        }
+        if (code === 2) {
+            var who = gpio !== undefined ? bridge.pinOwner(gpio, 8, pair || 0) : ""
+            say(who !== "" ? "GPIO " + gpio + " is already assigned to " + who : "That pin is already in use", true)
+        } else if (code === 1) say(gpio !== undefined ? "GPIO " + gpio + " isn't available on this device" : "Invalid " + label, true)
+        else if (code === 3) say("Multichannel I2S isn't supported on this device", true)
+        else if (code === 4) say("Can't change the bit clock while an I2S output is active", true)
+        else say("Failed to set " + label, true)
+    }
+    function i2sRaiseConflicts(oldCount, newCount) {
+        var oldPairs = Math.max(1, Math.floor(oldCount / 2)), newPairs = Math.floor(newCount / 2), out = []
+        for (var pair = oldPairs; pair < newPairs; pair++) {
+            var pin = hw.i2sRxPins[pair], who = bridge.pinOwner(pin, 8, pair)
+            if (who !== "") { out.push("GPIO " + pin + " (pair " + (pair + 1) + ") is used by " + who); continue }
+            for (var other = oldPairs; other < pair; other++)
+                if (hw.i2sRxPins[other] === pin) {
+                    out.push("GPIO " + pin + " is set on both Serial Data " + (other + 1) + " and " + (pair + 1))
+                    break
+                }
+        }
+        return out
+    }
+    function setI2sChannels(count) {
+        var oldCount = hw.i2sChannels || 2
+        if (count === oldCount) return
+        var code = bridge.setI2sInputChannels(count)
+        if (code === 0) say("I2S input set to " + count + " channels (" + count / 2 + " pair" + (count / 2 === 1 ? "" : "s") + ")")
+        else if (code === 2 && count > oldCount) {
+            var c = i2sRaiseConflicts(oldCount, count)
+            if (c.length === 0)
+                say("Can't switch to " + count + " channels: a required data pin is already in use. Reassign the new pairs' pins, then try again.", true)
+            else
+                say("Can't switch to " + count + " channels - " + c.join("; ") + ". Reassign " + (c.length === 1 ? "it" : "them") + ", then try again.", true)
+        } else i2sStatus(code, "channel count")
+    }
+
+    // ── ADAT input (macOS handleAdatInputStatus) ──
+    function adatInStatus(code, label, gpio) {
+        if (code === 0) {
+            if (label === "pin")
+                say(gpio !== undefined ? "ADAT input pin set to GPIO " + gpio + (hw.adatInEnabled ? "" : bridge.pinStoredNote(gpio, 6, 0))
+                                       : "ADAT input pin cleared")
+            else if (label === "enabled") say("ADAT input enabled")
+            else if (label === "disabled") say("ADAT input disabled")
+            else say("ADAT input " + label + " updated")
+            return
+        }
+        if (code === 2) {
+            if (label === "disabled") { say("Switch to another input source before disabling ADAT input", true); return }
+            var g = gpio !== undefined ? gpio : (label === "enabled" ? hw.adatInPin : undefined)
+            var who = g !== undefined ? bridge.pinOwner(g, 6, 0) : ""
+            say(who !== "" ? "GPIO " + g + " is already assigned to " + who : "That pin is already in use", true)
+        } else if (code === 1) {
+            say(label === "enabled" ? "Assign a valid data pin before enabling ADAT input"
+                                    : gpio !== undefined ? "GPIO " + gpio + " isn't available on this device" : "Invalid ADAT input pin", true)
+        } else if (code === 3) say("ADAT input isn't supported on this device", true)
+        else say("Failed to set ADAT input " + label, true)
     }
 
     component LockRow: SettingsRow {
@@ -128,24 +237,30 @@ SettingsPage {
             title: "Enable S/PDIF Input"
             detail: "While on, every input below holds its GPIO, so switching between sources never fails on a pin clash. Turn off to free the pins for other functions."
             checked: page.hw.spdifEnabled === true
-            onToggled: page.blockStatus(bridge.setSpdifRxEnabled(checked), checked ? "S/PDIF input enabled" : "S/PDIF input disabled",
-                                        "the S/PDIF input", "S/PDIF")
+            onToggled: page.setSpdifBlock(checked)
         }
         SettingsSegmentedRow {
-            title: "Inputs"
+            visible: page.multiSpdif
+            title: "Instances"
             detail: page.spdifCount + (page.spdifCount === 1 ? " selectable input" : " selectable inputs") + " sharing one receiver"
-            options: ["1", "2", "3", "4"]
+            options: ["1", "2", "3", "4"].slice(0, page.spdifLimit)
             value: page.spdifCount - 1
-            controlWidth: 200
+            controlWidth: 50 * page.spdifLimit
             onChosen: page.setSpdifCount(index + 1)
         }
         Repeater {
             model: page.spdifCount
             SettingsPinRow {
-                title: page.spdifCount > 1 ? "S/PDIF " + (index + 1) : "S/PDIF RX"
-                detail: "GPIO pin for S/PDIF input " + (index + 1) + " (TOSLINK RX module or comparator)."
-                pin: page.hw.spdifRxPins ? page.hw.spdifRxPins[index] : 0xFF
-                onChosen: page.report(bridge.setSpdifRxPin(index, pin), pin, title + " now uses GPIO " + pin + ".")
+                readonly property int pinNow: page.hw.spdifRxPins ? page.hw.spdifRxPins[index] : 0xFF
+                title: page.multiSpdif ? "S/PDIF " + (index + 1) : "SPDIF RX"
+                detail: page.multiSpdif ? "GPIO pin for S/PDIF input " + (index + 1) + " (TOSLINK RX module or comparator)."
+                                        : "GPIO pin for incoming S/PDIF signal from a TOSLINK RX module or comparator."
+                warning: { bridge.pinMap; return bridge.pinStartWarning("spdif:" + index, 7, index, pinNow) }
+                key: "spdif:" + index
+                fn: 7
+                fnIndex: index
+                pin: pinNow
+                onChosen: page.setSpdifPin(index, pin)
             }
         }
         SettingsSwitchRow {
@@ -166,8 +281,7 @@ SettingsPage {
             title: "Enable I2S Input"
             detail: "While on, the bit clock pair and the data pins below are reserved for the I2S input, so it can be selected without a pin clash. The clocks start only when I2S is the input source."
             checked: page.hw.i2sEnabled === true
-            onToggled: page.blockStatus(bridge.setI2sInputEnabled(checked), checked ? "I2S input enabled" : "I2S input disabled",
-                                        "the I2S input", "I2S")
+            onToggled: page.setI2sBlock(checked)
         }
         SettingsSegmentedRow {
             title: "Clock Mode"
@@ -192,13 +306,7 @@ SettingsPage {
             options: ["2", "4", "6", "8"]
             value: page.i2sPairs - 1
             controlWidth: 200
-            onChosen: {
-                var n = (index + 1) * 2, code = bridge.setI2sInputChannels(n)
-                if (code === 2) {
-                    page.statusError = true
-                    page.status = "Can't switch to " + n + " channels: a data pin is already in use. Reassign it first."
-                } else page.report(code, undefined, "I2S input set to " + n + " channels.")
-            }
+            onChosen: page.setI2sChannels((index + 1) * 2)
         }
         SettingsValueRow {
             visible: !page.rp2350
@@ -209,10 +317,15 @@ SettingsPage {
         Repeater {
             model: page.i2sPairs
             SettingsPinRow {
+                readonly property int pinNow: page.hw.i2sRxPins ? page.hw.i2sRxPins[index] : 0xFF
                 title: page.i2sPairs > 1 ? "Serial Data " + (index + 1) : "Serial Data"
                 detail: "GPIO data pin for input channels " + (index * 2 + 1) + "-" + (index * 2 + 2) + "."
-                pin: page.hw.i2sRxPins ? page.hw.i2sRxPins[index] : 0xFF
-                onChosen: page.report(bridge.setI2sRxPin(index, pin), pin, title + " now uses GPIO " + pin + ".")
+                warning: { bridge.pinMap; return bridge.pinStartWarning("i2s:" + index, 8, index, pinNow) }
+                key: "i2s:" + index
+                fn: 8
+                fnIndex: index
+                pin: pinNow
+                onChosen: page.i2sStatus(bridge.setI2sRxPin(index, pin), "Serial Data " + (index + 1), pin, index)
             }
         }
         // The parked pins of the pairs not in use, editable too, so a channel
@@ -238,8 +351,11 @@ SettingsPage {
                 readonly property int pair: page.i2sPairs + index
                 title: "Serial Data " + (pair + 1)
                 detail: "Parked data pin for input channels " + (pair * 2 + 1) + "-" + (pair * 2 + 2) + "."
+                key: "i2s:" + pair
+                fn: 8
+                fnIndex: pair
                 pin: page.hw.i2sRxPins ? page.hw.i2sRxPins[pair] : 0xFF
-                onChosen: page.report(bridge.setI2sRxPin(pair, pin), pin, title + " now uses GPIO " + pin + ".")
+                onChosen: page.i2sStatus(bridge.setI2sRxPin(pair, pin), "Serial Data " + (pair + 1), pin, pair)
             }
         }
     }
@@ -254,21 +370,19 @@ SettingsPage {
         SettingsSwitchRow {
             title: "Enable ADAT Input"
             detail: "Receive 8 channels of 24-bit audio (44.1/48 kHz). Assign a data pin below, then select ADAT as the input source."
+            warning: { bridge.pinMap; return page.hw.adatInPin === 0xFF ? "" : bridge.pinStartWarning("adatRx", 6, 0, page.hw.adatInPin) }
             enabled: page.hw.adatInPin !== 0xFF || page.hw.adatInEnabled
             checked: page.hw.adatInEnabled === true
-            onToggled: {
-                var code = bridge.setAdatInputEnabled(checked)
-                if (code === 1) { page.statusError = true; page.status = "Assign a valid data pin before enabling ADAT input." }
-                else page.report(code, page.hw.adatInPin, checked ? "ADAT input enabled." : "ADAT input disabled.")
-            }
+            onToggled: page.adatInStatus(bridge.setAdatInputEnabled(checked), checked ? "enabled" : "disabled",
+                                         page.hw.adatInPin === 0xFF ? undefined : page.hw.adatInPin)
         }
         SettingsPinRow {
             title: "Serial Data"
             detail: "No default: assign a spare pin. It may match the ADAT output pin for a loopback self-test."
+            key: "adatRx"
+            fn: 6
             pin: page.hw.adatInPin
-            allowUnset: !page.hw.adatInEnabled
-            sharable: ["ADAT Output"]
-            onChosen: page.report(bridge.setAdatInputPin(pin), pin, pin === 0xFF ? "ADAT input pin cleared." : "ADAT input now uses GPIO " + pin + ".")
+            onChosen: page.adatInStatus(bridge.setAdatInputPin(pin), "pin", pin)
         }
         SettingsSegmentedRow {
             title: "Clock Mode"
@@ -276,7 +390,7 @@ SettingsPage {
             options: ["Master", "Slave"]
             value: page.hw.adatInClockMode === 1 ? 1 : 0
             controlWidth: 168
-            onChosen: page.report(bridge.setAdatInputClockMode(index), undefined, "")
+            onChosen: if (index !== page.hw.adatInClockMode) page.adatInStatus(bridge.setAdatInputClockMode(index), "clock mode")
         }
         // A master-mode ADAT input with nothing driving the far end's clock
         SettingsButtonRow {
@@ -285,7 +399,17 @@ SettingsPage {
             titleColor: isMacOS ? MacColors.label : "#ff9f0a"
             detail: "In master mode the device sending ADAT must lock to DSPi's clock, which only the ADAT output provides. Turn it on, or switch to Slave above."
             buttonText: "Enable ADAT Output"
-            onClicked: page.report(bridge.setAdatOutEnabled(true), page.hw.adatOutPin, "ADAT output enabled.")
+            onClicked: {
+                // macOS handleAdatStatus for the enable
+                var code = bridge.setAdatOutEnabled(true), pin = page.hw.adatOutPin
+                if (code === 0) page.say("ADAT output enabled")
+                else if (code === 2) {
+                    var who = bridge.pinOwner(pin, 5, 0)
+                    page.say(who !== "" ? "GPIO " + pin + " is already assigned to " + who : "That pin is already in use", true)
+                } else if (code === 1) page.say("GPIO " + pin + " isn't available on this device", true)
+                else if (code === 3) page.say("ADAT output isn't supported on this device", true)
+                else page.say("Failed to enable ADAT output", true)
+            }
         }
         LockRow {
             visible: page.watchAdat
