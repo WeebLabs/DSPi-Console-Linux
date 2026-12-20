@@ -33,8 +33,8 @@ Flickable {
         }
 
         // The cards: inputs 1 and 2, then the outputs in fixed pairs (Out 1+2,
-        // 3+4, ...; both enabled share a card, one alone gets its own) and the
-        // PDM subwoofer on its own. Laid out in a grid: as many per row as
+        // 3+4, ...; both enabled share a card, one alone gets its own). Laid
+        // out in a grid: as many per row as
         // fit (Auto), or 1-3, set from the gear on any card
         Grid {
             id: grid
@@ -44,11 +44,7 @@ Flickable {
                 var list = [{ input: true, stereo: true, leftIdx: -1, rightIdx: -1 }]
                 var numOut = bridge.numOutputChannels
                 for (var i = 0; i < numOut; i++) {
-                    if (bridge.isPdmOutput(i)) {
-                        if (bridge.outputEnabled(i)) list.push({ stereo: false, leftIdx: i, rightIdx: -1 })
-                        continue
-                    }
-                    var j = i + 1 < numOut && !bridge.isPdmOutput(i + 1) ? i + 1 : -1
+                    var j = i + 1 < numOut ? i + 1 : -1
                     var a = bridge.outputEnabled(i), b = j >= 0 && bridge.outputEnabled(j)
                     if (a && b) list.push({ stereo: true, leftIdx: i, rightIdx: j })
                     else if (a) list.push({ stereo: false, leftIdx: i, rightIdx: -1 })

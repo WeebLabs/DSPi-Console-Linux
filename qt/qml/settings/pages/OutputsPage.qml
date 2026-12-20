@@ -22,8 +22,11 @@ SettingsPage {
                : ctx.statusText(code, pin)
     }
     function slotName(i) {
-        return i === slots - 1 ? "Sub" : "OUT " + (2 * i + 1) + "/" + (2 * i + 2)
+        return "OUT " + (2 * i + 1) + "/" + (2 * i + 2)
     }
+    // A PWM slot (set from another Console) is shown as such; choosing PWM
+    // here comes with the PWM pin settings
+    function typeNames(kind) { return kind === 2 ? ["S/PDIF", "I2S", "PWM"] : ["S/PDIF", "I2S"] }
 
     // ADAT output state while the page shows it
     property var adatStatus: ({})
@@ -44,10 +47,9 @@ SettingsPage {
             model: page.slots
             SettingsRow {
                 id: slotRow
-                readonly property bool isSub: index === page.slots - 1
-                readonly property int kind: !isSub && page.hw.outputTypes ? page.hw.outputTypes[index] : 0
+                readonly property int kind: page.hw.outputTypes ? page.hw.outputTypes[index] : 0
                 title: page.slotName(index)
-                detail: isSub ? "PDM subwoofer output" : kind === 1 ? "I2S stereo pair (clocks in I2S Configuration)" : "S/PDIF stereo pair"
+                detail: kind === 2 ? "PWM stereo pair" : kind === 1 ? "I2S stereo pair (clocks in I2S Configuration)" : "S/PDIF stereo pair"
 
                 readonly property int slot: index
                 readonly property int pin: page.hw.outputPins ? page.hw.outputPins[index] : 0xFF
@@ -57,10 +59,9 @@ SettingsPage {
                     spacing: 8
                     StyledComboBox {
                         width: 92
-                        enabled: !slotRow.isSub
-                        model: slotRow.isSub ? ["PDM"] : ["S/PDIF", "I2S"]
-                        currentIndex: slotRow.isSub ? 0 : slotRow.kind
-                        onActivated: if (!slotRow.isSub && index !== slotRow.kind)
+                        model: page.typeNames(slotRow.kind)
+                        currentIndex: slotRow.kind
+                        onActivated: if (index !== slotRow.kind)
                             page.report(bridge.setOutputType(slotRow.slot, index), undefined,
                                         slotRow.title + " is now " + (index === 1 ? "I2S." : "S/PDIF."))
                     }
@@ -237,15 +238,14 @@ SettingsPage {
     // the factory ones, and the type and pin menus on the right
     component MacSlotRow: SettingsRow {
         id: slotRow
-        readonly property bool isSub: index === page.slots - 1
         readonly property int slot: index
-        readonly property int kind: !isSub && page.hw.outputTypes ? page.hw.outputTypes[index] : 0
+        readonly property int kind: page.hw.outputTypes ? page.hw.outputTypes[index] : 0
         readonly property int pin: page.hw.outputPins ? page.hw.outputPins[index] : 0xFF
-        readonly property int defaultPin: isSub ? 10 : [6, 7, 8, 9][index]
+        readonly property int defaultPin: [6, 7, 8, 9][index]
         readonly property bool isDefault: kind === 0 && pin === defaultPin
         readonly property var pinChoices: { bridge.hardware; return page.ctx ? page.ctx.pinOptions(pin) : [] }
-        // The R channel colour of the pair (ChannelPalette.outputs), the PDM purple
-        readonly property color dotColor: isSub ? "#BA87F2" : ["#59D180", "#F2A64D", "#8CB3F2", "#F299A6"][index % 4]
+        // The R channel colour of the pair (ChannelPalette.outputs)
+        readonly property color dotColor: ["#59D180", "#F2A64D", "#8CB3F2", "#F299A6"][index % 4]
         title: ""
         height: 41
 
@@ -290,12 +290,11 @@ SettingsPage {
             StyledComboBox {
                 macForm: true
                 anchors.verticalCenter: parent.verticalCenter
-                enabled: !slotRow.isSub
-                model: slotRow.isSub ? ["PDM"] : ["S/PDIF", "I2S"]
-                currentIndex: slotRow.isSub ? 0 : slotRow.kind
-                onActivated: if (!slotRow.isSub && index !== slotRow.kind)
+                model: page.typeNames(slotRow.kind)
+                currentIndex: slotRow.kind
+                onActivated: if (index !== slotRow.kind)
                     page.report(bridge.setOutputType(slotRow.slot, index), undefined,
-                                (slotRow.isSub ? "Sub" : page.slotName(slotRow.slot)) + " is now " + (index === 1 ? "I2S." : "S/PDIF."))
+                                page.slotName(slotRow.slot) + " is now " + (index === 1 ? "I2S." : "S/PDIF."))
             }
             StyledComboBox {
                 macForm: true

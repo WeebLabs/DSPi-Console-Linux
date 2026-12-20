@@ -1,6 +1,7 @@
 #include "DSPiBridge.h"
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QSettings>
 #include <QDateTime>
@@ -23,7 +24,7 @@ static const char *kInputColors[MAX_INPUTS] = {
     "#CCB86B", // IN8 - olive
 };
 
-static const char *kOutputColors[MAX_OUTPUTS - 1] = {
+static const char *kOutputColors[MAX_OUTPUTS] = {
     "#45C2A3", // OUT1 - teal
     "#59D180", // OUT2 - green
     "#F0C459", // OUT3 - amber
@@ -33,8 +34,6 @@ static const char *kOutputColors[MAX_OUTPUTS - 1] = {
     "#D97390", // OUT7 - rose
     "#F299A6", // OUT8 - pink
 };
-
-static const char *kPdmColor = "#BA87F2";
 
 DSPiBridge::DSPiBridge(QObject *parent)
     : QObject(parent)
@@ -68,6 +67,7 @@ DSPiBridge::DSPiBridge(QObject *parent)
     connect(m_notifyTimer, &QTimer::timeout, this, &DSPiBridge::processNotifications);
     m_lastNotify.start();
     dspi_set_notify_callback(m_core, &DSPiBridge::notifyCallback, this);
+    dspi_set_refusal_callback(m_core, &DSPiBridge::refusalCallback, this);
 
     scanDevices();
 }
@@ -158,7 +158,7 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
             emit self->deviceArrived(ser);
             // The core reconnects a returning device by itself, but its state
             // has to be read again, so (re)select whenever nothing is selected.
-            if (self->m_selectedSerial.isEmpty() || !self->connected())
+            if (self->m_selectedSerial.isEmpty() || !self->deviceOpen())
                 self->selectDevice(ser);
         }, Qt::QueuedConnection);
     } else {
@@ -183,6 +183,34 @@ void DSPiBridge::notifyCallback(void *userData)
 {
     auto *self = static_cast<DSPiBridge *>(userData);
     QMetaObject::invokeMethod(self, [self]() { self->scheduleNotifications(); }, Qt::QueuedConnection);
+}
+
+// Called on whichever thread the device refused a write on
+void DSPiBridge::refusalCallback(void *userData)
+{
+    auto *self = static_cast<DSPiBridge *>(userData);
+    QMetaObject::invokeMethod(self, [self]() { self->processRefusals(); }, Qt::QueuedConnection);
+}
+
+// Log each refusal, then re-read the device once: what it holds may differ
+// from what the UI shows (as the macOS Console's resync after a refusal)
+void DSPiBridge::processRefusals()
+{
+    char message[192], detail[192];
+    bool any = false;
+    while (dspi_next_refusal(m_core, message, sizeof(message), detail, sizeof(detail))) {
+        qWarning().noquote() << "DSPi:" << message << "-" << detail;
+        any = true;
+    }
+    if (!any || m_resyncPending) return;
+    m_resyncPending = true;
+    QTimer::singleShot(150, this, [this]() {
+        m_resyncPending = false;
+        if (!usable() || !dspi_refresh_params(m_core)) return;
+        markAllDirty();
+        emit stateChanged();
+        emit magnitudesChanged();
+    });
 }
 
 void DSPiBridge::scheduleNotifications()
@@ -262,14 +290,24 @@ void DSPiBridge::pollHotplug()
     dspi_poll_hotplug(m_core);
     // Retry the scan while disconnected: covers an initial scan that ran
     // before USB enumeration finished.
-    if (!connected())
+    if (!deviceOpen())
         scanDevices();
     updateInaccessible();
 }
 
 // ── Property getters ──
 
-bool DSPiBridge::connected() const { return dspi_is_connected(m_core); }
+bool DSPiBridge::deviceOpen() const { return dspi_is_connected(m_core); }
+
+bool DSPiBridge::connected() const {
+    // As macOS: a legacy (1.1.6) board publishes only its protocol state,
+    // never "connected"; the UI stays disconnected and the version banner
+    // offers the update.
+    if (!deviceOpen()) return false;
+    DspiProtocolInfo info;
+    dspi_protocol_info(m_core, &info);
+    return info.kind == DSPI_PROTOCOL_PAGED;
+}
 QString DSPiBridge::selectedSerial() const { return m_selectedSerial; }
 QStringList DSPiBridge::availableSerials() const { return m_availableSerials; }
 
@@ -283,21 +321,25 @@ int DSPiBridge::numOutputChannels() const { return state()->num_output_channels;
 
 QString DSPiBridge::firmwareVersion() const {
     auto *s = state();
-    if (!connected() || (s->fw_major == 0 && s->fw_minor == 0 && s->fw_patch == 0)) return "";
+    if (!deviceOpen() || (s->fw_major == 0 && s->fw_minor == 0 && s->fw_patch == 0)) return "";
     QString v = QString("%1.%2.%3").arg(s->fw_major).arg(s->fw_minor).arg(s->fw_patch);
     if (s->fw_beta == FW_BETA_EARLY) v += " early beta";
     else if (s->fw_beta) v += QString("-beta%1").arg(s->fw_beta);
     return v;
 }
 
-int DSPiBridge::compat() const { return connected() ? state()->compat : COMPAT_UNKNOWN; }
+int DSPiBridge::compat() const { return deviceOpen() ? state()->compat : COMPAT_UNKNOWN; }
 
 QString DSPiBridge::compatMessage() const {
     switch (compat()) {
     case COMPAT_FIRMWARE_TOO_OLD:
         return QString("This DSPi runs firmware %1, which is too old for this Console. "
-                       "Update it to firmware 1.1.6.").arg(firmwareVersion().isEmpty() ? "older than 1.1.6" : firmwareVersion());
+                       "Update it to firmware %2.").arg(firmwareVersion().isEmpty() ? "older than 1.1.6" : firmwareVersion(),
+                                                        QCoreApplication::applicationVersion());
     case COMPAT_FIRMWARE_TOO_NEW:
+        // A newer protocol major can't be asked for its version
+        if (firmwareVersion().isEmpty())
+            return "This DSPi runs newer firmware than this Console understands. Update the Console.";
         return QString("This DSPi runs firmware %1, which is newer than this Console understands. "
                        "Update the Console.").arg(firmwareVersion());
     default:
@@ -380,7 +422,7 @@ QString DSPiBridge::channelName(int ch) const {
     int in = inputOf(ch);
     if (in >= 0) return in < 2 ? (in == 0 ? "USB L" : "USB R") : QString("Input %1").arg(in + 1);
     int out = outputOf(ch);
-    return isPdmOutput(out) ? QString("PDM") : QString("Output %1").arg(out + 1);
+    return QString("Output %1").arg(out + 1);
 }
 
 QString DSPiBridge::channelColor(int ch) const {
@@ -388,8 +430,7 @@ QString DSPiBridge::channelColor(int ch) const {
     if (in >= 0) return QString::fromUtf8(kInputColors[in]);
     int out = outputOf(ch);
     if (out < 0) return "#FFFFFF";
-    if (isPdmOutput(out)) return QString::fromUtf8(kPdmColor);
-    return QString::fromUtf8(kOutputColors[out % (MAX_OUTPUTS - 1)]);
+    return QString::fromUtf8(kOutputColors[out % MAX_OUTPUTS]);
 }
 
 QString DSPiBridge::channelDescriptor(int ch) const {
@@ -457,10 +498,6 @@ float DSPiBridge::outputGainDB(int idx) const {
 float DSPiBridge::outputDelayMS(int idx) const {
     if (idx < 0 || idx >= MAX_OUTPUTS) return 0.0f;
     return state()->output_delay_ms[idx];
-}
-
-bool DSPiBridge::isPdmOutput(int idx) const {
-    return idx >= 0 && idx == state()->num_output_channels - 1;
 }
 
 bool DSPiBridge::matrixRouting(int input, int output) const {
@@ -980,7 +1017,7 @@ void DSPiBridge::scanDevices() {
     }
 
     updateInaccessible();
-    if (!connected() && !m_availableSerials.isEmpty())
+    if (!deviceOpen() && !m_availableSerials.isEmpty())
         selectDevice(m_availableSerials.first());
 }
 
@@ -1081,7 +1118,7 @@ void DSPiBridge::disconnectDevice() {
 
 void DSPiBridge::rescan() {
     const QString previous = m_selectedSerial;
-    if (connected()) disconnectDevice();
+    if (deviceOpen()) disconnectDevice();
     DeviceInfo devices[8];
     const uint32_t count = dspi_scan_devices(m_core, devices, 8);
     QStringList serials;
@@ -1304,10 +1341,10 @@ void DSPiBridge::copyLimiterToAll(int out) {
 }
 
 void DSPiBridge::linkAllLimiterPairs() {
-    // Outputs 1+2 in group 1, 3+4 in group 2, ...; PDM stays unlinked.
+    // Outputs 1+2 in group 1, 3+4 in group 2, ...
     int n = state()->num_output_channels;
     for (int o = 0; o < n; o++) {
-        int group = isPdmOutput(o) ? 0 : qMin(4, o / 2 + 1);
+        int group = qMin(4, o / 2 + 1);
         dspi_set_limiter_param(m_core, o, LIMITER_PARAM_LINK_GROUP, group);
     }
     emit stateChanged();
@@ -1366,18 +1403,21 @@ int DSPiBridge::inputSource() const { return state()->input_source; }
 
 QVariantList DSPiBridge::inputSources() const {
     // Firmware InputSource: 0 USB, 1 S/PDIF 1, 2 I2S, 3 ADAT, 4-6 S/PDIF 2-4.
+    // As macOS inputSourceOptions: every source the board has, in menu order,
+    // that the device would accept now (its input block is on, S/PDIF within
+    // the count, ADAT with a pin); the live source stays listed.
     auto *s = state();
-    bool extraSpdif = (s->spdif_inputs_enabled & ~1u) != 0;
+    bool extraSpdif = s->spdif_rx_count > 1;
     QVariantList list;
     auto add = [&](int id, const QString &name) {
+        if (id != s->input_source && !dspi_input_source_selectable(m_core, id)) return;
         QVariantMap m; m["id"] = id; m["name"] = name; list.append(m);
     };
     add(0, "USB");
     add(1, extraSpdif ? "S/PDIF 1" : "S/PDIF");
-    for (int k = 1; k < 4; k++)
-        if (s->spdif_inputs_enabled & (1u << k)) add(3 + k, QString("S/PDIF %1").arg(k + 1));
+    for (int k = 1; k < 4; k++) add(3 + k, QString("S/PDIF %1").arg(k + 1));
     add(2, "I2S");
-    if (s->platform_id == 1 && s->adat_input_enabled && s->adat_input_pin != 0xFF) add(3, "ADAT");
+    if (s->platform_id == 1) add(3, "ADAT");
     return list;
 }
 
@@ -1402,17 +1442,19 @@ void DSPiBridge::setPsybassEnabled(bool en) {
 // ── Matrix helpers ──
 
 void DSPiBridge::directRouting() {
+    // As macOS applyDirectRouting: input i to output i at 0 dB for the inputs
+    // carrying audio, every other crosspoint of those inputs cleared to 0 dB
+    // non-inverted, and only the crosspoints that change are written
     auto *s = state();
-    int nIn = s->num_input_channels, nOut = s->num_output_channels;
-    // PDM shares Core 1 with the EQ-worker outputs, so a 1:1 layout turns it off
-    if (nOut > 0 && s->output_enabled[nOut - 1]) dspi_set_output_enable(m_core, nOut - 1, false);
+    int nIn = liveInputCount(), nOut = s->num_output_channels;
+    int n = qMin(nIn, nOut);
     for (int i = 0; i < nIn; i++)
         for (int o = 0; o < nOut; o++) {
-            bool on = (i == o) && !isPdmOutput(o);
-            dspi_set_matrix_route(m_core, i, o, on, on ? 0.0f : s->matrix_gain[i][o],
-                                  on ? false : s->matrix_invert[i][o]);
+            bool on = (i == o && i < n);
+            if (s->matrix_routing[i][o] != on || s->matrix_gain[i][o] != 0.0f || s->matrix_invert[i][o])
+                dspi_set_matrix_route(m_core, i, o, on, 0.0f, false);
         }
-    for (int o = 0; o < qMin(nIn, nOut - 1); o++)
+    for (int o = 0; o < n; o++)
         if (!s->output_enabled[o]) dspi_set_output_enable(m_core, o, true);
     emit stateChanged();
     emit magnitudesChanged();
@@ -1425,29 +1467,6 @@ void DSPiBridge::clearRouting() {
             if (s->matrix_routing[i][o])
                 dspi_set_matrix_route(m_core, i, o, false, s->matrix_gain[i][o], s->matrix_invert[i][o]);
     emit stateChanged();
-}
-
-QVariantList DSPiBridge::core1ConflictOutputs(int output) const {
-    // Core 1 runs either the PDM output or the EQ worker for outputs
-    // 2..(n-2) (RP2350: OUT3-8, RP2040: OUT3-4); never both.
-    auto *s = state();
-    int n = s->num_output_channels;
-    QVariantList list;
-    if (output < 0 || output >= n || s->output_enabled[output]) return list;
-    if (isPdmOutput(output)) {
-        for (int o = 2; o < n - 1; o++) if (s->output_enabled[o]) list.append(o);
-    } else if (output >= 2 && s->output_enabled[n - 1]) {
-        list.append(n - 1);
-    }
-    return list;
-}
-
-void DSPiBridge::enableOutputResolvingConflict(int output) {
-    for (const QVariant &v : core1ConflictOutputs(output))
-        dspi_set_output_enable(m_core, v.toInt(), false);
-    dspi_set_output_enable(m_core, output, true);
-    emit stateChanged();
-    emit magnitudesChanged();
 }
 
 // ── Volume leveller / psychoacoustic bass ──
@@ -1531,9 +1550,12 @@ void DSPiBridge::resetChannelNames() {
         QString name = nIn == 2 ? (i == 0 ? "USB L" : "USB R") : QString("USB %1").arg(i + 1);
         dspi_set_channel_name(m_core, i, name.toUtf8().constData());
     }
+    // The default name follows the slot type, as the firmware's does
+    static const char *kTypeNames[] = { "SPDIF", "I2S", "PWM" };
     for (int o = 0; o < nOut; o++) {
-        QString name = (o == nOut - 1) ? QString("PDM")
-                     : QString("SPDIF %1 %2").arg(o / 2 + 1).arg(o % 2 ? "R" : "L");
+        const int slot = o / 2;
+        const int type = slot < MAX_PHYSICAL_OUTPUTS ? s->output_types[slot] : 0;
+        QString name = QString("%1 %2 %3").arg(kTypeNames[type <= 2 ? type : 0]).arg(slot + 1).arg(o % 2 ? "R" : "L");
         dspi_set_channel_name(m_core, nIn + o, name.toUtf8().constData());
     }
     emit stateChanged();
@@ -1564,7 +1586,8 @@ QVariantMap DSPiBridge::hardware() const {
     m["rp2350"] = s->platform_id == 1;
     m["numPinOutputs"] = int(s->num_pin_outputs);
     m["outputPins"] = list(s->output_pins, s->num_pin_outputs);
-    m["outputTypes"] = list(s->output_types, qMax(0, int(s->num_pin_outputs) - 1));
+    m["outputTypes"] = list(s->output_types, s->num_pin_outputs);
+    m["outputPinsR"] = list(s->output_pins_r, s->num_pin_outputs);
     m["bckPin"] = int(s->i2s_bck_pin);
     m["bckPinSlave"] = int(s->i2s_bck_pin_slave);
     m["clockPinMode"] = int(s->i2s_clock_pin_mode);
@@ -1575,6 +1598,8 @@ QVariantMap DSPiBridge::hardware() const {
     m["adatOutPin"] = int(s->adat_out_pin);
     m["spdifRxPins"] = list(s->spdif_rx_pins, 4);
     m["spdifMask"] = int(s->spdif_inputs_enabled);
+    m["spdifEnabled"] = (s->input_enable_mask & INPUT_ENABLE_SPDIF) != 0;
+    m["i2sEnabled"] = (s->input_enable_mask & INPUT_ENABLE_I2S) != 0;
     m["i2sRxPins"] = list(s->i2s_rx_pins, 4);
     m["i2sChannels"] = int(s->i2s_input_channels);
     m["inputRate"] = int(s->i2s_input_rate);
@@ -1616,9 +1641,16 @@ QVariantList DSPiBridge::pinOwners() const {
         QVariantMap m; m["pin"] = pin; m["owner"] = owner; m["role"] = role; owners.append(m);
     };
     int n = s->num_pin_outputs;
-    for (int i = 0; i < n; i++)
-        add(s->output_pins[i], i == n - 1 ? QStringLiteral("Subwoofer")
-                                          : QString("Output %1/%2").arg(2 * i + 1).arg(2 * i + 2), "output");
+    for (int i = 0; i < n && i < MAX_PHYSICAL_OUTPUTS; i++) {
+        const QString pair = QString("Output %1/%2").arg(2 * i + 1).arg(2 * i + 2);
+        // A PWM pair drives its R channel from a pin of its own
+        if (s->output_types[i] == 2) {
+            add(s->output_pins[i], pair + " L", "output");
+            add(s->output_pins_r[i], pair + " R", "output");
+        } else {
+            add(s->output_pins[i], pair, "output");
+        }
+    }
     if (s->adat_out_enabled) add(s->adat_out_pin, "ADAT Output", "output");
     // The bit clock pair is always held for I2S, as on macOS
     add(s->i2s_bck_pin, "I2S BCK", "clock");
@@ -1665,6 +1697,8 @@ int DSPiBridge::setSpdifInputEnabled(int index, bool enabled) { return hardwareE
 int DSPiBridge::setI2sRxPin(int pair, int pin) { return hardwareEdited(dspi_set_i2s_rx_pin(m_core, pair, pin)); }
 int DSPiBridge::setI2sInputChannels(int channels) { return hardwareEdited(dspi_set_i2s_input_channels(m_core, channels)); }
 int DSPiBridge::setAdatInputEnabled(bool enabled) { return hardwareEdited(dspi_set_adat_input_enabled(m_core, enabled)); }
+int DSPiBridge::setSpdifRxEnabled(bool enabled) { return hardwareEdited(dspi_set_spdif_rx_enable(m_core, enabled)); }
+int DSPiBridge::setI2sInputEnabled(bool enabled) { return hardwareEdited(dspi_set_i2s_input_enable(m_core, enabled)); }
 int DSPiBridge::setAdatInputPin(int pin) { return hardwareEdited(dspi_set_adat_input_pin(m_core, pin)); }
 int DSPiBridge::setAdatInputClockMode(int mode) { return hardwareEdited(dspi_set_adat_input_clock_mode(m_core, mode)); }
 
@@ -1702,7 +1736,8 @@ int DSPiBridge::testDacMute() { return dspi_test_dac_mute(m_core); }
 
 void DSPiBridge::setUart(bool enabled, int txPin, int rxPin, bool notify, int baud) {
     UartConfig c = { enabled, uint8_t(txPin), uint8_t(rxPin), notify, uint32_t(baud) };
-    if (!dspi_set_uart(m_core, c)) { emit ctrlIfaceApplied(0, 255); return; }
+    // A bad baud or pin is refused at once, with its PIN_CONFIG_* reason
+    if (uint8_t refused = dspi_set_uart(m_core, c)) { emit ctrlIfaceApplied(0, refused); return; }
     QTimer::singleShot(250, this, [this]() {
         dspi_fetch_ctrl_ifaces(m_core);
         emit stateChanged();
@@ -1712,7 +1747,7 @@ void DSPiBridge::setUart(bool enabled, int txPin, int rxPin, bool notify, int ba
 
 void DSPiBridge::setI2c(bool enabled, int sdaPin, int sclPin, int address) {
     I2cConfig c = { enabled, uint8_t(sdaPin), uint8_t(sclPin), uint8_t(address) };
-    if (!dspi_set_i2c(m_core, c)) { emit ctrlIfaceApplied(1, 255); return; }
+    if (uint8_t refused = dspi_set_i2c(m_core, c)) { emit ctrlIfaceApplied(1, refused); return; }
     QTimer::singleShot(250, this, [this]() {
         dspi_fetch_ctrl_ifaces(m_core);
         emit stateChanged();

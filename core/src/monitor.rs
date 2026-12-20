@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::protocol::*;
+use crate::types::{MAX_CHANNELS, MAX_OUTPUTS};
 
 const LOG_LIMIT: usize = 2000;
 
@@ -51,6 +52,20 @@ impl MonitorLog {
     }
 }
 
+/// The float fields of WireUpmixParams after its four bytes, in order.
+const UPMIX_FLOAT_FIELDS: [(&str, &str); 10] = [
+    ("strength_pct", "%"),
+    ("center_width_pct", "%"),
+    ("threshold_pct", "%"),
+    ("attack_ms", " ms"),
+    ("release_ms", " ms"),
+    ("detector_hpf_hz", " Hz"),
+    ("surround_delay_ms", " ms"),
+    ("surround_hpf_hz", " Hz"),
+    ("surround_lpf_hz", " Hz"),
+    ("decorr_pct", "%"),
+];
+
 fn source_label(s: u8) -> String {
     match s {
         0 => "?".into(),
@@ -63,6 +78,8 @@ fn source_label(s: u8) -> String {
         7 => "UAC1".into(),
         8 => "UART".into(),
         9 => "I2C".into(),
+        10 => "UDP".into(),
+        11 => "BLE".into(),
         _ => format!("src=0x{s:02X}"),
     }
 }
@@ -168,6 +185,14 @@ fn decode_v2(b: &[u8]) -> String {
             let q8 = u16::from_le_bytes([b[6], b[7]]) as f32 / 256.0;
             format!("{seq} v2.CsAux                      slot={} state={} level={q8:.1}% src={}", b[4], b[5], source_label(b[8]))
         }
+        0x0D => format!("{seq} v2.RtaConfig                   {}", hex(&b[4..])),
+        0x0E => format!("{seq} v2.SpdifFormat                 {}", hex(&b[4..])),
+        0x0F => format!("{seq} v2.InputSourceName             {}", hex(&b[4..])),
+        0x10 => format!("{seq} v2.DeviceName                  {}", hex(&b[4..])),
+        0x11 => format!("{seq} v2.PinMapChanged               generation={}", if b.len() >= 8 { le_u32(b, 4) } else { 0 }),
+        0x12 => format!("{seq} v2.Radio                       {}", hex(&b[4..])),
+        0x13 => format!("{seq} v2.BtState                     {}", hex(&b[4..])),
+        0x14 => format!("{seq} v2.BtNowPlaying                {}", hex(&b[4..])),
         _ => format!("{seq} v2?evt=0x{evt:02X}  {}", hex(&b[4..])),
     }
 }
@@ -222,12 +247,12 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     if (OFF_LEGACY + 12..OFF_LEGACY + 15).contains(&off) && size == 1 {
         return (format!("legacy.mute[{}]", off - OFF_LEGACY - 12), flag(p));
     }
-    if (OFF_DELAYS..OFF_DELAYS + 17 * 4).contains(&off) && (off - OFF_DELAYS) % 4 == 0 && size == 4 {
+    if (OFF_DELAYS..OFF_DELAYS + MAX_CHANNELS * 4).contains(&off) && (off - OFF_DELAYS) % 4 == 0 && size == 4 {
         return (format!("delays.delay_ms[{}]", (off - OFF_DELAYS) / 4), f(p, " ms"));
     }
     if (OFF_CROSSPOINTS..OFF_OUTPUTS).contains(&off) {
         let rel = off - OFF_CROSSPOINTS;
-        let (input, output, sub) = (rel / 8 / 9, rel / 8 % 9, rel % 8);
+        let (input, output, sub) = (rel / 8 / MAX_OUTPUTS, rel / 8 % MAX_OUTPUTS, rel % 8);
         if sub == 0 && size == 8 && p.len() >= 8 {
             let g = f32::from_le_bytes([p[4], p[5], p[6], p[7]]);
             return (format!("crosspoints[{input}][{output}]"), format!("en={} inv={} {g:+6.2} dB", (p[0] != 0) as u8, (p[1] != 0) as u8));
@@ -248,8 +273,14 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     if off == OFF_PINS && size == 1 {
         return (n("pins.num_pin_outputs"), byte(p));
     }
-    if (OFF_PINS + 1..OFF_PINS + 6).contains(&off) && size == 1 {
+    if (OFF_PINS + 1..OFF_PINS + 5).contains(&off) && size == 1 {
         return (format!("pins.pins[{}]", off - OFF_PINS - 1), byte(p));
+    }
+    if (OFF_PINS + 5..OFF_PINS + 9).contains(&off) && size == 1 {
+        return (format!("pins.pins_r[{}]", off - OFF_PINS - 5), byte(p));
+    }
+    if (OFF_PINS + 9..OFF_PINS + 13).contains(&off) && size == 1 {
+        return (format!("pins.pwm_levels[{}]", off - OFF_PINS - 9), byte(p));
     }
     if (OFF_EQ..OFF_CHANNEL_NAMES).contains(&off) {
         let rel = off - OFF_EQ;
@@ -265,7 +296,8 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     }
     if (OFF_I2S..OFF_I2S + 4).contains(&off) && size == 1 {
         let v = p.first().copied().unwrap_or(0);
-        return (format!("i2s_config.output_types[{}]", off - OFF_I2S), format!("{v} ({})", if v == 1 { "I2S" } else { "SPDIF" }));
+        let kind = match v { 0 => "SPDIF", 1 => "I2S", 2 => "PWM", _ => "?" };
+        return (format!("i2s_config.output_types[{}]", off - OFF_I2S), format!("{v} ({kind})"));
     }
     match off.wrapping_sub(OFF_I2S) {
         4 => return (n("i2s_config.bck_pin"), byte(p)),
@@ -309,10 +341,10 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
             4 => "input_config.i2s_input_channels".to_string(),
             5..=7 => format!("input_config.i2s_rx_pin_ext[{}]", k - 5),
             8..=10 => format!("input_config.spdif_rx_pin_ext[{}]", k - 8),
-            11 => "input_config.spdif_ext_enable_p1".to_string(),
+            11 => "input_config.spdif_rx_count".to_string(),
             12 => "input_config.i2s_clock_mode".to_string(),
             13 => return (n("input_config.adat_input_pin"), if v == 0 { "unset".into() } else { format!("GPIO {v}") }),
-            14 => return (n("input_config.adat_input_enabled_p1"), format!("{v} ({})", match v { 0 => "absent", 2 => "enabled", _ => "disabled" })),
+            14 => return (n("input_config.input_enable_p1"), if v == 0 { "0 (absent)".into() } else { format!("{v} (S/PDIF {} I2S {} ADAT {})", (v - 1) & 1, (v - 1) >> 1 & 1, (v - 1) >> 2 & 1) }),
             _ => return (n("input_config.adat_clock_mode_p1"), format!("{v} ({})", match v { 0 => "absent", 2 => "slave", _ => "master" })),
         };
         return (name, v.to_string());
@@ -369,11 +401,16 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     if (OFF_UPMIX..OFF_SUBHARM).contains(&off) {
         let k = off - OFF_UPMIX;
         return match k {
+            // WireUpmixParams (bulk_params.h): three bytes, presence in
+            // 0.5 dB steps, then ten floats
             0 => (n("upmix.enabled"), flag(p)),
-            1 => (n("upmix.engine"), byte(p)),
-            2 => (n("upmix.mode"), byte(p)),
-            3 => (n("upmix.center_trim_halfdb"), p.first().map(|&v| format!("{:+.1} dB", (v as i8) as f32 * 0.5)).unwrap_or_default()),
-            _ if k >= 4 && (k - 4) % 4 == 0 => (format!("upmix.param[{}]", (k - 4) / 4 + 3), f(p, "")),
+            1 => (n("upmix.center_mode"), byte(p)),
+            2 => (n("upmix.surround_mode"), byte(p)),
+            3 => (n("upmix.presence_q1"), p.first().map(|&v| format!("{:+.1} dB", (v as i8) as f32 * 0.5)).unwrap_or_default()),
+            _ if k >= 4 && (k - 4) % 4 == 0 && (k - 4) / 4 < UPMIX_FLOAT_FIELDS.len() => {
+                let (name, unit) = UPMIX_FLOAT_FIELDS[(k - 4) / 4];
+                (format!("upmix.{name}"), f(p, unit))
+            }
             _ => (format!("upmix+0x{k:X}"), hex(p)),
         };
     }
@@ -408,7 +445,26 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         40 => return (n("tube.trim_db"), f(p, " dB")),
         _ => {}
     }
-    if (OFF_LIMITER..BULK_PARAMS_SIZE).contains(&off) {
+    if (OFF_UPMIX2..OFF_SPATIAL).contains(&off) {
+        return (format!("upmix_v2+0x{:X}", off - OFF_UPMIX2), hex(p));
+    }
+    match off.wrapping_sub(OFF_SPATIAL) {
+        0 => return (n("spatial.enabled"), flag(p)),
+        1 => return (n("spatial.mode"), byte(p)),
+        2 => return (n("spatial.pair_mask"), hex(p)),
+        k @ (4 | 8 | 12 | 16 | 20 | 24 | 28) => {
+            let names = ["width_pct", "bass_width_pct", "shelf_hz", "span_deg", "atten_db", "mid_pct", "trim_db"];
+            return (format!("spatial.{}", names[(k - 4) / 4]), f(p, ""));
+        }
+        _ => {}
+    }
+    match off.wrapping_sub(OFF_DECODE) {
+        0 => return (n("decode.enabled_p1"), byte(p)),
+        1 => return (n("decode.drc_mode_p1"), byte(p)),
+        2 => return (n("decode.dialnorm_mode_p1"), byte(p)),
+        _ => {}
+    }
+    if (OFF_LIMITER..OFF_UPMIX2).contains(&off) {
         let rel = off - OFF_LIMITER;
         let o = rel / 12;
         return match rel % 12 {
@@ -456,7 +512,8 @@ mod tests {
         assert_eq!(decode(&[0]), "Idle");
         assert!(decode(&[2, 7, 0, 9, 2, 0, 4, 0xFF]).contains("v2.SiggenState                 RUN reason=- type=4 ch=-"));
         assert!(decode(&[2, 4, 0, 1, 3, 0, 0, 0]).ends_with("slot=3"));
-        assert!(decode(&[2, 0x0E, 0, 1, 0xAB]).contains("v2?evt=0x0E  AB"));
+        assert!(decode(&[2, 0x0E, 0, 1, 0xAB]).contains("v2.SpdifFormat"));
+        assert!(decode(&[2, 0x1F, 0, 1, 0xAB]).contains("v2?evt=0x1F  AB"));
         let v1 = decode(&[1, 0, 0, 0, 0, 0, 0x20, 0xC1]);
         assert!(v1.starts_with("v1.MasterVolume") && v1.ends_with("-10.00 dB"), "{v1}");
     }

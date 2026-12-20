@@ -332,15 +332,14 @@ QtObject {
         "EL84 / 6BQ5", "EL34", "6L6 / 5881", "6V6", "KT88 / 6550", "300B / 2A3"]
 
     function inputSourceName(v) {
-        var extra = false
-        var list = bridge.inputSources
-        for (var i = 0; i < list.length; i++) if (list[i].id >= 4) extra = true
+        var extra = (bridge.hardware.spdifMask & ~1) !== 0     // more than one S/PDIF input
         switch (v) {
         case 0: return "USB"
         case 1: return extra ? "S/PDIF 1" : "S/PDIF"
         case 2: return "I2S"
         case 3: return "ADAT"
         case 4: case 5: case 6: return "S/PDIF " + (v - 2)
+        case 7: return "Bluetooth"
         default: return "Source " + v
         }
     }

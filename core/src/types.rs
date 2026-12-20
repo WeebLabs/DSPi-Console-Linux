@@ -3,8 +3,8 @@
 //! Channel indices everywhere in the core are firmware *wire* indices
 //! (unified channel model, wire format V16+):
 //! `[ inputs 0..num_input_channels-1 ][ outputs num_input_channels.. ]`.
-//! RP2040 has 2 inputs + 5 outputs (7 channels), RP2350 8 inputs + 9 outputs
-//! (17 channels). Output-relative commands (matrix, output gain/mute/delay,
+//! RP2040 has 2 inputs + 4 outputs (6 channels), RP2350 8 inputs + 8 outputs
+//! (16 channels). Output-relative commands (matrix, output gain/mute/delay,
 //! limiter) take an output index 0..num_output_channels-1 instead.
 
 // ── Filter types (firmware config.h `enum FilterType`) ─────────────────
@@ -155,7 +155,7 @@ pub struct InputLockStatus {
     pub loss_count: u8,
 }
 
-/// ADAT bulk output state (REQ_GET_ADAT_STATUS, RP2350).
+/// ADAT bulk output state (OUTPUT.ADAT_TX_STATUS, RP2350).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AdatOutStatus {
@@ -168,7 +168,7 @@ pub struct AdatOutStatus {
     pub slip_count: u16,
 }
 
-/// LG Sound Sync live state (REQ_GET_LG_SOUND_SYNC_STATUS).
+/// LG Sound Sync live state (INPUT.LG_SOUND_SYNC_STATUS).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LgStatus {
@@ -180,7 +180,7 @@ pub struct LgStatus {
     pub muted: bool,
 }
 
-/// UART control interface config (REQ_GET/SET_UART_CONFIG). Device-level,
+/// UART control interface config (XPORT.UART_CONFIG). Device-level,
 /// stored in the flash directory, not in the bulk image.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,7 +199,7 @@ impl Default for UartConfig {
     }
 }
 
-/// I2C target control interface config (REQ_GET/SET_I2C_CONFIG).
+/// I2C target control interface config (XPORT.I2C_CONFIG).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct I2cConfig {
@@ -216,7 +216,7 @@ impl Default for I2cConfig {
     }
 }
 
-/// Control interface outcome and run state (REQ_GET_CTRL_IFACE_STATUS).
+/// Control interface outcome and run state (XPORT.STATUS).
 /// `*_last_status`: 0 OK, 1 invalid pin, 2 pin in use, 5 invalid parameter.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -228,7 +228,7 @@ pub struct CtrlIfaceStatus {
     pub protocol_version: u8,
 }
 
-/// Live upmixer state (REQ_UPMIX_GET_STATUS).
+/// Live upmixer state (FX.UPMIX_STATUS).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct UpmixStatus {
@@ -245,7 +245,7 @@ pub struct UpmixStatus {
     pub rs_gain: f32,
 }
 
-/// System status from the device (REQ_GET_STATUS wValue = 9).
+/// System status from the device (MEAS.LEVELS).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SystemStatus {
@@ -290,7 +290,7 @@ impl DeviceInfo {
     }
 }
 
-/// Platform and firmware identification (REQ_GET_PLATFORM, 7-byte reply).
+/// Platform and firmware identification (SYS.PLATFORM, 7-byte reply).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlatformInfo {
@@ -304,7 +304,7 @@ pub struct PlatformInfo {
     pub fw_beta: u8,
 }
 
-/// Preset directory (REQ_PRESET_GET_DIR, 7-byte reply).
+/// Preset directory (STORE.DIRECTORY, 7-byte reply).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PresetDirectory {
@@ -321,11 +321,11 @@ pub struct PresetDirectory {
 }
 
 /// Maximum channels in the wire format (inputs + outputs, RP2350).
-pub const MAX_CHANNELS: usize = 17;
+pub const MAX_CHANNELS: usize = 16;
 /// Maximum input channels (RP2350).
 pub const MAX_INPUTS: usize = 8;
 /// Maximum output channels (RP2350).
-pub const MAX_OUTPUTS: usize = 9;
+pub const MAX_OUTPUTS: usize = 8;
 /// PEQ bands per channel that the firmware processes.
 pub const BANDS_PER_CHANNEL: usize = 10;
 /// PEQ band storage per channel in the wire layout.
@@ -338,8 +338,9 @@ pub const XOVER_BAND_BASE: u8 = 20;
 pub const MAX_PRESETS: usize = 10;
 /// Channel / preset name buffer size.
 pub const CHANNEL_NAME_LEN: usize = 32;
-/// Physical output pin slots (4 S/PDIF + 1 PDM on RP2350).
-pub const MAX_PHYSICAL_OUTPUTS: usize = 5;
+/// Physical output pin slots (4 on RP2350, 2 on RP2040), each a stereo
+/// S/PDIF, I2S or PWM output.
+pub const MAX_PHYSICAL_OUTPUTS: usize = 4;
 
 /// Master volume mute sentinel (true −∞).
 pub const MASTER_VOL_MUTE_DB: f32 = -128.0;

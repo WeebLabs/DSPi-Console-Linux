@@ -10,20 +10,37 @@ use std::time::{Duration, Instant};
 use log::warn;
 
 use crate::protocol::*;
+use crate::registry::{vc, VendorCommand};
+use crate::transport::{DeviceError, LegacyStatusFamily, Result};
 use crate::types::*;
-use crate::usb::Result;
 use crate::DspiCore;
 
 const DEFERRED_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 impl DspiCore {
+    /// A preset SET with the 1.1.6 PRESET_* status (the old write-as-read).
+    /// Refusals other than the slot ones are reported to the user.
+    fn preset_action(&self, cmd: &VendorCommand, slot: u8) -> Result<u8> {
+        let dev = self.dev()?;
+        // Queued band writes land first: a save must hold them, and a load
+        // must not have them land on top of the preset it applies.
+        self.flush_band_writes();
+        let r = dev.legacy_action(cmd, slot as u16, &[], LegacyStatusFamily::Preset, &[]);
+        if let Err(e) = &r {
+            if let Some(s) = e.status() {
+                dev.report(cmd, slot as u16, s);
+            }
+        }
+        r
+    }
+
     // ═══════════════════════════════════════════════════════════════
     // Preset Save / Load / Delete
     // ═══════════════════════════════════════════════════════════════
 
     pub fn save_preset(&mut self, slot: u8) -> Result<u8> {
-        let status = self.get_exact(REQ_PRESET_SAVE, slot as u16, WINDEX_OUTPUT, 1, 1)?[0];
+        let status = self.preset_action(&vc::STORE::PRESET_SAVE, slot)?;
         if status == PRESET_OK {
             // Wait for the flash write: the slot shows up as occupied.
             let bit = 1u16 << slot;
@@ -35,19 +52,22 @@ impl DspiCore {
     }
 
     pub fn load_preset(&mut self, slot: u8) -> Result<u8> {
-        let status = self.get_exact(REQ_PRESET_LOAD, slot as u16, WINDEX_OUTPUT, 1, 1)?[0];
+        let status = self.preset_action(&vc::STORE::PRESET_LOAD, slot)?;
         if status == PRESET_OK {
             if !self.wait_for(|c| Ok(c.get_preset_active()? == slot)) {
                 warn!("Preset {slot} load did not confirm in time");
             }
             self.state.active_preset_slot = slot;
+            // Reloading the active slot confirms at once, before the deferred
+            // load has run (macOS waits 0.1 s here too).
+            thread::sleep(Duration::from_millis(100));
             self.refresh_params()?;
         }
         Ok(status)
     }
 
     pub fn delete_preset(&mut self, slot: u8) -> Result<u8> {
-        let status = self.get_exact(REQ_PRESET_DELETE, slot as u16, WINDEX_OUTPUT, 1, 1)?[0];
+        let status = self.preset_action(&vc::STORE::PRESET_DELETE, slot)?;
         if status == PRESET_OK {
             let bit = 1u16 << slot;
             self.wait_for(|c| Ok(c.read_preset_directory()?.occupied_mask & bit == 0));
@@ -100,19 +120,19 @@ impl DspiCore {
 
     pub fn set_preset_name(&mut self, slot: u8, name: &str) -> Result<()> {
         if slot as usize >= MAX_PRESETS {
-            return Err(crate::usb::UsbError::InvalidArgument);
+            return Err(DeviceError::InvalidArgument);
         }
         let buf = name_to_bytes(name);
         self.state.preset_names[slot as usize] = buf;
         let len = buf.iter().position(|&b| b == 0).unwrap_or(CHANNEL_NAME_LEN - 1);
-        self.send(REQ_PRESET_SET_NAME, slot as u16, WINDEX_OUTPUT, &buf[..=len])
+        self.send(&vc::STORE::PRESET_NAME, slot as u16, &buf[..=len])
     }
 
     pub fn get_preset_name(&mut self, slot: u8) -> Result<String> {
         if slot as usize >= MAX_PRESETS {
-            return Err(crate::usb::UsbError::InvalidArgument);
+            return Err(DeviceError::InvalidArgument);
         }
-        let data = self.get_exact(REQ_PRESET_GET_NAME, slot as u16, WINDEX_OUTPUT, 32, 1)?;
+        let data = self.get_min(&vc::STORE::PRESET_NAME, slot as u16, 1)?;
         let mut buf = [0u8; CHANNEL_NAME_LEN];
         let len = data.len().min(CHANNEL_NAME_LEN - 1);
         buf[..len].copy_from_slice(&data[..len]);
@@ -132,7 +152,7 @@ impl DspiCore {
     // ═══════════════════════════════════════════════════════════════
 
     fn read_preset_directory(&self) -> Result<PresetDirectory> {
-        let d = self.get_exact(REQ_PRESET_GET_DIR, 0, WINDEX_OUTPUT, 7, 5)?;
+        let d = self.get_min(&vc::STORE::DIRECTORY, 0, 5)?;
         Ok(PresetDirectory {
             occupied_mask: u16::from_le_bytes([d[0], d[1]]),
             startup_mode: d[2],
@@ -169,12 +189,48 @@ impl DspiCore {
     pub fn set_preset_startup(&mut self, mode: u8, default_slot: u8) -> Result<()> {
         self.state.preset_startup_mode = mode;
         self.state.preset_default_slot = default_slot;
-        self.send(REQ_PRESET_SET_STARTUP, 0, WINDEX_OUTPUT, &[mode, default_slot])
+        self.send(&vc::STORE::STARTUP, 0, &[mode, default_slot])
     }
 
     pub fn get_preset_active(&mut self) -> Result<u8> {
-        let v = self.get_exact(REQ_PRESET_GET_ACTIVE, 0, WINDEX_OUTPUT, 1, 1)?[0];
+        let v = self.get_min(&vc::STORE::PRESET_ACTIVE, 0, 1)?[0];
         self.state.active_preset_slot = v;
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use crate::registry::vc;
+    use crate::transport::mock::MockTransport;
+    use crate::transport::{Dir, LinkStatus};
+    use crate::types::*;
+    use crate::DspiCore;
+
+    /// A preset save waits for band writes the device is still refusing as
+    /// busy, so the saved slot holds them (review finding 13).
+    #[test]
+    fn a_save_lands_after_pending_band_writes() {
+        let busy = Arc::new(AtomicU32::new(0));
+        let b = Arc::clone(&busy);
+        let t = MockTransport::new(move |r| {
+            if r.dir == Dir::Set && r.id() == vc::FILTER::BAND.id && b.fetch_add(1, Ordering::SeqCst) < 4 {
+                Err(LinkStatus::VcBusy)
+            } else {
+                Ok(vec![])
+            }
+        });
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        c.set_filter(2, 4, FilterParams { filter_type: 1, freq: 500.0, q: 1.0, gain: 3.0, qp: 0.707, bypass: false }).unwrap();
+        c.preset_action(&vc::STORE::PRESET_SAVE, 3).unwrap();
+        let log = t.requests();
+        let last_band = log.iter().rposition(|r| r.dir == Dir::Set && r.id() == vc::FILTER::BAND.id).expect("band sent");
+        let save = log.iter().position(|r| r.dir == Dir::Set && r.id() == vc::STORE::PRESET_SAVE.id).expect("save sent");
+        assert!(busy.load(Ordering::SeqCst) >= 5, "the band was retried until accepted");
+        assert!(save > last_band, "the save went out before the band landed");
     }
 }

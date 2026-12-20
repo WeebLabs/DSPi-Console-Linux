@@ -4,8 +4,8 @@
 //! output-indexed arrays use output indices 0..num_output_channels-1.
 
 use crate::protocol::{
-    BULK_PARAMS_SIZE, SUBHARM_DEFAULTS, SUBHARM_PARAM_COUNT, TUBE_DEFAULTS, TUBE_PARAM_COUNT,
-    UPMIX_DEFAULTS, UPMIX_PARAM_COUNT,
+    BULK_PARAMS_SIZE, INPUT_ENABLE_ADAT, INPUT_ENABLE_SPDIF, SPATIAL_PARAM_COUNT, SUBHARM_DEFAULTS,
+    SUBHARM_PARAM_COUNT, TUBE_DEFAULTS, TUBE_PARAM_COUNT, UPMIX2_SIZE, UPMIX_DEFAULTS, UPMIX_PARAM_COUNT,
 };
 use crate::types::*;
 
@@ -13,7 +13,8 @@ use crate::types::*;
 pub const COMPAT_UNKNOWN: u8 = 0;
 /// Wire format and firmware match this core.
 pub const COMPAT_OK: u8 = 1;
-/// Firmware is too old (pre-V32 wire format, or the old USB vendor ID).
+/// Firmware is too old: a 1.1.6 or older board (legacy vendor protocol),
+/// which is only offered the firmware update.
 pub const COMPAT_FIRMWARE_TOO_OLD: u8 = 2;
 /// Firmware is newer than this core understands.
 pub const COMPAT_FIRMWARE_TOO_NEW: u8 = 3;
@@ -21,7 +22,7 @@ pub const COMPAT_FIRMWARE_TOO_NEW: u8 = 3;
 /// Complete DSP parameter state for the connected device.
 /// Owned by DspiCore; the GUI reads it through `dspi_get_state`.
 #[repr(C)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DspState {
     // ── Device / firmware ───────────────────────────────────────────
     pub platform_id: u8,
@@ -91,7 +92,12 @@ pub struct DspState {
 
     // ── Pin configuration ───────────────────────────────────────────
     pub num_pin_outputs: u8,
+    /// Data pin of each output slot (the left pin of a PWM slot).
     pub output_pins: [u8; MAX_PHYSICAL_OUTPUTS],
+    /// PWM right-channel pin of each slot.
+    pub output_pins_r: [u8; MAX_PHYSICAL_OUTPUTS],
+    /// PWM quality level of each slot (OUTPUT_PWM_LEVEL_*).
+    pub pwm_levels: [u8; MAX_PHYSICAL_OUTPUTS],
     /// 0 = output config stored independently, 1 = saved with presets.
     pub output_config_mode: u8,
 
@@ -120,9 +126,15 @@ pub struct DspState {
     /// 0 = USB, 1 = S/PDIF, 2 = I2S, ...
     pub input_source: u8,
     pub lg_sound_sync_enabled: bool,
-    /// Bit k: S/PDIF input k+1 is enabled (input 1 is always on).
+    /// Bit k: S/PDIF input k+1 is in the S/PDIF block (derived from
+    /// `spdif_rx_count`; input 1 is always in it).
     pub spdif_inputs_enabled: u8,
+    /// The ADAT input block is on (derived from `input_enable_mask`).
     pub adat_input_enabled: bool,
+    /// S/PDIF inputs in the block, 1..4 (inputs 1..count).
+    pub spdif_rx_count: u8,
+    /// Input block switches, `INPUT_ENABLE_*` bits (S/PDIF, I2S, ADAT).
+    pub input_enable_mask: u8,
     /// RX pin of each S/PDIF input (1-4).
     pub spdif_rx_pins: [u8; 4],
     /// Data pin of each I2S input pair; active pairs = channels / 2.
@@ -147,8 +159,23 @@ pub struct DspState {
     pub psybass_original_db: f32,
 
     // ── Stereo upmixer (RP2350 only) ────────────────────────────────
-    /// By `UPMIX_PARAM_*` id; enable and modes as whole numbers.
+    /// Profile 0 by `UPMIX_PARAM_*` id; enable and modes as whole numbers.
     pub upmix: [f32; UPMIX_PARAM_COUNT],
+    /// Upmixer v2 bulk section verbatim (profile 0's routing tail, profile 1).
+    pub upmix_v2: [u8; UPMIX2_SIZE],
+
+    // ── Stereo spatializer ──────────────────────────────────────────
+    pub spatial_enabled: bool,
+    /// 0 width, 1 crosstalk cancellation.
+    pub spatial_mode: u8,
+    /// Bit p: output pair p.
+    pub spatial_pair_mask: u8,
+    /// Width %, bass width %, shelf Hz, span deg, attenuation dB, mid %, trim dB.
+    pub spatial: [f32; SPATIAL_PARAM_COUNT],
+
+    // ── AC-3 / DTS decode ───────────────────────────────────────────
+    /// Enable, DRC mode, dialnorm mode, each plus one (0 = absent).
+    pub decode_config_p1: [u8; 3],
 
     // ── Subharmonic synthesizer ─────────────────────────────────────
     /// By `SUBHARM_PARAM_*` id; flags, mask and mode as whole numbers.
@@ -213,9 +240,9 @@ impl Default for DspState {
     fn default() -> Self {
         Self {
             platform_id: 0,
-            num_channels: 7,
+            num_channels: 6,
             num_input_channels: 2,
-            num_output_channels: 5,
+            num_output_channels: 4,
             format_version: 0,
             fw_major: 0,
             fw_minor: 0,
@@ -251,8 +278,10 @@ impl Default for DspState {
             limiter_link_group: [0; MAX_OUTPUTS],
             limiter_threshold_db: [0.0; MAX_OUTPUTS],
             limiter_release_ms: [100.0; MAX_OUTPUTS],
-            num_pin_outputs: 3,
-            output_pins: [6, 7, 10, 0, 0],
+            num_pin_outputs: 2,
+            output_pins: [6, 7, 8, 9],
+            output_pins_r: [7, 6, 9, 8],
+            pwm_levels: [2; MAX_PHYSICAL_OUTPUTS],
             output_config_mode: 1,
             filters: [[FilterParams::default(); BANDS_PER_CHANNEL]; MAX_CHANNELS],
             xover: [[FilterParams::default(); MAX_XOVER_BANDS]; MAX_CHANNELS],
@@ -269,6 +298,8 @@ impl Default for DspState {
             lg_sound_sync_enabled: false,
             spdif_inputs_enabled: 0x01,
             adat_input_enabled: false,
+            spdif_rx_count: 1,
+            input_enable_mask: INPUT_ENABLE_SPDIF,
             spdif_rx_pins: [5, 20, 21, 22],
             i2s_rx_pins: [1, 2, 3, 4],
             i2s_input_channels: 2,
@@ -284,6 +315,12 @@ impl Default for DspState {
             psybass_character_pct: 50.0,
             psybass_original_db: 0.0,
             upmix: UPMIX_DEFAULTS,
+            upmix_v2: [0; UPMIX2_SIZE],
+            spatial_enabled: false,
+            spatial_mode: 0,
+            spatial_pair_mask: 0x01,
+            spatial: [0.0; SPATIAL_PARAM_COUNT],
+            decode_config_p1: [0; 3],
             subharm: SUBHARM_DEFAULTS,
             subharm_solo: false,
             tube: TUBE_DEFAULTS,
@@ -350,9 +387,12 @@ impl DspState {
         }
     }
 
-    /// PDM output index (the last output).
-    pub fn pdm_output_index(&self) -> u8 {
-        self.num_output_channels.saturating_sub(1)
+    /// Re-derive the 1.1.6-style input flags the UI shows from the input
+    /// block fields: S/PDIF inputs 1..count, and the ADAT block switch.
+    pub fn derive_input_flags(&mut self) {
+        let count = self.spdif_rx_count.clamp(1, 4);
+        self.spdif_inputs_enabled = ((1u16 << count) - 1) as u8;
+        self.adat_input_enabled = self.input_enable_mask & INPUT_ENABLE_ADAT != 0;
     }
 }
 

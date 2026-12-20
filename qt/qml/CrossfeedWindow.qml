@@ -22,7 +22,7 @@ AppWindow {
         { name: "Jan Meier", detail: "650 Hz / 9.5 dB · Natural speaker-like" },
         { name: "Custom",    detail: "User-defined parameters" }]
     readonly property bool isCustom: bridge.crossfeedPreset === 3
-    // Stereo output pairs (S/PDIF instances); the mono PDM sub is never crossfed
+    // Stereo output pairs
     readonly property int pairCount: Math.max(1, Math.floor(bridge.numOutputChannels / 2))
 
     function pairNames() {
@@ -360,7 +360,7 @@ AppWindow {
                     wrapMode: Text.WordWrap
                     font.pixelSize: 11
                     color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
-                    text: "Crossfeed only the stereo output pairs feeding headphones. Speaker pairs stay bit-accurate. The mono sub is never crossfed."
+                    text: "Crossfeed only the stereo output pairs feeding headphones. Speaker pairs stay bit-accurate."
                 }
 
                 ChannelChips {

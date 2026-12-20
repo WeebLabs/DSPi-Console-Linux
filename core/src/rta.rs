@@ -4,15 +4,15 @@
 //! (inputs after their PEQ, or outputs after gain and delay), rotates one
 //! FFT over the selected channels, and keeps third-octave band levels
 //! (average and decaying peak) per channel plus the bins of the last frame.
-//! The host polls EP0 vendor requests; reading frames starts the analyser
-//! and keeps it alive, and it stops itself 5 s after the last read.
+//! The host polls the MEAS.RTA_* commands; reading frames starts the
+//! analyser and keeps it alive, and it stops itself 5 s after the last read.
 //!
 //! A worker thread does the polling so USB never blocks the GUI. The GUI
 //! states what it wants (`RtaRequest`) and copies the latest `RtaSnapshot`;
 //! the worker wakes it only when the picture or the telemetry changed.
-//! RTA requests abort an open chunked bulk-parameter session on the device,
-//! so each tick holds the connection's bus lock, which the chunked
-//! transfers hold for their whole session.
+//! Every read goes through the transport (`transport::Device`), which holds
+//! the device for a whole chunked bulk session, so a poll waits rather than
+//! tearing the session down.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
-use rusb::{DeviceHandle, GlobalContext};
 
 use crate::protocol::*;
+use crate::registry::{vc, VendorCommand};
+use crate::transport::{Device, DeviceError, LinkStatus};
 
 pub const RTA_VERSION: u8 = 3;
 pub const RTA_MAX_BANDS: usize = 37;
@@ -35,12 +36,12 @@ pub const RTA_TAP_OUTPUT: u8 = 1;
 /// Level byte of the band and bin frames at the floor: -121.5 dBFS.
 pub const RTA_FLOOR_DB: f32 = -121.5;
 
-const CTL_STOP: u16 = 0;
 const CONFIG_SIZE: usize = 12;
 const CAPS_SIZE: usize = 16;
 const STATUS_SIZE: usize = 24;
 const BIN_HEADER: usize = 16;
-const TIMEOUT: Duration = Duration::from_millis(500);
+/// Bytes per RTA_BINS read (the bin frame is read from a byte offset).
+const BIN_CHUNK: usize = 256;
 const TICK: Duration = Duration::from_millis(60);
 const STATUS_EVERY: Duration = Duration::from_millis(500);
 /// A STOP clears the device's averaging, so a view that comes straight back
@@ -87,12 +88,20 @@ impl RtaConfig {
         })
     }
 
-    /// What the device must have taken as given: it clamps averaging and
-    /// decay instead of refusing them.
-    fn same_routing(&self, other: &Self, valid_mask: u16) -> bool {
-        self.tap == other.tap
-            && self.fft_order == other.fft_order
-            && self.mask & valid_mask == other.mask & valid_mask
+    /// The same tap, channels and transform size (macOS `RtaConfig.matches`).
+    /// The device clamps averaging and decay rather than refusing them, so
+    /// those never decide whether a configuration landed.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.tap == other.tap && self.fft_order == other.fft_order && self.mask == other.mask
+    }
+
+    /// A NOTIFY_EVT_RTA_CONFIG packet: the configuration the device just
+    /// applied (bytes 4-15) and the source of the change (byte 16).
+    pub fn from_notification(p: &[u8]) -> Option<(Self, u8)> {
+        if p.len() < 17 {
+            return None;
+        }
+        Some((Self::parse(&p[4..4 + CONFIG_SIZE])?, p[16]))
     }
 }
 
@@ -537,6 +546,161 @@ unsafe impl Send for Waker {}
 // Shared state
 // ═══════════════════════════════════════════════════════════════════
 
+/// Who drives the analyser configuration, and how far our own push got: a
+/// port of the macOS `SpectrumAnalyser` push and sharing logic. The last
+/// console to push a configuration drives; every other one follows it
+/// instead of pushing over it (spectrum_analyser_spec.md §7).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Sharing {
+    /// The configuration pushed for us (or confirmed): no push while it
+    /// equals what we want.
+    applied: Option<RtaConfig>,
+    /// The configuration the attempts below count for.
+    last_attempted: Option<RtaConfig>,
+    push_attempts: u32,
+    /// The device held our configuration at some point.
+    ever_agreed: bool,
+    /// A push not yet seen applied.
+    push_outstanding: bool,
+    /// The device announces its configurations (NOTIFY_EVT_RTA_CONFIG).
+    event_seen: bool,
+    /// Another console's configuration the device runs; we poll it as is.
+    following: Option<RtaConfig>,
+    /// What our own views last asked for.
+    last_own: Option<RtaConfig>,
+    /// What the device was last seen running (read back or announced).
+    device: Option<RtaConfig>,
+    /// Bumped by anything that changes ownership, so a read-back taken
+    /// before it is not judged against the new state.
+    epoch: u64,
+    /// Our configuration was declined MAX_PUSHES times.
+    rejected: bool,
+}
+
+/// What one tick should do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Plan {
+    pub want: RtaConfig,
+    pub push: bool,
+    pub epoch: u64,
+}
+
+impl Sharing {
+    /// Our own selection is `own`: a change of it takes the analyser back
+    /// from a console we follow (macOS `register` / `takeControlLocked`).
+    pub(crate) fn own_is(&mut self, own: RtaConfig) {
+        if self.last_own != Some(own) {
+            self.take_control();
+            self.last_own = Some(own);
+        }
+    }
+
+    fn take_control(&mut self) {
+        self.epoch += 1;
+        if self.following.take().is_some() {
+            self.applied = None;
+            self.last_attempted = None;
+            self.push_attempts = 0;
+        }
+    }
+
+    fn confirm(&mut self, mine: RtaConfig) {
+        self.applied = Some(mine);
+        self.push_attempts = 0;
+        self.ever_agreed = true;
+        self.push_outstanding = false;
+        self.rejected = false;
+    }
+
+    /// Decide the tick's configuration and whether to push it. Gives up
+    /// after MAX_PUSHES declined pushes of the *same* configuration; asking
+    /// for something different starts the count again.
+    pub(crate) fn plan(&mut self, own: RtaConfig) -> Plan {
+        self.own_is(own);
+        if let Some(f) = self.following {
+            // Poll what the device is analysing; never push over it.
+            return Plan { want: f, push: false, epoch: self.epoch };
+        }
+        let mut push = false;
+        if self.applied != Some(own) {
+            if self.last_attempted != Some(own) {
+                self.last_attempted = Some(own);
+                self.push_attempts = 0;
+                self.ever_agreed = false;
+                self.rejected = false;
+            }
+            if self.push_attempts < MAX_PUSHES {
+                self.push_attempts += 1;
+                self.applied = Some(own);
+                self.push_outstanding = true;
+                push = true;
+            }
+        }
+        Plan { want: own, push, epoch: self.epoch }
+    }
+
+    /// Whether this tick's status read should read the config back too:
+    /// once the device announces its configurations, only to tell a refused
+    /// push from one still being applied.
+    pub(crate) fn wants_read_back(&self) -> bool {
+        !self.event_seen || self.push_outstanding
+    }
+
+    /// The device reports running `a` (a read-back taken at `epoch`).
+    pub(crate) fn read_back(&mut self, a: RtaConfig, own: RtaConfig, epoch: u64) {
+        self.device = Some(a);
+        // Anything that changed ownership mid-tick outranks this reading.
+        if epoch != self.epoch {
+            return;
+        }
+        if a.matches(&own) {
+            // Ours, or someone else's identical choice
+            self.following = None;
+            self.confirm(own);
+        } else if let Some(f) = self.following {
+            // Firmware without the event: follow further changes in place
+            if !a.matches(&f) {
+                self.following = Some(a);
+            }
+        } else if self.ever_agreed {
+            // It held ours and now holds something else: another host
+            // changed it, which is not a refusal
+            self.following = Some(a);
+            self.push_outstanding = false;
+        } else if self.push_attempts >= MAX_PUSHES {
+            if !self.rejected {
+                warn!("The device refused the spectrum analyser configuration {own:?}");
+            }
+            self.rejected = true;
+        } else {
+            // Not applied yet (applied from the device's main loop) or
+            // refused: try again next tick
+            self.applied = None;
+        }
+    }
+
+    /// A NOTIFY_EVT_RTA_CONFIG: the device applied `config`; `own_write`
+    /// when this console sent it (macOS `deviceAnnounced`).
+    pub(crate) fn announced(&mut self, config: RtaConfig, own_write: bool) {
+        self.event_seen = true;
+        self.epoch += 1;
+        self.device = Some(config);
+        if let Some(mine) = self.last_own {
+            if config.matches(&mine) {
+                // Our echo, or someone else choosing exactly what we want
+                self.following = None;
+                self.confirm(mine);
+            } else if !own_write {
+                self.following = Some(config);
+                self.push_outstanding = false;
+                self.rejected = false;
+            }
+            // An echo of ours that no longer matches is an older push,
+            // superseded by one still in flight.
+        }
+    }
+}
+
 /// Shared between the GUI and the worker of the current connection.
 #[derive(Default)]
 pub struct RtaHub {
@@ -545,6 +709,7 @@ pub struct RtaHub {
     caps: Mutex<RtaCapsInfo>,
     snapshot: Mutex<RtaSnapshot>,
     waker: Mutex<Option<Waker>>,
+    sharing: Mutex<Sharing>,
 }
 
 impl RtaHub {
@@ -575,8 +740,18 @@ impl RtaHub {
         }
     }
 
+    /// The device announced the configuration it applied
+    /// (NOTIFY_EVT_RTA_CONFIG); `own_write` when this console sent it.
+    pub fn announced(&self, config: RtaConfig, own_write: bool) {
+        self.sharing.lock().unwrap().announced(config, own_write);
+        // A tick sooner shows the followed configuration
+        let _g = self.request.lock().unwrap();
+        self.request_changed.notify_all();
+    }
+
     /// Forget the previous connection (keeps the request and waker).
     fn reset(&self) {
+        *self.sharing.lock().unwrap() = Sharing::default();
         *self.caps.lock().unwrap() = RtaCapsInfo::default();
         let mut s = self.snapshot.lock().unwrap();
         let (v, t) = (s.version, s.telemetry_version);
@@ -607,14 +782,14 @@ pub struct RtaWorker {
 }
 
 impl RtaWorker {
-    pub fn start(handle: Arc<DeviceHandle<GlobalContext>>, bus: Arc<Mutex<()>>, hub: Arc<RtaHub>) -> Self {
+    pub fn start(dev: Device, hub: Arc<RtaHub>) -> Self {
         hub.reset();
         hub.wake();
         let stop = Arc::new(AtomicBool::new(false));
         let (flag, h) = (Arc::clone(&stop), Arc::clone(&hub));
         let thread = thread::Builder::new()
             .name("dspi-rta".into())
-            .spawn(move || Poller::new(handle, bus, h, flag).run())
+            .spawn(move || Poller::new(dev, h, flag).run())
             .ok();
         Self { stop, hub, thread }
     }
@@ -636,19 +811,17 @@ impl Drop for RtaWorker {
 }
 
 struct Poller {
-    handle: Arc<DeviceHandle<GlobalContext>>,
-    bus: Arc<Mutex<()>>,
+    dev: Device,
+    /// MEAS.RTA_BANDS_ALL was refused: read per channel for this connection.
+    bands_all_unavailable: bool,
     hub: Arc<RtaHub>,
     stop: Arc<AtomicBool>,
     caps: Caps,
     running: bool,
     released_at: Option<Instant>,
-    // Config
-    pushed: Option<RtaConfig>,
-    applied: Option<RtaConfig>,
+    // Config: the push and sharing state lives in the hub (`Sharing`)
     verify_at: Option<Instant>,
-    pushes: u32,
-    rejected: Option<RtaConfig>,
+    rejected: bool,
     // Data
     frames: Vec<BandFrame>,
     status: Option<Status>,
@@ -659,20 +832,17 @@ struct Poller {
 }
 
 impl Poller {
-    fn new(handle: Arc<DeviceHandle<GlobalContext>>, bus: Arc<Mutex<()>>, hub: Arc<RtaHub>, stop: Arc<AtomicBool>) -> Self {
+    fn new(dev: Device, hub: Arc<RtaHub>, stop: Arc<AtomicBool>) -> Self {
         Self {
-            handle,
-            bus,
+            dev,
+            bands_all_unavailable: false,
             hub,
             stop,
             caps: Caps::default(),
             running: false,
             released_at: None,
-            pushed: None,
-            applied: None,
             verify_at: None,
-            pushes: 0,
-            rejected: None,
+            rejected: false,
             frames: Vec::new(),
             status: None,
             status_at: None,
@@ -682,16 +852,35 @@ impl Poller {
         }
     }
 
-    fn get(&self, request: u8, value: u16, len: usize) -> rusb::Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        let n = self.handle.read_control(REQ_TYPE_IN, request, value, VENDOR_INTERFACE as u16, &mut buf, TIMEOUT)?;
-        buf.truncate(n);
-        Ok(buf)
+    /// A periodic read: one attempt, the next tick is due anyway.
+    fn get(&self, cmd: &VendorCommand, value: u16, len: usize) -> Result<Vec<u8>, DeviceError> {
+        self.dev.poll(cmd, value, len as u16)
     }
 
-    fn put(&self, request: u8, value: u16, data: &[u8]) -> rusb::Result<()> {
-        self.handle.write_control(REQ_TYPE_OUT, request, value, VENDOR_INTERFACE as u16, data, TIMEOUT)?;
-        Ok(())
+    /// The published bin frame, read from byte offsets in chunks. The frame
+    /// carries its sequence number in the header and again as its last
+    /// byte, so a torn read is caught by the parse (macOS `readBinFrame`).
+    fn read_bins(&self, length: usize) -> Result<Vec<u8>, DeviceError> {
+        let mut frame = Vec::with_capacity(length);
+        while frame.len() < length {
+            let want = (length - frame.len()).min(BIN_CHUNK);
+            let chunk = self.get(&vc::MEAS::RTA_BINS, frame.len() as u16, want)?;
+            if chunk.is_empty() {
+                break;
+            }
+            frame.extend_from_slice(&chunk);
+            // Stop once the header's own length is in
+            if frame.len() >= BIN_HEADER {
+                let n = read_u16_le(&frame, 8) as usize;
+                if n > 0 && frame.len() >= BIN_HEADER + n + 1 {
+                    break;
+                }
+            }
+            if chunk.len() < want {
+                break;
+            }
+        }
+        Ok(frame)
     }
 
     fn run(mut self) {
@@ -707,7 +896,7 @@ impl Poller {
                 self.released_at = None;
                 if let Err(e) = self.tick(&req) {
                     debug!("RTA tick: {e}");
-                    if e == rusb::Error::NoDevice {
+                    if matches!(e, DeviceError::NotConnected) || !self.dev.transport.is_connected() {
                         return;
                     }
                 }
@@ -723,15 +912,21 @@ impl Poller {
 
     /// Read the caps and band centres; false if there is no analyser.
     fn probe(&mut self) -> bool {
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(caps) = self.get(REQ_RTA_GET_CAPS, 0, CAPS_SIZE).ok().and_then(|b| Caps::parse(&b)) else {
+        let Some(caps) = self.dev.get(&vc::MEAS::RTA_CAPS, 0).ok().and_then(|b| Caps::parse(&b)) else {
             debug!("No spectrum analyser on this firmware");
             return false;
         };
+        // 32 centres to a chunk, from chunk 0 (1.1.6 numbered them from 1);
+        // the table ends at a short or refused chunk
         let mut centres = Vec::new();
-        for chunk in 1u16..16 {
-            match self.get(REQ_RTA_GET_CAPS, chunk, 64) {
-                Ok(b) if b.len() >= 2 => centres.extend(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))),
+        for chunk in 0u16..15 {
+            match self.dev.get_len(&vc::MEAS::RTA_BAND_CENTRES, chunk, 64) {
+                Ok(b) if b.len() >= 2 => {
+                    centres.extend(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+                    if b.len() < 64 {
+                        break;
+                    }
+                }
                 _ => break,
             }
             if centres.len() >= caps.max_bands as usize {
@@ -771,10 +966,7 @@ impl Poller {
         if at.elapsed() < STOP_GRACE {
             return;
         }
-        {
-            let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.get(REQ_RTA_CONTROL, CTL_STOP, 1);
-        }
+        let _ = self.dev.set(&vc::MEAS::RTA_STOP, 0, &[], true);
         self.running = false;
         self.released_at = None;
         self.frames.clear();
@@ -784,63 +976,75 @@ impl Poller {
         }
     }
 
-    fn tick(&mut self, req: &RtaRequest) -> rusb::Result<()> {
+    fn tick(&mut self, req: &RtaRequest) -> Result<(), DeviceError> {
         let caps = self.caps;
         let valid = caps.valid_mask(req.tap);
-        let want = RtaConfig {
+        let own = RtaConfig {
             tap: req.tap,
             mask: req.mask & valid,
             fft_order: req.fft_order.clamp(caps.order_min, caps.order_max),
             avg_ms: req.avg_ms,
             peak_decay_db_s: req.peak_decay_db_s,
         };
-        if want.mask == 0 {
+        if own.mask == 0 {
+            // An empty mask is a STALL on the device, and nothing to draw
             return Ok(());
         }
+        let now = Instant::now();
+
+        // Configuration: push ours, or poll the one another console chose
+        let (plan, routed_before) = {
+            let mut sh = self.hub.sharing.lock().unwrap();
+            let routed_before = sh.device.is_some_and(|d| d.matches(&sh.following.unwrap_or(own)));
+            (sh.plan(own), routed_before)
+        };
+        // Bin averaging is local: always ours, even while following
+        let mut want = plan.want;
+        want.avg_ms = own.avg_ms;
         if self.last_tap != Some(want.tap) {
             // A new tap: nothing held belongs to it
             self.last_tap = Some(want.tap);
             self.frames.clear();
             self.bin_avg.reset();
         }
-        let now = Instant::now();
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Configuration: push what we want, then check the device took it
-        if self.rejected != Some(want) && self.pushed != Some(want) {
-            if self.pushed.map_or(true, |p| !p.same_routing(&want, valid)) {
-                self.pushes = 0;
+        if plan.push {
+            match self.dev.send(&vc::MEAS::RTA_CONFIG, 0, &own.encode()) {
+                LinkStatus::Ok => {}
+                s if s.is_vendor_result() => {}
+                s => return Err(s.into()),
             }
-            self.put(REQ_RTA_SET_CONFIG, 0, &want.encode())?;
-            self.pushed = Some(want);
-            self.rejected = None;
-            // The device applies a config from its main loop
+            // The device applies a config from its main loop: look again soon
+            // to show its frames (only the status-time read judges the push)
             self.verify_at = Some(now + Duration::from_millis(50));
         }
-        let routed_before = self.applied.is_some_and(|a| a.same_routing(&want, valid));
         let mut status_due = self.status_at.map_or(true, |t| now.duration_since(t) >= STATUS_EVERY);
-        if status_due || self.verify_at.is_some_and(|t| now >= t) {
+        let verify_due = self.verify_at.is_some_and(|t| now >= t);
+        let read_back = (status_due && self.hub.sharing.lock().unwrap().wants_read_back()) || verify_due;
+        if read_back {
             self.verify_at = None;
-            if let Some(applied) = self.get(REQ_RTA_GET_CONFIG, 0, CONFIG_SIZE).ok().and_then(|b| RtaConfig::parse(&b)) {
-                // What the device runs, which the frames belong to
-                self.applied = Some(applied);
-                if applied.same_routing(&want, valid) {
-                    self.pushes = 0;
-                } else if self.pushed == Some(want) {
-                    self.pushes += 1;
-                    if self.pushes >= MAX_PUSHES {
-                        warn!("The device refused the spectrum analyser configuration {want:?}");
-                        self.rejected = Some(want);
-                    } else {
-                        self.pushed = None;
+            if let Some(a) = self.get(&vc::MEAS::RTA_CONFIG, 0, CONFIG_SIZE).ok().and_then(|b| RtaConfig::parse(&b)) {
+                let mut sh = self.hub.sharing.lock().unwrap();
+                if status_due {
+                    sh.read_back(a, own, plan.epoch);
+                } else {
+                    // Early look after a push: confirm it, never count it
+                    sh.device = Some(a);
+                    if plan.epoch == sh.epoch && a.matches(&own) {
+                        sh.following = None;
+                        sh.confirm(own);
                     }
                 }
             }
         }
 
-        // Frames belong to the config the device runs: until it runs ours
-        // (applied from its main loop, or refused), show none of them
-        let routed = self.applied.is_some_and(|a| a.same_routing(&want, valid));
+        // Frames belong to the config the device runs: until it runs the one
+        // we draw (ours applied from its main loop, or the one we follow),
+        // show none of them
+        let (routed, rejected) = {
+            let sh = self.hub.sharing.lock().unwrap();
+            (sh.device.is_some_and(|d| d.matches(&want)), sh.rejected)
+        };
+        self.rejected = rejected;
         if routed && !routed_before {
             status_due = true;        // the live channels of the new tap
         }
@@ -848,28 +1052,35 @@ impl Poller {
         // Band frames: every live channel in one read, or the one channel
         let max_bands = caps.max_bands as usize;
         let stride = caps.band_frame_size();
-        if want.mask.count_ones() > 1 {
-            match self.get(REQ_RTA_GET_BANDS_ALL, 0, stride * RTA_MAX_CHANNELS) {
+        let mut read_all = false;
+        if want.mask.count_ones() > 1 && !self.bands_all_unavailable {
+            match self.get(&vc::MEAS::RTA_BANDS_ALL, 0, stride * RTA_MAX_CHANNELS) {
                 Ok(buf) => {
+                    read_all = true;
                     self.frames = buf.chunks_exact(stride).filter_map(|c| BandFrame::parse(c, max_bands)).collect();
                 }
-                // Busy (bulk lock on the device): one channel at a time
-                Err(rusb::Error::Pipe) => {
-                    let mut frames = Vec::new();
-                    for ch in 0..16u16 {
-                        if want.mask & (1 << ch) != 0 {
-                            if let Some(f) = self.get(REQ_RTA_GET_BANDS, ch, stride).ok().and_then(|b| BandFrame::parse(&b, max_bands)) {
-                                frames.push(f);
-                            }
-                        }
-                    }
-                    self.frames = frames;
+                Err(DeviceError::NotConnected) => return Err(DeviceError::NotConnected),
+                // Lost, not refused: keep the frames held, the next tick reads
+                // again (macOS `isPollLoss`: a timeout only)
+                Err(DeviceError::Status(LinkStatus::Timeout)) => read_all = true,
+                // Anything else: one channel at a time, for the rest of this
+                // connection
+                Err(e) => {
+                    debug!("RTA_BANDS_ALL failed ({e}); reading channels one by one");
+                    self.bands_all_unavailable = true;
                 }
-                Err(e) => return Err(e),
             }
-        } else {
-            let ch = want.mask.trailing_zeros() as u16;
-            self.frames = self.get(REQ_RTA_GET_BANDS, ch, stride).ok().and_then(|b| BandFrame::parse(&b, max_bands)).into_iter().collect();
+        }
+        if !read_all {
+            let mut frames = Vec::new();
+            for ch in 0..16u16 {
+                if want.mask & (1 << ch) != 0 {
+                    if let Some(f) = self.get(&vc::MEAS::RTA_BANDS, ch, stride).ok().and_then(|b| BandFrame::parse(&b, max_bands)) {
+                        frames.push(f);
+                    }
+                }
+            }
+            self.frames = frames;
         }
         if !routed {
             self.frames.clear();
@@ -877,12 +1088,12 @@ impl Poller {
         self.running = true;
 
         if status_due {
-            if let Some(s) = self.get(REQ_RTA_GET_STATUS, 0, STATUS_SIZE).ok().and_then(|b| Status::parse(&b)) {
+            if let Some(s) = self.get(&vc::MEAS::RTA_STATUS, 0, STATUS_SIZE).ok().and_then(|b| Status::parse(&b)) {
                 self.status = Some(s);
             }
             self.status_at = Some(now);
         }
-        let order = self.applied.map_or(want.fft_order, |a| a.fft_order);
+        let order = want.fft_order;
         let refresh = self.refresh_interval(order);
 
         // Bins, for a single channel, no faster than it gets new frames
@@ -891,9 +1102,9 @@ impl Poller {
         if req.wants_bins && single && routed && bins_due {
             self.bins_at = Some(now);
             let len = (caps.max_bin_frame as usize).max(BIN_HEADER + RTA_MAX_BINS + 1);
-            let mut frame = self.get(REQ_RTA_GET_BINS, 0, len).ok().and_then(|b| BinFrame::parse(&b));
+            let mut frame = self.read_bins(len).ok().and_then(|b| BinFrame::parse(&b));
             if frame.is_none() {
-                frame = self.get(REQ_RTA_GET_BINS, 0, len).ok().and_then(|b| BinFrame::parse(&b));
+                frame = self.read_bins(len).ok().and_then(|b| BinFrame::parse(&b));
             }
             if let Some(f) = frame.filter(|f| f.channel as u32 == want.mask.trailing_zeros()) {
                 self.bin_avg.add(&f, &caps, want.avg_ms, now);
@@ -901,7 +1112,6 @@ impl Poller {
         } else if !(req.wants_bins && single && routed) {
             self.bin_avg.reset();
         }
-        drop(_bus);
 
         let snapshot = self.build(&want, refresh, order);
         if self.hub.publish(snapshot) {
@@ -966,7 +1176,7 @@ impl Poller {
         s.sample_rate = status.sample_rate;
         s.first_band = if self.status.is_some() { status.first_band } else { 0xFF };
         s.fft_order = order;
-        s.config_rejected = self.rejected.is_some();
+        s.config_rejected = self.rejected;
         s.refresh_interval_s = refresh;
         s
     }
@@ -975,6 +1185,98 @@ impl Poller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg(mask: u16) -> RtaConfig {
+        RtaConfig { tap: RTA_TAP_OUTPUT, mask, fft_order: 10, avg_ms: 300, peak_decay_db_s: 20 }
+    }
+
+    /// Ticks until the status-time read-back: the device keeps running `device`.
+    fn tick(sh: &mut Sharing, own: RtaConfig, device: RtaConfig) -> bool {
+        let p = sh.plan(own);
+        sh.read_back(device, own, p.epoch);
+        p.push
+    }
+
+    #[test]
+    fn a_declined_config_is_pushed_three_times_then_rejected() {
+        let mut sh = Sharing::default();
+        let (own, other) = (cfg(0b11), cfg(0b1));
+        let pushes: Vec<bool> = (0..8).map(|_| tick(&mut sh, own, other)).collect();
+        assert_eq!(pushes.iter().filter(|&&p| p).count(), MAX_PUSHES as usize, "{pushes:?}");
+        assert!(sh.rejected);
+        // No push while the same configuration stays wanted
+        assert!(!tick(&mut sh, own, other));
+        // Asking for something different starts the count again
+        let own2 = cfg(0b110);
+        assert!(tick(&mut sh, own2, other));
+        assert!(!sh.rejected);
+    }
+
+    #[test]
+    fn an_accepted_config_is_pushed_once() {
+        let mut sh = Sharing::default();
+        let own = cfg(0b11);
+        assert!(tick(&mut sh, own, own));
+        for _ in 0..5 {
+            assert!(!tick(&mut sh, own, own));
+        }
+        assert!(!sh.rejected && sh.ever_agreed);
+    }
+
+    #[test]
+    fn another_sessions_config_is_followed_not_fought() {
+        let mut sh = Sharing::default();
+        let (own, theirs) = (cfg(0b11), cfg(0b1000));
+        assert!(tick(&mut sh, own, own));
+        // Another console pushes its own: announced with a foreign origin
+        sh.announced(theirs, false);
+        assert_eq!(sh.following, Some(theirs));
+        for _ in 0..5 {
+            let p = sh.plan(own);
+            assert!(!p.push, "never pushes over the other console");
+            assert_eq!(p.want, theirs);
+            sh.read_back(theirs, own, p.epoch);
+        }
+        assert!(!sh.rejected);
+        // Changing our own selection takes the analyser back
+        let own2 = cfg(0b111);
+        let p = sh.plan(own2);
+        assert!(p.push && p.want == own2 && sh.following.is_none());
+    }
+
+    #[test]
+    fn a_change_after_agreement_without_events_is_followed() {
+        let mut sh = Sharing::default();
+        let (own, theirs) = (cfg(0b11), cfg(0b100));
+        assert!(tick(&mut sh, own, own));
+        assert!(!tick(&mut sh, own, theirs));
+        assert_eq!(sh.following, Some(theirs));
+        assert!(!sh.rejected);
+    }
+
+    #[test]
+    fn our_own_echo_confirms_the_push() {
+        let mut sh = Sharing::default();
+        let own = cfg(0b11);
+        sh.own_is(own);
+        let p = sh.plan(own);
+        assert!(p.push && sh.push_outstanding);
+        sh.announced(own, true);
+        assert!(!sh.push_outstanding && sh.ever_agreed && !sh.wants_read_back());
+        // A stale echo of an older push of ours is not someone else's
+        sh.announced(cfg(0b1), true);
+        assert!(sh.following.is_none());
+    }
+
+    #[test]
+    fn rta_config_notification_layout() {
+        let mut p = vec![0x02, 0x0D, 0, 7];
+        p.extend_from_slice(&cfg(0b101).encode());
+        p.push(3);
+        let (c, src) = RtaConfig::from_notification(&p).unwrap();
+        assert!(c.matches(&cfg(0b101)));
+        assert_eq!(src, 3);
+    }
 
     fn caps() -> Caps {
         let mut b = [0u8; 16];

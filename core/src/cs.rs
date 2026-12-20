@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::protocol::*;
-use crate::usb::{Result, UsbError};
+use crate::registry::{vc, VendorCommand};
+use crate::transport::{LinkStatus, Result};
 use crate::DspiCore;
 
 pub const CS_MAX_BINDINGS: usize = 16;
@@ -33,33 +33,9 @@ const NAME_LEN: usize = 32;
 const ST_PENDING: u8 = 0x16;
 const TAG_SAVE: u8 = 0xFF;
 
-// Requests (firmware config.h)
-const REQ_SET_BINDING: u8 = 0x84;
-const REQ_GET_BINDING: u8 = 0x85;
-const REQ_GET_CAPS: u8 = 0x86;
-const REQ_GET_STATUS_CS: u8 = 0x87;
-const REQ_SET_NAME: u8 = 0x8B;
-const REQ_GET_NAME: u8 = 0x8C;
-const REQ_SET_IR: u8 = 0x8D;
-const REQ_GET_IR: u8 = 0x8E;
-const REQ_IR_LEARN: u8 = 0x8F;
-const REQ_SAVE: u8 = 0x9D;
-const REQ_REVERT: u8 = 0x9E;
-const REQ_SET_GROUP: u8 = 0x20;
-const REQ_GET_GROUP: u8 = 0x21;
-const REQ_SET_MACRO: u8 = 0x22;
-const REQ_GET_MACRO: u8 = 0x23;
-const REQ_SET_MACRO_STEP: u8 = 0x24;
-const REQ_MACRO_FIRE: u8 = 0x25;
-const REQ_GET_EXT_STATUS: u8 = 0x26;
-const REQ_SET_DISPLAY_CFG: u8 = 0x27;
-const REQ_GET_DISPLAY_CFG: u8 = 0x28;
-const REQ_SET_DISPLAY_PAGE: u8 = 0x29;
-const REQ_GET_DISPLAY_PAGE: u8 = 0x2A;
-const REQ_GET_DISPLAY_STATUS: u8 = 0x2B;
-const REQ_SET_AUX_STATE: u8 = 0x04;
-const REQ_GET_AUX_STATE: u8 = 0x05;
-const REQ_SET_AUX_LEVEL: u8 = 0x06;
+const ST_BUSY: u8 = 0x1B;
+const ST_NO_IR: u8 = 0x1E;
+const ST_INVALID_MACRO: u8 = 0x20;
 
 fn i16_at(b: &[u8], o: usize) -> i16 {
     i16::from_le_bytes([b[o], b[o + 1]])
@@ -275,12 +251,15 @@ pub struct DisplayConfig {
     pub brightness: u8,
     pub flags: u8,
     pub edit_timeout: u16,
+    /// Text scroll speed (byte 10, caps v24; reserved, and refused non-zero,
+    /// before that).
+    pub scroll_step: u8,
 }
 
 impl DisplayConfig {
     fn parse(b: &[u8]) -> Self {
         Self { mode: b[0], home_page: b[1], dwell: u16_at(b, 2), overlay_hold: u16_at(b, 4), brightness: b[6],
-               flags: b[7], edit_timeout: u16_at(b, 8) }
+               flags: b[7], edit_timeout: u16_at(b, 8), scroll_step: b[10] }
     }
     fn encode(&self) -> [u8; 12] {
         let mut b = [0u8; 12];
@@ -291,16 +270,33 @@ impl DisplayConfig {
         b[6] = self.brightness;
         b[7] = self.flags;
         b[8..10].copy_from_slice(&self.edit_timeout.to_le_bytes());
+        b[10] = self.scroll_step;
         b
     }
     fn json(&self) -> Value {
         json!({ "mode": self.mode, "homePage": self.home_page, "dwell": self.dwell, "overlayHold": self.overlay_hold,
-                "brightness": self.brightness, "flags": self.flags, "editTimeout": self.edit_timeout })
+                "brightness": self.brightness, "flags": self.flags, "editTimeout": self.edit_timeout,
+                "scrollStep": self.scroll_step })
     }
-    fn from_json(v: &Value) -> Self {
+    /// A config from the UI. A field it leaves out keeps `current`'s value for
+    /// `scrollStep` (the UI has no control for it yet), so an edit never wipes
+    /// a scroll speed set from another console.
+    fn from_json(v: &Value, current: &DisplayConfig) -> Self {
+        let scroll_step = v.get("scrollStep").and_then(Value::as_u64).map(|n| n as u8).unwrap_or(current.scroll_step);
         Self { mode: jn(v, "mode") as u8, home_page: jn(v, "homePage") as u8, dwell: jn(v, "dwell") as u16,
                overlay_hold: jn(v, "overlayHold") as u16, brightness: jn(v, "brightness") as u8,
-               flags: jn(v, "flags") as u8, edit_timeout: jn(v, "editTimeout") as u16 }
+               flags: jn(v, "flags") as u8, edit_timeout: jn(v, "editTimeout") as u16, scroll_step }
+    }
+
+    /// The 12 bytes for a CS.DISPLAY_CONFIG SET: byte 10 was reserved before
+    /// caps v24, which refuses a config carrying it (macOS
+    /// `performDisplayCfgSet`).
+    fn encode_for(&self, caps_version: u8) -> [u8; 12] {
+        let mut c = *self;
+        if caps_version < 24 {
+            c.scroll_step = 0;
+        }
+        c.encode()
     }
 }
 
@@ -378,8 +374,13 @@ impl CsState {
 // ═══════════════════════════════════════════════════════════════════
 
 impl DspiCore {
-    fn cs_get(&self, req: u8, value: u16, len: u16) -> Result<Vec<u8>> {
-        self.get(req, value, WINDEX_OUTPUT, len)
+    fn cs_get(&self, cmd: &VendorCommand, value: u16) -> Result<Vec<u8>> {
+        self.get(cmd, value)
+    }
+
+    /// A parameterless CS action (zero-length SET); its status, unreported.
+    fn cs_action(&self, cmd: &VendorCommand, value: u16) -> Result<LinkStatus> {
+        Ok(self.dev()?.set(cmd, value, &[], true))
     }
 
     /// Wait for the main loop to apply the SET tagged `tag`: its status code
@@ -387,7 +388,7 @@ impl DspiCore {
     fn cs_wait(&mut self, tag: u8) -> u8 {
         let start = Instant::now();
         loop {
-            if let Ok(s) = self.cs_get(REQ_GET_STATUS_CS, 0, 41) {
+            if let Ok(s) = self.cs_get(&vc::CS::STATUS, 0) {
                 if s.len() >= 2 && s[1] == tag && s[0] != ST_PENDING {
                     self.cs.status = s.clone();
                     return s[0];
@@ -400,27 +401,27 @@ impl DspiCore {
         }
     }
 
-    fn cs_set(&mut self, req: u8, value: u16, data: &[u8], tag: u8) -> Result<u8> {
-        self.send(req, value, WINDEX_OUTPUT, data)?;
+    fn cs_set(&mut self, cmd: &VendorCommand, value: u16, data: &[u8], tag: u8) -> Result<u8> {
+        self.send(cmd, value, data)?;
         Ok(self.cs_wait(tag))
     }
 
     fn cs_read_status(&mut self) {
-        if let Ok(s) = self.cs_get(REQ_GET_STATUS_CS, 0, 41) {
+        if let Ok(s) = self.cs_get(&vc::CS::STATUS, 0) {
             self.cs.status = s;
         }
         if self.cs.max_groups > 0 || self.cs.max_macros > 0 {
-            if let Ok(e) = self.cs_get(REQ_GET_EXT_STATUS, 0, 24) {
+            if let Ok(e) = self.cs_get(&vc::CS::EXT_STATUS, 0) {
                 self.cs.ext = e;
             }
         }
     }
 
     fn cs_read_binding(&mut self, slot: usize) {
-        if let Some(b) = self.cs_get(REQ_GET_BINDING, slot as u16, 24).ok().and_then(|b| Binding::parse(&b)) {
+        if let Some(b) = self.cs_get(&vc::CS::BINDING, slot as u16).ok().and_then(|b| Binding::parse(&b)) {
             self.cs.bindings[slot] = b;
         }
-        if let Ok(n) = self.cs_get(REQ_GET_NAME, slot as u16, 32) {
+        if let Ok(n) = self.cs_get(&vc::CS::SLOT_NAME, slot as u16) {
             self.cs.names[slot] = name_from(&n);
         }
     }
@@ -429,20 +430,22 @@ impl DspiCore {
         if self.cs.types.len() <= 8 {
             return;
         }
-        if let Ok(b) = self.cs_get(REQ_GET_DISPLAY_CFG, 0, 16) {
-            if b.len() >= 16 {
-                self.cs.display_limits = (b[0], b[1]);
-                self.cs.display = DisplayConfig::parse(&b[4..]);
+        // Page slots and model count, then the 12-byte config (one 16-byte
+        // read in 1.1.6)
+        if let (Ok(caps), Ok(b)) = (self.cs_get(&vc::CS::DISPLAY_CAPS, 0), self.cs_get(&vc::CS::DISPLAY_CONFIG, 0)) {
+            if caps.len() >= 2 && b.len() >= 12 {
+                self.cs.display_limits = (caps[0], caps[1]);
+                self.cs.display = DisplayConfig::parse(&b);
             }
         }
         for p in 0..CS_MAX_PAGES {
-            if let Ok(b) = self.cs_get(REQ_GET_DISPLAY_PAGE, p as u16, 4) {
+            if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_PAGE, p as u16) {
                 if b.len() >= 4 {
                     self.cs.pages[p].copy_from_slice(&b[..4]);
                 }
             }
         }
-        if let Ok(b) = self.cs_get(REQ_GET_DISPLAY_STATUS, 0, 8) {
+        if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_STATUS, 0) {
             self.cs.display_status = b;
         }
     }
@@ -451,7 +454,7 @@ impl DspiCore {
         if self.cs.types.len() <= 10 {
             return;
         }
-        if let Ok(b) = self.cs_get(REQ_GET_AUX_STATE, 0xFFFF, 48) {
+        if let Ok(b) = self.cs_get(&vc::CS::AUX_ALL, 0) {
             if b.len() >= 48 {
                 self.cs.aux_state.copy_from_slice(&b[..16]);
                 for i in 0..16 {
@@ -466,9 +469,12 @@ impl DspiCore {
     pub fn cs_fetch_all(&mut self) -> Result<()> {
         let clean = self.cs.clean.take();
         self.cs = CsState { learn: self.cs.learn, ..CsState::default() };
-        let h = match self.cs_get(REQ_GET_CAPS, 0xFFFF, 64) {
+        // Ask for more than the known header: the type table grows with the
+        // caps version, and the tail is found from the type count.
+        let h = match self.dev()?.get_len(&vc::CS::CAPS, 0, 64) {
             Ok(h) if h.len() >= 4 => h,
-            Ok(_) | Err(UsbError::Rusb(rusb::Error::Pipe)) => return Ok(()),
+            Ok(_) => return Ok(()),
+            Err(e) if e.status().is_some_and(|s| s.is_vendor_result()) => return Ok(()),
             Err(e) => return Err(e),
         };
         let type_count = h[2] as usize;
@@ -491,7 +497,7 @@ impl DspiCore {
         // A noun that can't be read stays a hole (no actions), so the list
         // remains indexed by noun
         for n in 0..noun_count {
-            let d = self.cs_get(REQ_GET_CAPS, n as u16, 12).ok().filter(|b| b.len() >= 12).map(|b| NounDesc {
+            let d = self.cs_get(&vc::CS::NOUN_DESC, n as u16).ok().filter(|b| b.len() >= 12).map(|b| NounDesc {
                 kind: b[0], enum_count: b[1], actions: u16_at(&b, 2), min: i16_at(&b, 4), max: i16_at(&b, 6),
                 unit: b[8], target_kind: b[9], target_count: b[10], dflags: b[11],
             });
@@ -502,15 +508,15 @@ impl DspiCore {
             self.cs_read_binding(slot);
         }
         for sub in 0..self.cs.max_ir as usize {
-            if let Some(c) = self.cs_get(REQ_GET_IR, sub as u16, 16).ok().and_then(|b| IrCommand::parse(&b)) {
+            if let Some(c) = self.cs_get(&vc::CS::IR_CMD, sub as u16).ok().and_then(|b| IrCommand::parse(&b)) {
                 self.cs.ir[sub] = c;
             }
         }
         for g in 0..self.cs.max_groups as usize {
-            self.cs.groups.push(self.cs_get(REQ_GET_GROUP, g as u16, 40).ok().and_then(|b| Group::parse(&b)).unwrap_or_default());
+            self.cs.groups.push(self.cs_get(&vc::CS::GROUP, g as u16).ok().and_then(|b| Group::parse(&b)).unwrap_or_default());
         }
         for m in 0..self.cs.max_macros as usize {
-            self.cs.macros.push(self.cs_get(REQ_GET_MACRO, m as u16, 132).ok().and_then(|b| Macro::parse(&b)).unwrap_or_default());
+            self.cs.macros.push(self.cs_get(&vc::CS::MACRO, m as u16).ok().and_then(|b| Macro::parse(&b)).unwrap_or_default());
         }
         self.cs_read_display();
         self.cs_read_aux();
@@ -590,7 +596,7 @@ impl DspiCore {
             }
             "binding" if idx < CS_MAX_BINDINGS => {
                 let b = Binding::from_json(op.get("binding").unwrap_or(&Value::Null));
-                let st = self.cs_set(REQ_SET_BINDING, idx as u16, &b.encode(), idx as u8)?;
+                let st = self.cs_set(&vc::CS::BINDING, idx as u16, &b.encode(), idx as u8)?;
                 self.cs_read_binding(idx);
                 self.cs_read_status();
                 if b.kind > 8 || self.cs.bindings[idx].kind > 8 {
@@ -605,14 +611,14 @@ impl DspiCore {
                 // One NUL clears: an empty OUT never reaches the firmware
                 let text = op.get("name").and_then(Value::as_str).unwrap_or("");
                 let data: Vec<u8> = if text.is_empty() { vec![0] } else { name_bytes(text)[..text.len().min(31)].to_vec() };
-                let st = self.cs_set(REQ_SET_NAME, idx as u16, &data, idx as u8)?;
+                let st = self.cs_set(&vc::CS::SLOT_NAME, idx as u16, &data, idx as u8)?;
                 self.cs_read_binding(idx);
                 done(st)
             }
             "ir" if idx < CS_MAX_IR => {
                 let c = IrCommand::from_json(op.get("command").unwrap_or(&Value::Null));
-                let st = self.cs_set(REQ_SET_IR, idx as u16, &c.encode(), 0x80 | idx as u8)?;
-                if let Some(c) = self.cs_get(REQ_GET_IR, idx as u16, 16).ok().and_then(|b| IrCommand::parse(&b)) {
+                let st = self.cs_set(&vc::CS::IR_CMD, idx as u16, &c.encode(), 0x80 | idx as u8)?;
+                if let Some(c) = self.cs_get(&vc::CS::IR_CMD, idx as u16).ok().and_then(|b| IrCommand::parse(&b)) {
                     self.cs.ir[idx] = c;
                 }
                 self.cs_read_status();
@@ -622,8 +628,8 @@ impl DspiCore {
                 let g = op.get("group").unwrap_or(&Value::Null);
                 let g = Group { target_kind: jn(g, "targetKind") as u8, member_mask: jn(g, "memberMask") as u32,
                                 name: g.get("name").and_then(Value::as_str).unwrap_or("").to_string() };
-                let st = self.cs_set(REQ_SET_GROUP, idx as u16, &g.encode(), 0x40 | idx as u8)?;
-                if let Some(g) = self.cs_get(REQ_GET_GROUP, idx as u16, 40).ok().and_then(|b| Group::parse(&b)) {
+                let st = self.cs_set(&vc::CS::GROUP, idx as u16, &g.encode(), 0x40 | idx as u8)?;
+                if let Some(g) = self.cs_get(&vc::CS::GROUP, idx as u16).ok().and_then(|b| Group::parse(&b)) {
                     if idx < self.cs.groups.len() { self.cs.groups[idx] = g; }
                 }
                 // Bindings using the group may have changed state
@@ -643,50 +649,50 @@ impl DspiCore {
                 let mut worst = 0;
                 for s in 0..self.cs.max_steps.max(1) as usize {
                     let step = steps.get(s).copied().unwrap_or_default();
-                    let st = self.cs_set(REQ_SET_MACRO_STEP, ((s as u16) << 8) | idx as u16, &step.encode(), 0x60 | idx as u8)?;
+                    let st = self.cs_set(&vc::CS::MACRO_STEP, ((s as u16) << 8) | idx as u16, &step.encode(), 0x60 | idx as u8)?;
                     if worst == 0 { worst = st; }
                 }
                 let mut header = [0u8; 36];
                 header[..32].copy_from_slice(&name_bytes(m.get("name").and_then(Value::as_str).unwrap_or("")));
                 header[32] = steps.len() as u8;
-                let st = self.cs_set(REQ_SET_MACRO, idx as u16, &header, 0x60 | idx as u8)?;
+                let st = self.cs_set(&vc::CS::MACRO_HEADER, idx as u16, &header, 0x60 | idx as u8)?;
                 if worst == 0 { worst = st; }
                 let st = worst;
-                if let Some(mc) = self.cs_get(REQ_GET_MACRO, idx as u16, 132).ok().and_then(|b| Macro::parse(&b)) {
+                if let Some(mc) = self.cs_get(&vc::CS::MACRO, idx as u16).ok().and_then(|b| Macro::parse(&b)) {
                     if idx < self.cs.macros.len() { self.cs.macros[idx] = mc; }
                 }
                 self.cs_read_status();
                 done(st)
             }
             "displayConfig" => {
-                let d = DisplayConfig::from_json(op.get("config").unwrap_or(&Value::Null));
-                let st = self.cs_set(REQ_SET_DISPLAY_CFG, 0, &d.encode(), 0x50)?;
+                let d = DisplayConfig::from_json(op.get("config").unwrap_or(&Value::Null), &self.cs.display);
+                let st = self.cs_set(&vc::CS::DISPLAY_CONFIG, 0, &d.encode_for(self.cs.caps_version), 0x50)?;
                 self.cs_read_display();
                 done(st)
             }
             "displayPage" if idx < CS_MAX_PAGES => {
                 let p = op.get("page").unwrap_or(&Value::Null);
                 let data = [jn(p, "noun") as u8, jn(p, "target") as u8, jn(p, "index") as u8, jn(p, "flags") as u8];
-                let st = self.cs_set(REQ_SET_DISPLAY_PAGE, idx as u16, &data, 0x50 | idx as u8)?;
+                let st = self.cs_set(&vc::CS::DISPLAY_PAGE, idx as u16, &data, 0x50 | idx as u8)?;
                 self.cs_read_display();
                 done(st)
             }
             "displayStatus" => {
-                if let Ok(b) = self.cs_get(REQ_GET_DISPLAY_STATUS, 0, 8) {
+                if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_STATUS, 0) {
                     self.cs.display_status = b;
                 }
                 json!({ "ok": true })
             }
             "save" | "revert" => {
-                let req = if kind == "save" { REQ_SAVE } else { REQ_REVERT };
-                // A stall means busy: the reason is in the status
-                let st = match self.cs_get(req, 0, 1) {
-                    Ok(_) => self.cs_wait(TAG_SAVE),
-                    Err(UsbError::Rusb(rusb::Error::Pipe)) => {
+                let cmd = if kind == "save" { vc::CS::SAVE } else { vc::CS::REVERT };
+                // A refusal means busy: the reason is in the status
+                let st = match self.cs_action(&cmd, 0)? {
+                    LinkStatus::Ok => self.cs_wait(TAG_SAVE),
+                    LinkStatus::VcBusy => ST_BUSY,
+                    _ => {
                         self.cs_read_status();
                         self.cs.status.first().copied().unwrap_or(ST_PENDING)
                     }
-                    Err(e) => return Err(e),
                 };
                 // Saving folds live aux values into their power-on fields;
                 // reverting reloads everything
@@ -698,44 +704,47 @@ impl DspiCore {
             }
             "learnArm" => {
                 self.cs.learn = None;
-                match self.cs_get(REQ_IR_LEARN, 1, 1) {
-                    Ok(b) if b.first() == Some(&1) => json!({ "ok": true }),
-                    Err(UsbError::Rusb(rusb::Error::Pipe)) | Ok(_) => json!({ "ok": false, "status": 0x1E }),
-                    Err(e) => return Err(e),
+                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
+                match self.cs_action(&vc::CS::IR_LEARN_ARM, 0)? {
+                    LinkStatus::Ok => json!({ "ok": true }),
+                    LinkStatus::VcBusy => json!({ "ok": false, "status": ST_BUSY }),
+                    _ => json!({ "ok": false, "status": ST_NO_IR }),
                 }
             }
             "learnCancel" => {
-                let _ = self.cs_get(REQ_IR_LEARN, 0, 1);
+                let _ = self.cs_action(&vc::CS::IR_LEARN_CANCEL, 0);
                 json!({ "ok": true })
             }
             "learnRead" => {
-                let b = self.cs_get(REQ_IR_LEARN, 2, 8)?;
+                let b = self.cs_get(&vc::CS::IR_LEARN_STATUS, 0)?;
                 if b.len() < 8 {
                     return Ok(json!({ "ok": false }));
                 }
                 json!({ "ok": true, "state": b[0], "protocol": b[1], "code": u32_at(&b, 4) })
             }
             "macroFire" => {
-                // A refusal stalls and leaves the reason in the status
-                let ok = self.cs_get(REQ_MACRO_FIRE, idx as u16, 1).is_ok();
+                let st = match self.cs_action(&vc::CS::MACRO_FIRE, idx as u16)? {
+                    LinkStatus::Ok => 0,
+                    LinkStatus::VcBusy => ST_BUSY, // a revert is running
+                    _ => ST_INVALID_MACRO,
+                };
                 self.cs_read_status();
-                let st = if ok { 0 } else { self.cs.status.first().copied().unwrap_or(0x1B) };
-                json!({ "ok": ok, "status": st })
+                json!({ "ok": st == 0, "status": st })
             }
             "macroCancel" => {
-                let ok = self.cs_get(REQ_MACRO_FIRE, 0xFFFF, 1).is_ok();
+                let ok = self.cs_action(&vc::CS::MACRO_CANCEL, 0)? == LinkStatus::Ok;
                 self.cs_read_status();
                 json!({ "ok": ok })
             }
             "auxState" if idx < 16 => {
                 let on = (jn(op, "on") != 0) as u8;
-                self.send(REQ_SET_AUX_STATE, idx as u16, WINDEX_OUTPUT, &[on])?;
+                self.send(&vc::CS::AUX_STATE, idx as u16, &[on])?;
                 self.cs.aux_state[idx] = on;
                 json!({ "ok": true })
             }
             "auxLevel" if idx < 16 => {
                 let q8 = (op.get("percent").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) * 256.0).round() as u16;
-                self.send(REQ_SET_AUX_LEVEL, idx as u16, WINDEX_OUTPUT, &q8.to_le_bytes())?;
+                self.send(&vc::CS::AUX_LEVEL, idx as u16, &q8.to_le_bytes())?;
                 self.cs.aux_level[idx] = q8.min(25600);
                 json!({ "ok": true })
             }
@@ -819,8 +828,17 @@ mod tests {
 
     #[test]
     fn display_config_round_trip() {
-        let d = DisplayConfig { mode: 1, home_page: 2, dwell: 50, overlay_hold: 20, brightness: 200, flags: 0x05, edit_timeout: 100 };
+        let d = DisplayConfig { mode: 1, home_page: 2, dwell: 50, overlay_hold: 20, brightness: 200, flags: 0x05,
+                                edit_timeout: 100, scroll_step: 7 };
+        assert_eq!(d.encode()[10], 7);
         assert_eq!(DisplayConfig::parse(&d.encode()), d);
-        assert_eq!(DisplayConfig::from_json(&d.json()), d);
+        assert_eq!(DisplayConfig::from_json(&d.json(), &DisplayConfig::default()), d);
+        // The UI leaves the scroll speed out: the device's value is kept
+        let mut ui = d.json();
+        ui.as_object_mut().unwrap().remove("scrollStep");
+        assert_eq!(DisplayConfig::from_json(&ui, &d).scroll_step, 7);
+        // Zeroed only for caps before v24, which refuse byte 10
+        assert_eq!(d.encode_for(24)[10], 7);
+        assert_eq!(d.encode_for(23)[10], 0);
     }
 }

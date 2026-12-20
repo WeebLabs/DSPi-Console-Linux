@@ -77,8 +77,8 @@
         <file>icons/check-circle.svg</file>
         <file>icons/question-circle.svg</file>
         <file>icons/arrow-down-circle.svg</file>
-        <file>firmware/DSPi-RP2040-v1.1.6-beta4.uf2</file>
-        <file>firmware/DSPi-RP2350-v1.1.6-beta4.uf2</file>
+        <file>firmware/DSPi-RP2040-v1.1.7-beta3.uf2</file>
+        <file>firmware/DSPi-RP2350-v1.1.7-beta3.uf2</file>
         <file>icons/cs-button.svg</file>
         <file>icons/cs-switch.svg</file>
         <file>icons/cs-pot.svg</file>

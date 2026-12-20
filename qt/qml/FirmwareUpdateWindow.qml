@@ -24,7 +24,8 @@ AppWindow {
     property bool confirmed: false      // the user committed to the update
     property bool rebootRequested: false
     readonly property string phase: firmware.state
-    readonly property bool connected: bridge.connected
+    // Any open board, a 1.1.6 one included: it can still be restarted into BOOTSEL
+    readonly property bool connected: bridge.deviceOpen
     readonly property bool newer: firmware.match === 3
     readonly property string bundled: firmware.expectedVersion || "unknown"
     readonly property string primaryTitle: newer ? "Downgrade" : "Update Firmware"

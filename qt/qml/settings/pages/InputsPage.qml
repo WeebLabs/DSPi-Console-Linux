@@ -65,6 +65,18 @@ SettingsPage {
         return "Waiting for the external clock."
     }
 
+    // An input block switch's outcome (macOS handleInputBlockStatus)
+    function blockStatus(code, done, what, source) {
+        statusError = code !== 0
+        switch (code) {
+        case 0: status = done; break
+        case 1: case 2: status = "Can't enable " + what + ": a pin it needs is in use or invalid"; break
+        case 4: status = "Switch the input source away from " + source + " first"; break
+        case 5: status = "The device doesn't support that value"; break
+        default: status = "Failed to change " + what
+        }
+    }
+
     // Instances: enable upwards / disable downwards, stopping at the first refusal
     function setSpdifCount(n) {
         var code = 0, failed = -1
@@ -77,7 +89,7 @@ SettingsPage {
         statusError = true
         if (n > spdifCount && code === 2)
             status = "Can't enable S/PDIF " + (failed + 1) + ": " + ctx.statusText(2, hw.spdifRxPins[failed])
-        else if (code === 2)
+        else if (n < spdifCount && code === 4)    // OUTPUT_ACTIVE: that input is the source
             status = "Switch the input source away from S/PDIF " + (failed + 1) + " before reducing the input count."
         else
             status = ctx.statusText(code)
@@ -110,6 +122,13 @@ SettingsPage {
         enabled: bridge.connected
         footnote: "Up to four S/PDIF inputs share one receiver; the Source menu picks which one plays."
 
+        SettingsSwitchRow {
+            title: "Enable S/PDIF Input"
+            detail: "While on, every input below holds its GPIO, so switching between sources never fails on a pin clash. Turn off to free the pins for other functions."
+            checked: page.hw.spdifEnabled === true
+            onToggled: page.blockStatus(bridge.setSpdifRxEnabled(checked), checked ? "S/PDIF input enabled" : "S/PDIF input disabled",
+                                        "the S/PDIF input", "S/PDIF")
+        }
         SettingsSegmentedRow {
             title: "Inputs"
             detail: page.spdifCount + (page.spdifCount === 1 ? " selectable input" : " selectable inputs") + " sharing one receiver"
@@ -141,6 +160,13 @@ SettingsPage {
         enabled: bridge.connected
         footnote: "The bit clock pins and the master-mode sample rate are set in I2S Configuration."
 
+        SettingsSwitchRow {
+            title: "Enable I2S Input"
+            detail: "While on, the bit clock pair and the data pins below are reserved for the I2S input, so it can be selected without a pin clash. The clocks start only when I2S is the input source."
+            checked: page.hw.i2sEnabled === true
+            onToggled: page.blockStatus(bridge.setI2sInputEnabled(checked), checked ? "I2S input enabled" : "I2S input disabled",
+                                        "the I2S input", "I2S")
+        }
         SettingsSegmentedRow {
             title: "Clock Mode"
             detail: "Master: DSPi drives BCK/LRCLK. Slave: an external master drives the clocks and the rate is auto-detected."

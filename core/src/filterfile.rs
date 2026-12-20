@@ -11,7 +11,9 @@
 //!     Xover   1: ON  LR4LP   Fc  2000.0 Hz
 //!
 //! Sections are keyed by input / output index; the Windows Console's
-//! name-keyed sections ("Master L", "SPDIF 2 R", "PDM") are read as well.
+//! name-keyed sections ("Master L", "SPDIF 2 R", "PWM 3 L") are read as
+//! well. "PDM" names the sub output firmware 1.1.7 removed, and maps to
+//! nothing.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::state::DspState;
 use crate::types::*;
-use crate::usb::Result;
+use crate::transport::Result;
 use crate::DspiCore;
 
 pub const FORMAT_VERSION: u32 = 2;
@@ -251,12 +253,11 @@ enum Parsed {
 }
 
 /// The Windows Console's default channel names as section headers.
-fn windows_header(name: &str, pdm: usize) -> Option<Chan> {
+fn windows_header(name: &str) -> Option<Chan> {
     let n = name.trim().to_uppercase();
     match n.as_str() {
         "MASTER L" | "USB L" => return Some(Chan::Input(0)),
         "MASTER R" | "USB R" => return Some(Chan::Input(1)),
-        "PDM" | "SUB" => return Some(Chan::Output(pdm)),
         "OUT L" => return Some(Chan::Output(0)),
         "OUT R" => return Some(Chan::Output(1)),
         _ => {}
@@ -264,7 +265,8 @@ fn windows_header(name: &str, pdm: usize) -> Option<Chan> {
     if let Some(i) = n.strip_prefix("INPUT ").and_then(|x| x.parse::<usize>().ok()) {
         return (3..=8).contains(&i).then_some(Chan::Input(i - 1));
     }
-    let rest = n.strip_prefix("SPDIF ")?;
+    // The default name follows the slot type
+    let rest = ["SPDIF ", "I2S ", "PWM "].iter().find_map(|p| n.strip_prefix(p))?;
     let mut parts = rest.split_whitespace();
     let pair: usize = parts.next()?.parse().ok()?;
     let side = parts.next()?;
@@ -276,7 +278,7 @@ fn windows_header(name: &str, pdm: usize) -> Option<Chan> {
     }
 }
 
-fn parse(text: &str, pdm: usize) -> Parsed {
+fn parse(text: &str) -> Parsed {
     if !text.trim_start().starts_with("# DSPi Console") {
         let mut filters = Vec::new();
         let mut preamp = None;
@@ -309,7 +311,7 @@ fn parse(text: &str, pdm: usize) -> Parsed {
                 let e = if h.ends_with("(Enabled)") { Some(true) } else if h.ends_with("(Disabled)") { Some(false) } else { None };
                 (Some(Chan::Output(o)), e)
             } else {
-                (windows_header(h, pdm), None)
+                (windows_header(h), None)
             };
             if let Some(c) = chan {
                 channels.insert(c, Section { enable, ..Default::default() });
@@ -340,7 +342,7 @@ pub fn inspect(s: &DspState, text: &str, inputs: usize) -> Value {
         let name = name_of(&s.channel_names[w]);
         if w < n_in { format!("Input {}: {name}", w + 1) } else { format!("Output {}: {name}", w - n_in + 1) }
     };
-    match parse(text, n_out.saturating_sub(1)) {
+    match parse(text) {
         Parsed::Native { channels, version } => {
             let list: Vec<Value> = channels.iter().filter_map(|(c, sec)| {
                 let w = match *c {
@@ -402,7 +404,7 @@ impl DspiCore {
             }
             Ok(())
         };
-        match parse(text, n_out.saturating_sub(1)) {
+        match parse(text) {
             Parsed::Native { channels, version } => {
                 if version > FORMAT_VERSION {
                     notes.push(format!("The file is format {version}; this build reads format {FORMAT_VERSION}, so newer sections were skipped."));
@@ -480,7 +482,7 @@ mod tests {
     #[test]
     fn reads_rew_and_other_spellings() {
         let rew = "Filter Settings file\nPreamp: -6,5 dB\nFilter 1: ON PK Fc 100 Hz Gain -3.5 dB Q 2.00\nFilter 2: ON None\nFilter 3: ON LSC Fc 105Hz Gain 4 dB Q 0.71\n";
-        match parse(rew, 8) {
+        match parse(rew) {
             Parsed::Rew { filters, preamp, dropped } => {
                 assert_eq!(filters.len(), 2);
                 assert_eq!(preamp, Some(-6.5));
@@ -491,14 +493,16 @@ mod tests {
         }
         let win = parse_band("Crossover 1: ON BW HP Fc 80 Hz Slope 24 dB/oct").unwrap();
         assert_eq!(win.params.filter_type, crossover_type("BW", 4, true).unwrap());
-        assert_eq!(windows_header("SPDIF 2 R", 8), Some(Chan::Output(3)));
-        assert_eq!(windows_header("Input 5", 8), Some(Chan::Input(4)));
+        assert_eq!(windows_header("SPDIF 2 R"), Some(Chan::Output(3)));
+        assert_eq!(windows_header("PWM 3 L"), Some(Chan::Output(4)));
+        assert_eq!(windows_header("PDM"), None);
+        assert_eq!(windows_header("Input 5"), Some(Chan::Input(4)));
     }
 
     #[test]
     fn native_sections_keep_their_slots() {
         let text = "# DSPi Console Filter Settings\n# Format: 2\n\n[Input 1: Master R]\nPreamp -2.0 dB\nFilter  1: OFF\nFilter  2: ON  PK  Fc 500.0 Hz  Gain -1.000 dB  Q 1.000\n\n[Output 3: Tweeter (Disabled)]\nXover  1: ON  LR4HP  Fc 2000.0 Hz\n";
-        match parse(text, 8) {
+        match parse(text) {
             Parsed::Native { channels, version } => {
                 assert_eq!(version, 2);
                 let i1 = &channels[&Chan::Input(1)];

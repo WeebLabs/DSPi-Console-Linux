@@ -41,7 +41,7 @@ QtObject {
         "#8CB3F2", // 7: SPDIF 3 R
         "#D97390", // 8: SPDIF 4 L
         "#F299A6", // 9: SPDIF 4 R
-        "#BA87F2"  // 10: PDM
+        "#BA87F2"  // 10: unused (the PDM output firmware 1.1.7 removed)
     ]
 
     // Filter type names

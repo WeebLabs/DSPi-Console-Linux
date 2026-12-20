@@ -3,8 +3,11 @@
 //! The firmware pushes a packet on bulk IN endpoint 0x83 whenever a parameter
 //! changes, whoever changed it: this app (source HOST_SET), a hardware
 //! control (GPIO), the OS volume slider (UAC1), UART/I2C, or a preset load.
-//! A listener thread reads the endpoint into a queue and wakes the GUI, which
-//! applies the queue on its own thread with `DspiCore::process_notifications`.
+//! The transport reads them (on USB, the endpoint reader in `usb.rs`) and
+//! hands each to the hub with the session the change is attributed to; the
+//! hub queues them and wakes the GUI, which applies the queue on its own
+//! thread with `DspiCore::process_notifications`. A change whose origin is
+//! this console's own session is the echo of a write already in the state.
 //!
 //! PARAM_CHANGED addresses a field by its offset into the bulk image, so one
 //! generic path covers every parameter: patch the bytes into an image of the
@@ -13,40 +16,40 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 
-use log::{debug, warn};
-use rusb::{DeviceHandle, GlobalContext};
+use log::warn;
 
+use crate::monitor::MonitorLog;
 use crate::protocol::*;
 use crate::state::COMPAT_OK;
+use crate::transport::{is_own_write, NotificationSink, SessionId};
 use crate::types::*;
-use crate::monitor::MonitorLog;
 use crate::DspiCore;
 
-/// Bulk IN notification endpoint on the vendor interface.
-pub const NOTIFY_ENDPOINT: u8 = 0x83;
-const NOTIFY_PACKET_MAX: usize = 64;
-/// The firmware sends a keep-alive after 100 ms idle, so reads return often
-/// and a stop request is seen quickly.
-const READ_TIMEOUT: Duration = Duration::from_millis(200);
 /// More unprocessed packets than this means the GUI fell behind: drop them
 /// and re-read everything instead.
 const QUEUE_LIMIT: usize = 512;
 
-const NOTIFY_V2: u8 = 0x02;
 const EVT_PARAM_CHANGED: u8 = 0x02;
 const EVT_BULK_INVALIDATED: u8 = 0x03;
 const EVT_PRESET_LOADED: u8 = 0x04;
 const EVT_INPUT_FORMAT: u8 = 0x05;
 const EVT_SIGGEN_STATE: u8 = 0x07;
+const EVT_ADAT_STATE: u8 = 0x08;
+const EVT_I2S_SLAVE_STATE: u8 = 0x09;
 const EVT_CS_IR_LEARN: u8 = 0x0A;
+const EVT_ADAT_INPUT_STATE: u8 = 0x0B;
 const EVT_CS_AUX: u8 = 0x0C;
-/// ParamSource: our own EP0 writes echo back with this tag.
-const SRC_HOST_SET: u8 = 1;
+const EVT_RTA_CONFIG: u8 = 0x0D;
+const EVT_SPDIF_FORMAT: u8 = 0x0E;
+const EVT_INPUT_SOURCE_NAME: u8 = 0x0F;
+const EVT_DEVICE_NAME: u8 = 0x10;
+const EVT_PIN_MAP_CHANGED: u8 = 0x11;
+const EVT_RADIO: u8 = 0x12;
+const EVT_BT_STATE: u8 = 0x13;
+const EVT_BT_NOW_PLAYING: u8 = 0x14;
 const SRC_PRESET: u8 = 3;
 const SRC_FACTORY: u8 = 4;
 
@@ -69,6 +72,18 @@ pub const NOTIFY_CS_AUX: u32 = 1 << 6;
 /// IR learning finished: a code was captured or the window timed out
 /// (the result is in the control surfaces snapshot).
 pub const NOTIFY_IR_LEARN: u32 = 1 << 7;
+/// ADAT output, ADAT input or I2S slave lock state changed (re-read its status).
+pub const NOTIFY_IO_STATE: u32 = 1 << 8;
+/// Another console reconfigured the analyser.
+pub const NOTIFY_RTA_CONFIG: u32 = 1 << 9;
+/// The S/PDIF input format or bitstream decode state changed.
+pub const NOTIFY_SPDIF_FORMAT: u32 = 1 << 10;
+/// An input source name or the device name was stored.
+pub const NOTIFY_NAMES: u32 = 1 << 11;
+/// The pin map generation moved (`NotifyResult.pin_generation`).
+pub const NOTIFY_PIN_MAP: u32 = 1 << 12;
+/// Radio, Bluetooth or now-playing state changed.
+pub const NOTIFY_RADIO: u32 = 1 << 13;
 
 /// What a batch of notifications changed.
 #[repr(C)]
@@ -78,9 +93,11 @@ pub struct NotifyResult {
     pub flags: u32,
     /// Wire channels whose PEQ or crossover bands changed (bit per channel).
     pub filter_channels: u32,
+    /// The pin map generation of the last PIN_MAP_CHANGED.
+    pub pin_generation: u32,
 }
 
-/// Called from the listener thread when packets are waiting. Must only
+/// Called from the reader thread when packets are waiting. Must only
 /// schedule `dspi_process_notifications` on the GUI thread.
 pub type NotifyCallback = extern "C" fn(user_data: *mut c_void);
 
@@ -89,15 +106,22 @@ struct Waker(NotifyCallback, *mut c_void);
 // caller's and only handed back to the callback.
 unsafe impl Send for Waker {}
 
-/// Packets shared between the listener thread and the core.
+/// One notification packet and the session the change is attributed to.
+pub struct Notification {
+    pub packet: Vec<u8>,
+    pub origin: SessionId,
+}
+
+/// Packets shared between the transport's reader and the core.
 #[derive(Default)]
 pub struct NotifyHub {
-    queue: Mutex<VecDeque<Vec<u8>>>,
+    queue: Mutex<VecDeque<Notification>>,
     /// Every packet, decoded, for the Interrupt Monitor.
     pub monitor: MonitorLog,
     overflow: AtomicBool,
     last_seq: Mutex<Option<u8>>,
     waker: Mutex<Option<Waker>>,
+    pin_generation: AtomicU32,
 }
 
 impl NotifyHub {
@@ -106,13 +130,13 @@ impl NotifyHub {
     }
 
     /// Forget everything from a previous connection.
-    fn reset(&self) {
+    pub fn reset(&self) {
         self.queue.lock().unwrap().clear();
         self.overflow.store(false, Ordering::SeqCst);
         *self.last_seq.lock().unwrap() = None;
     }
 
-    fn push(&self, packet: Vec<u8>) {
+    pub(crate) fn push(&self, packet: Vec<u8>, origin: SessionId) {
         let was_empty = {
             let mut q = self.queue.lock().unwrap();
             let was_empty = q.is_empty();
@@ -120,7 +144,7 @@ impl NotifyHub {
                 q.clear();
                 self.overflow.store(true, Ordering::SeqCst);
             }
-            q.push_back(packet);
+            q.push_back(Notification { packet, origin });
             was_empty
         };
         // Wake once per batch: the GUI drains the whole queue.
@@ -131,7 +155,7 @@ impl NotifyHub {
         }
     }
 
-    fn drain(&self) -> (Vec<Vec<u8>>, bool) {
+    fn drain(&self) -> (Vec<Notification>, bool) {
         let packets = self.queue.lock().unwrap().drain(..).collect();
         (packets, self.overflow.swap(false, Ordering::SeqCst))
     }
@@ -145,59 +169,14 @@ impl NotifyHub {
     }
 }
 
-/// The thread reading the notification endpoint of one connection.
-pub struct NotifyListener {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl NotifyListener {
-    pub fn start(handle: Arc<DeviceHandle<GlobalContext>>, hub: Arc<NotifyHub>) -> Self {
-        hub.reset();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("dspi-notify".into())
-            .spawn(move || read_loop(&handle, &hub, &stop_flag))
-            .ok();
-        Self { stop, thread }
+impl NotificationSink for NotifyHub {
+    fn deliver(&self, packet: &[u8], origin: SessionId) {
+        self.push(packet.to_vec(), origin);
     }
-}
 
-impl Drop for NotifyListener {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    fn record(&self, packet: &[u8]) {
+        self.monitor.record(packet);
     }
-}
-
-fn read_loop(handle: &DeviceHandle<GlobalContext>, hub: &NotifyHub, stop: &AtomicBool) {
-    let mut buf = [0u8; NOTIFY_PACKET_MAX];
-    while !stop.load(Ordering::SeqCst) {
-        match handle.read_bulk(NOTIFY_ENDPOINT, &mut buf, READ_TIMEOUT) {
-            // Everything but the 1-byte keep-alive goes to the monitor log;
-            // only v2 packets are applied (the v1 master volume has a v2 twin)
-            Ok(n) if n > 1 => {
-                debug!("Notification {:02x?}", &buf[..n]);
-                hub.monitor.record(&buf[..n]);
-                if n >= 4 && buf[0] == NOTIFY_V2 {
-                    hub.push(buf[..n].to_vec())
-                }
-            }
-            Ok(_) | Err(rusb::Error::Timeout) | Err(rusb::Error::Interrupted) => {}
-            Err(rusb::Error::Pipe) => {
-                let _ = handle.clear_halt(NOTIFY_ENDPOINT);
-            }
-            Err(rusb::Error::NoDevice) | Err(rusb::Error::NotFound) => break,
-            Err(e) => {
-                warn!("Notification endpoint read failed: {e}");
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    debug!("Notification listener stopped");
 }
 
 impl DspiCore {
@@ -214,7 +193,11 @@ impl DspiCore {
         // would undo them.
         let mut image: Option<Vec<u8>> = None;
 
-        for p in &packets {
+        // Echoes of our own writes are already in the state.
+        let session = self.device_manager.session();
+        for n in &packets {
+            let p = &n.packet;
+            let own = is_own_write(n.origin, session);
             if hub.sequence_gap(p[3]) {
                 refresh = true;
             }
@@ -222,8 +205,7 @@ impl DspiCore {
                 EVT_PARAM_CHANGED if p.len() >= 12 => {
                     let off = read_u16_le(p, 4) as usize;
                     let size = read_u16_le(p, 6) as usize;
-                    // Our own writes are already in the state.
-                    if p[8] == SRC_HOST_SET || !usable || 12 + size > p.len() {
+                    if own || !usable || 12 + size > p.len() {
                         continue;
                     }
                     if off < OFF_GLOBAL || off + size > BULK_PARAMS_SIZE {
@@ -250,7 +232,7 @@ impl DspiCore {
                 // Our own aux writes are already in the state
                 EVT_CS_AUX if p.len() >= 9 => {
                     let slot = p[4] as usize;
-                    if slot < 16 && p[8] != SRC_HOST_SET {
+                    if slot < 16 && !own {
                         self.cs.aux_state[slot] = p[5];
                         self.cs.aux_level[slot] = read_u16_le(p, 6);
                         r.flags |= NOTIFY_CS_AUX;
@@ -260,6 +242,26 @@ impl DspiCore {
                     self.cs.learn = Some((p[4], p[5], read_u32_le(p, 8)));
                     r.flags |= NOTIFY_IR_LEARN;
                 }
+                EVT_ADAT_STATE | EVT_I2S_SLAVE_STATE | EVT_ADAT_INPUT_STATE => r.flags |= NOTIFY_IO_STATE,
+                // Our own echo confirms a push; anyone else's means another
+                // console now drives the analyser, which we follow
+                EVT_RTA_CONFIG => {
+                    if let Some((config, _source)) = crate::rta::RtaConfig::from_notification(p) {
+                        self.device_manager.rta_hub().announced(config, own);
+                    }
+                    if !own {
+                        r.flags |= NOTIFY_RTA_CONFIG;
+                    }
+                }
+                EVT_SPDIF_FORMAT => r.flags |= NOTIFY_SPDIF_FORMAT,
+                EVT_INPUT_SOURCE_NAME | EVT_DEVICE_NAME if !own => r.flags |= NOTIFY_NAMES,
+                EVT_PIN_MAP_CHANGED if p.len() >= 8 => {
+                    let generation = read_u32_le(p, 4);
+                    hub.pin_generation.store(generation, Ordering::SeqCst);
+                    r.pin_generation = generation;
+                    r.flags |= NOTIFY_PIN_MAP;
+                }
+                EVT_RADIO | EVT_BT_STATE | EVT_BT_NOW_PLAYING => r.flags |= NOTIFY_RADIO,
                 _ => {}
             }
         }
@@ -305,15 +307,10 @@ fn classify(off: usize, filter_channels: &mut u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{attributed_origin, PARAM_SRC_BULK_SET, USB_SESSION};
 
     fn core() -> DspiCore {
-        let mut d = vec![0u8; BULK_PARAMS_SIZE];
-        d[0] = WIRE_FORMAT_VERSION;
-        d[1] = 1;
-        d[2] = 17;
-        d[3] = 9;
-        d[4] = 8;
-        d[5] = 12;
+        let d = crate::protocol::tests::v38_image();
         let mut c = DspiCore::new();
         decode_bulk(&d, &mut c.state).unwrap();
         c.state.compat = COMPAT_OK;
@@ -321,7 +318,7 @@ mod tests {
     }
 
     fn param(seq: u8, off: usize, src: u8, value: &[u8]) -> Vec<u8> {
-        let mut p = vec![NOTIFY_V2, EVT_PARAM_CHANGED, 0, seq];
+        let mut p = vec![0x02, EVT_PARAM_CHANGED, 0, seq];
         p.extend_from_slice(&(off as u16).to_le_bytes());
         p.extend_from_slice(&(value.len() as u16).to_le_bytes());
         p.extend_from_slice(&[src, 0, 0, 0]);
@@ -329,12 +326,17 @@ mod tests {
         p
     }
 
+    /// As the USB transport delivers it.
+    fn deliver(c: &DspiCore, p: Vec<u8>) {
+        let origin = attributed_origin(&p, USB_SESSION, &[1, 2]);
+        c.device_manager.notify_hub().deliver(&p, origin);
+    }
+
     #[test]
     fn applies_hardware_change_and_keeps_local_edits() {
         let mut c = core();
         c.state.filters[0][0].gain = 4.5; // set locally, not yet in the raw image
-        let hub = c.device_manager.notify_hub();
-        hub.push(param(1, OFF_MASTER_VOLUME, 5, &(-12.0f32).to_le_bytes()));
+        deliver(&c, param(1, OFF_MASTER_VOLUME, 5, &(-12.0f32).to_le_bytes()));
         let r = c.process_notifications();
         assert_eq!(c.state.master_volume_db, -12.0);
         assert_eq!(c.state.filters[0][0].gain, 4.5);
@@ -343,26 +345,75 @@ mod tests {
     }
 
     #[test]
-    fn ignores_own_echoes() {
+    fn ignores_own_echoes_by_origin() {
         let mut c = core();
-        let hub = c.device_manager.notify_hub();
-        hub.push(param(1, OFF_MASTER_VOLUME, SRC_HOST_SET, &(-3.0f32).to_le_bytes()));
+        deliver(&c, param(1, OFF_MASTER_VOLUME, 1, &(-3.0f32).to_le_bytes()));
         let r = c.process_notifications();
         assert_eq!(r.flags, 0);
         assert_ne!(c.state.master_volume_db, -3.0);
+        // The same HOST_SET attributed to another session (a hub's other
+        // client) is applied like a knob turn.
+        let p = param(2, OFF_MASTER_VOLUME, 1, &(-3.0f32).to_le_bytes());
+        c.device_manager.notify_hub().deliver(&p, 7);
+        c.process_notifications();
+        assert_eq!(c.state.master_volume_db, -3.0);
+    }
+
+    /// A PARAM_CHANGED from our own bulk SET (source 2, BULK_SET) is an echo
+    /// of a write already in the state; from another session it is applied.
+    #[test]
+    fn bulk_set_echo_is_ignored_and_another_sessions_applied() {
+        let mut c = core();
+        let before = c.state.output_gain_db[2];
+        let gain_off = OFF_OUTPUTS + 2 * 12 + 4; // 12-byte output records, gain at +4
+        let mut probe = c.state.clone();
+        let mut img = encode_bulk(&probe);
+        img[gain_off..gain_off + 4].copy_from_slice(&(-9.5f32).to_le_bytes());
+        decode_bulk(&img, &mut probe).unwrap();
+        assert_eq!(probe.output_gain_db[2], -9.5, "the offset is output 2's gain");
+
+        deliver(&c, param(1, gain_off, PARAM_SRC_BULK_SET, &(-9.5f32).to_le_bytes()));
+        let r = c.process_notifications();
+        assert_eq!(r.flags, 0);
+        assert_eq!(c.state.output_gain_db[2], before);
+
+        let p = param(2, gain_off, PARAM_SRC_BULK_SET, &(-9.5f32).to_le_bytes());
+        c.device_manager.notify_hub().deliver(&p, 7);
+        let r = c.process_notifications();
+        assert_eq!(c.state.output_gain_db[2], -9.5);
+        assert_ne!(r.flags & NOTIFY_STATE, 0);
     }
 
     #[test]
     fn band_change_marks_its_channel() {
         let mut c = core();
-        let hub = c.device_manager.notify_hub();
         let band = [1u8, 0, 0, 0, 0, 0, 0x7a, 0x44, 0, 0, 0x80, 0x3f, 0, 0, 0x40, 0x40];
-        hub.push(param(7, OFF_EQ + (3 * FIRMWARE_BANDS_PER_CHANNEL + 2) * BAND_SIZE, 5, &band));
+        deliver(&c, param(7, OFF_EQ + (13 * FIRMWARE_BANDS_PER_CHANNEL + 2) * BAND_SIZE, 5, &band));
         let r = c.process_notifications();
-        assert_eq!(r.filter_channels, 1 << 3);
+        assert_eq!(r.filter_channels, 1 << 13);
         assert_eq!(r.flags & NOTIFY_CURVES, NOTIFY_CURVES);
-        assert_eq!(c.state.filters[3][2].freq, 1000.0);
-        assert_eq!(c.state.filters[3][2].gain, 3.0);
+        assert_eq!(c.state.filters[13][2].freq, 1000.0);
+        assert_eq!(c.state.filters[13][2].gain, 3.0);
+    }
+
+    #[test]
+    fn new_sections_are_patched_too() {
+        let mut c = core();
+        deliver(&c, param(1, OFF_SPATIAL, 5, &[1]));
+        deliver(&c, param(2, OFF_PINS + 5, 5, &[22]));
+        c.process_notifications();
+        assert!(c.state.spatial_enabled);
+        assert_eq!(c.state.output_pins_r[0], 22);
+    }
+
+    #[test]
+    fn new_events_are_exposed() {
+        let mut c = core();
+        deliver(&c, vec![0x02, EVT_PIN_MAP_CHANGED, 0, 1, 9, 0, 0, 0]);
+        deliver(&c, vec![0x02, EVT_SPDIF_FORMAT, 0, 2, 1, 0, 0, 0]);
+        let r = c.process_notifications();
+        assert_eq!(r.pin_generation, 9);
+        assert_eq!(r.flags & (NOTIFY_PIN_MAP | NOTIFY_SPDIF_FORMAT), NOTIFY_PIN_MAP | NOTIFY_SPDIF_FORMAT);
     }
 
     #[test]

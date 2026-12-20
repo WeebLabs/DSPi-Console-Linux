@@ -115,6 +115,7 @@ private:
     bool m_noBoard = false;
     FwVersion m_verified;
     FwVersion m_image;           // what is being written
+    QString m_flashSerial;       // the board sent to its bootloader, to recognise it coming back
 
     bool m_installing = false;   // from install() until reset()
     bool m_armed = false;

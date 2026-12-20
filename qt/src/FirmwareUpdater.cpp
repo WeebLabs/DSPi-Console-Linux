@@ -73,7 +73,7 @@ bool FwVersion::operator<(const FwVersion &o) const {
     return betaRank() < o.betaRank();
 }
 
-// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.6-beta4.uf2
+// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.7-beta3.uf2
 static QString imagePath(bool rp2350) {
     const QString token = rp2350 ? "-RP2350-" : "-RP2040-";
     for (const QString &name : QDir(":/firmware").entryList({ "*.uf2" }))
@@ -94,7 +94,7 @@ FirmwareUpdater::FirmwareUpdater(DSPiBridge *bridge, QObject *parent)
     connect(m_bridge, &DSPiBridge::stateChanged, this, &FirmwareUpdater::deviceChanged);
     // statusChanged comes with every meter poll; pass on only a connection change
     connect(m_bridge, &DSPiBridge::statusChanged, this, [this]() {
-        if (m_bridge->connected() != m_wasConnected) { m_wasConnected = m_bridge->connected(); emit deviceChanged(); }
+        if (m_bridge->deviceOpen() != m_wasConnected) { m_wasConnected = m_bridge->deviceOpen(); emit deviceChanged(); }
     });
 }
 
@@ -104,7 +104,8 @@ FirmwareUpdater::~FirmwareUpdater() {
 
 static FwVersion deviceFw(DSPiBridge *bridge) {
     FwVersion v;
-    if (!bridge->connected()) return v;
+    // A legacy board is open but not connected: its probed version counts
+    if (!bridge->deviceOpen()) return v;
     const DspState *s = dspi_get_state(bridge->core());
     if (s->fw_major == 0 && s->fw_minor == 0 && s->fw_patch == 0) return v;
     v.major = s->fw_major; v.minor = s->fw_minor; v.patch = s->fw_patch;
@@ -261,6 +262,7 @@ void FirmwareUpdater::reset() {
     m_mountTried.clear();
     m_failure.clear();
     m_noBoard = false;
+    m_flashSerial.clear();
     m_progress = 0;
     emit progressChanged();
     m_state = "idle";
@@ -269,7 +271,9 @@ void FirmwareUpdater::reset() {
 }
 
 void FirmwareUpdater::enterBootloader() {
-    if (m_bridge->connected()) m_bridge->enterBootloader();
+    if (!m_bridge->deviceOpen()) return;
+    m_flashSerial = m_bridge->selectedSerial();
+    m_bridge->enterBootloader();
 }
 
 int FirmwareUpdater::compareVersions(const QString &a, const QString &b) const {
@@ -353,6 +357,7 @@ void FirmwareUpdater::install() {
 
 void FirmwareUpdater::writeFinished(const QString &error) {
     if (!error.isEmpty()) {
+        m_flashSerial.clear();
         fail("Writing the firmware failed: " + error, false);
         return;
     }
@@ -364,9 +369,24 @@ void FirmwareUpdater::writeFinished(const QString &error) {
 }
 
 void FirmwareUpdater::verifyTick() {
+    // Only the board that was sent to its bootloader confirms the write (a
+    // board that was already in BOOTSEL has no known serial: any will do)
+    if (!m_flashSerial.isEmpty() && m_bridge->selectedSerial() != m_flashSerial) {
+        // With two DSPis attached the bridge may have moved to the other
+        // one: select the flashed board once it is back on the bus
+        if (m_bridge->availableSerials().contains(m_flashSerial))
+            m_bridge->selectDevice(m_flashSerial);
+        if (m_verifyClock.elapsed() > kVerifyTimeoutMs) {
+            m_verifyTimer.stop();
+            m_flashSerial.clear();
+            fail("The firmware was written but the device did not reappear. Unplug it, plug it back in, and check whether it works.", false);
+        }
+        return;
+    }
     const FwVersion v = deviceFw(m_bridge);
     if (v.valid) {
         m_verifyTimer.stop();
+        m_flashSerial.clear();
         if (v == m_image) {
             m_verified = v;
             publish("verified");
@@ -377,6 +397,7 @@ void FirmwareUpdater::verifyTick() {
     }
     if (m_verifyClock.elapsed() > kVerifyTimeoutMs) {
         m_verifyTimer.stop();
+        m_flashSerial.clear();
         fail("The firmware was written but the device did not reappear. Unplug it, plug it back in, and check whether it works.", false);
     }
 }

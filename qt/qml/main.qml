@@ -387,7 +387,9 @@ ApplicationWindow {
                 // Firmware compatibility banner
                 Rectangle {
                     id: compatBanner
-                    visible: bridge.compat >= 2
+                    // A too-old board with a known version gets the version
+                    // banner below instead, which offers the update
+                    visible: bridge.compat >= 2 && firmware.match !== 2
                     width: parent.width - 32
                     x: 16
                     height: visible ? compatText.implicitHeight + 20 : 0

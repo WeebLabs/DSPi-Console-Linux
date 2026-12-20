@@ -109,26 +109,23 @@ void StatsController::pollSlow() {
         if (!m_info.isEmpty()) { m_info.clear(); emit infoChanged(); }
         return;
     }
-    auto stat = [this](uint16_t which) -> QVariant {
-        uint32_t v = 0;
-        return dspi_fetch_stat(m_core, which, &v) ? QVariant(qulonglong(v)) : QVariant();
-    };
-    QVariant clock = stat(STAT_CLOCK_HZ), mv = stat(STAT_CORE_MV), rate = stat(STAT_SAMPLE_RATE), temp = stat(STAT_TEMPERATURE);
-    if (clock.isValid()) m["clockMHz"] = clock.toDouble() / 1e6;
-    if (mv.isValid()) m["coreVolts"] = mv.toDouble() / 1000.0;
-    if (rate.isValid()) m["sampleKHz"] = rate.toDouble() / 1000.0;
-    if (temp.isValid()) m["tempC"] = qint16(quint16(temp.toULongLong() & 0xFFFF)) / 100.0;
-    m["usbRingOver"] = stat(STAT_USB_RING_OVERRUNS);
-    m["spdifOver"] = stat(STAT_SPDIF_OVERRUNS);
-    m["spdifUnder"] = stat(STAT_SPDIF_UNDERRUNS);
-    m["pdmRingOver"] = stat(STAT_PDM_RING_OVERRUNS);
-    m["pdmRingUnder"] = stat(STAT_PDM_RING_UNDERRUNS);
-    m["pdmDmaOver"] = stat(STAT_PDM_DMA_OVERRUNS);
-    m["pdmDmaUnder"] = stat(STAT_PDM_DMA_UNDERRUNS);
+    // Each telemetry struct read once, so the per-output starvation counts
+    // and their total are one snapshot
+    StatsSnapshot st {};
+    const bool haveStats = dspi_fetch_stats(m_core, &st);
+    if (haveStats && st.has_system) {
+        m["clockMHz"] = st.clock_hz / 1e6;
+        m["coreVolts"] = st.core_mv / 1000.0;
+        m["sampleKHz"] = st.sample_rate / 1000.0;
+        m["tempC"] = st.temperature_centi / 100.0;
+    }
+    m["usbRingOver"] = haveStats && st.has_usb ? QVariant(qulonglong(st.usb_ring_overruns)) : QVariant();
+    m["spdifOver"] = haveStats ? QVariant(0ull) : QVariant();     // no longer counted by the firmware
+    m["spdifUnder"] = haveStats && st.has_spdif_tx ? QVariant(qulonglong(st.spdif_underruns)) : QVariant();
 
     // S/PDIF DMA starvation: the delta since the last poll, and when
-    uint32_t total = 0;
-    if (dspi_fetch_stat(m_core, STAT_STARVATION_TOTAL, &total)) {
+    if (haveStats && st.has_spdif_tx) {
+        const uint32_t total = st.starvation_total;
         quint32 delta = 0;
         if (m_haveStarvation) delta = total >= m_starvationTotal ? total - m_starvationTotal : total;   // reset counts as new
         m_starvationTotal = total;
@@ -138,10 +135,7 @@ void StatsController::pollSlow() {
             m_lastEvent = QDateTime::currentMSecsSinceEpoch();
         }
         QVariantList per;
-        for (int i = 0; i < 4; i++) {
-            uint32_t v = 0;
-            per.append(total > 0 && dspi_fetch_stat(m_core, STAT_STARVATION_FIRST + i, &v) ? qulonglong(v) : 0ull);
-        }
+        for (int i = 0; i < 4; i++) per.append(qulonglong(st.starvation[i]));
         m["starvationTotal"] = qulonglong(total);
         m["starvationDelta"] = qulonglong(delta);
         m["starvationPer"] = per;

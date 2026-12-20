@@ -6,7 +6,7 @@ import DSPi 1.0
 import "components"
 
 // System Statistics, after the macOS Console: device and system figures,
-// audio output and PDM over/underrun counters, S/PDIF DMA starvation, live
+// audio output over/underrun counters, S/PDIF DMA starvation, live
 // buffer fill levels with a 15 s trace, and (when they apply) the S/PDIF
 // input, LG Sound Sync, ADAT output and I2S slave clock. Polled only while
 // the window is open: counters every 2 s, buffers every 60 ms.
@@ -246,7 +246,7 @@ AppWindow {
                     InfoRow { title: "Temperature"; value: win.live && win.info.tempC !== undefined ? win.info.tempC.toFixed(1) + " °C" : win.dash }
                     InfoRow { title: "Core 0 Load"; value: bridge.connected ? bridge.cpu0 + " %" : win.dash; valueColor: bridge.cpu0 > 80 ? win.orange : Qt.rgba(1, 1, 1, 0.9) }
                     InfoRow { title: "Core 1 Load"; value: bridge.connected ? bridge.cpu1 + " %" : win.dash; valueColor: bridge.cpu1 > 80 ? win.orange : Qt.rgba(1, 1, 1, 0.9) }
-                    InfoRow { title: "Core 1 Mode"; value: !bridge.connected ? win.dash : ["Idle", "PDM", "EQ Worker"][bridge.core1Mode] || "Unknown" }
+                    InfoRow { title: "Core 1 Mode"; value: !bridge.connected ? win.dash : bridge.core1Mode === 0 ? "Idle" : bridge.core1Mode === 2 ? "EQ Worker" : "Unknown" }
                 }
                 Item { width: 1; height: 8 }
                 SectionLabel { text: "AUDIO OUTPUT" }
@@ -254,13 +254,6 @@ AppWindow {
                     width: parent.inner
                     CounterRow { title: "USB Ring"; subtitle: "ISR → Main Loop"; over: win.info.usbRingOver; hasUnder: false }
                     CounterRow { title: "Buffer Pool"; subtitle: "USB → DMA"; over: win.info.spdifOver; under: win.info.spdifUnder }
-                }
-                Item { width: 1; height: 8 }
-                SectionLabel { text: "PDM (SUBWOOFER)" }
-                Column {
-                    width: parent.inner
-                    CounterRow { title: "Ring Buffer"; subtitle: "Core 0 → Core 1"; over: win.info.pdmRingOver; under: win.info.pdmRingUnder }
-                    CounterRow { title: "DMA Buffer"; subtitle: "Core 1 → PIO"; over: win.info.pdmDmaOver; under: win.info.pdmDmaUnder }
                 }
             }
 
@@ -335,7 +328,7 @@ AppWindow {
                 Row {
                     spacing: 14
                     Repeater {
-                        model: [{ t: "Audio Streaming", on: win.buf.streaming === true }, { t: "PDM Active", on: win.buf.pdmActive === true }]
+                        model: [{ t: "Audio Streaming", on: win.buf.streaming === true }]
                         Row {
                             spacing: 5
                             Rectangle { width: 6; height: 6; radius: 3; color: modelData.on ? win.green : win.grey; anchors.verticalCenter: parent.verticalCenter }
@@ -351,29 +344,12 @@ AppWindow {
                     Repeater {
                         model: win.buf.numSpdif || 0
                         BufferRow {
-                            title: "Out " + (index * 2 + 1) + "/" + (index * 2 + 2) + " (" + (win.outputTypes[index] === 1 ? "I2S" : "S/PDIF") + ")"
+                            title: "Out " + (index * 2 + 1) + "/" + (index * 2 + 2) + " (" + (win.outputTypes[index] === 1 ? "I2S" : win.outputTypes[index] === 2 ? "PWM" : "S/PDIF") + ")"
                             tint: bridge.channelColor(2 + index * 2)
                             series: index
                             levels: (win.buf.spdif || [])[index] || ({})
                             kind: 0
                         }
-                    }
-                    BufferRow {
-                        visible: win.buf.pdmActive === true
-                        title: "PDM DMA"
-                        tint: bridge.channelColor(bridge.numOutputChannels + 1)
-                        series: 4
-                        levels: win.buf.pdmDma || ({})
-                        kind: 1
-                    }
-                    BufferRow {
-                        visible: win.buf.pdmActive === true
-                        title: "PDM Ring"
-                        tint: bridge.channelColor(bridge.numOutputChannels + 1)
-                        hollow: true
-                        series: 5
-                        levels: win.buf.pdmRing || ({})
-                        kind: 2
                     }
                 }
             }

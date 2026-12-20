@@ -48,6 +48,82 @@ fn same_filter(a: &FilterParams, b: &FilterParams) -> bool {
         && a.gain == b.gain && qp(a) == qp(b)
 }
 
+const UPMIX_GEN_NAMES: [&str; 7] = ["Front A", "Front B", "Centre", "Side A", "Side B", "Back A", "Back B"];
+
+fn upmix_counts_text(m: u8) -> String {
+    let s: Vec<String> = (0..4).filter(|k| m & (1 << k) != 0).map(|k| format!("{}", 2 * (k + 1))).collect();
+    if s.is_empty() { "none".into() } else { s.join("/") + " ch" }
+}
+
+fn upmix_profile_changes(o: &crate::upmix::UpmixProfile, n: &crate::upmix::UpmixProfile) -> Vec<String> {
+    let mut out = Vec::new();
+    if o == n {
+        return out;
+    }
+    let name = |names: &[&str], v: f32| names.get(v as usize).map_or(format!("{}", v as i32), |s| s.to_string());
+    let centre = ["Sinner", "Logician", "Off"];
+    let surround = ["Off", "Sinner", "Logician"];
+    let (ob, nb) = (&o.base, &n.base);
+    if ob[0] != nb[0] {
+        out.push(if nb[0] != 0.0 { "enabled".into() } else { "disabled".into() });
+    }
+    if ob[1] != nb[1] {
+        out.push(format!("centre mode {} → {}", name(&centre, ob[1]), name(&centre, nb[1])));
+    }
+    if ob[2] != nb[2] {
+        out.push(format!("surround mode {} → {}", name(&surround, ob[2]), name(&surround, nb[2])));
+    }
+    let floats: [(&str, f32, f32, &str); 12] = [
+        ("centre strength", ob[3], nb[3], "%"), ("centre width", ob[4], nb[4], "%"),
+        ("correlation threshold", ob[5], nb[5], "%"), ("centre attack", ob[6], nb[6], " ms"),
+        ("centre release", ob[7], nb[7], " ms"), ("detector HPF", ob[8], nb[8], " Hz"),
+        ("surround delay", ob[9], nb[9], " ms"), ("surround HPF", ob[10], nb[10], " Hz"),
+        ("surround LPF", ob[11], nb[11], " Hz"), ("decorrelation", ob[12], nb[12], "%"),
+        ("centre presence", ob[13], nb[13], " dB"), ("back offset", o.back_offset_ms, n.back_offset_ms, " ms"),
+    ];
+    for (label, a, b, unit) in floats {
+        if a != b {
+            out.push(format!("{label} {}{unit} → {}{unit}", val(a), val(b)));
+        }
+    }
+    if o.src_a != n.src_a || o.src_b != n.src_b {
+        out.push(format!("sources {}/{} → {}/{}", o.src_a + 1, o.src_b + 1, n.src_a + 1, n.src_b + 1));
+    }
+    if o.active_counts != n.active_counts {
+        out.push(format!("input counts {} → {}", upmix_counts_text(o.active_counts), upmix_counts_text(n.active_counts)));
+    }
+    for g in 0..UPMIX_GEN_NAMES.len() {
+        if o.routes[g] != n.routes[g] {
+            out.push(format!("{} routing changed", UPMIX_GEN_NAMES[g]));
+        }
+    }
+    out
+}
+
+fn spatial_changes(o: &DspState, n: &DspState) -> Vec<String> {
+    let mut out = Vec::new();
+    let modes = ["Width", "Crosstalk Cancellation"];
+    let mode = |m: u8| modes[(m as usize).min(1)];
+    if o.spatial_enabled != n.spatial_enabled {
+        out.push(format!("Stereo Spatializer: {}", on(n.spatial_enabled)));
+    }
+    if o.spatial_mode != n.spatial_mode {
+        out.push(format!("Spatializer mode: {} → {}", mode(o.spatial_mode), mode(n.spatial_mode)));
+    }
+    if o.spatial_pair_mask != n.spatial_pair_mask {
+        out.push("Spatializer output pairs changed".into());
+    }
+    let labels = [("width", "%"), ("bass width", "%"), ("shelf", " Hz"), ("speaker span", "°"), ("attenuation", " dB"),
+                  ("mid amount", "%"), ("trim", " dB")];
+    for (k, (label, unit)) in labels.iter().enumerate() {
+        let (a, b) = (o.spatial[k], n.spatial[k]);
+        if a != b {
+            out.push(format!("Spatializer {label}: {}{unit} → {}{unit}", val(a), val(b)));
+        }
+    }
+    out
+}
+
 /// What differs between the baseline `o` and the live state `n`, worded as
 /// the macOS Console words it.
 pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
@@ -192,27 +268,15 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
         }
     }
 
-    // Stereo upmixer
-    let up = |i: u8| (o.upmix[i as usize], n.upmix[i as usize]);
-    let (a, b) = up(UPMIX_PARAM_ENABLED);
-    if a != b { c.push(format!("Stereo Upmixer: {}", on(b != 0.0))); }
-    let centre = |v: f32| match v as i32 { 0 => "Sinner", 1 => "Logician", _ => "Off" };
-    let surround = |v: f32| match v as i32 { 1 => "Sinner", 2 => "Logician", _ => "Off" };
-    let (a, b) = up(UPMIX_PARAM_CENTER_MODE);
-    if a != b { c.push(format!("Centre mode: {} → {}", centre(a), centre(b))); }
-    let (a, b) = up(UPMIX_PARAM_SURROUND_MODE);
-    if a != b { c.push(format!("Surround mode: {} → {}", surround(a), surround(b))); }
-    for (name, i, unit) in [
-        ("Centre strength", UPMIX_PARAM_STRENGTH, "%"), ("Centre width", UPMIX_PARAM_WIDTH, "%"),
-        ("Correlation threshold", UPMIX_PARAM_THRESHOLD, "%"), ("Centre attack", UPMIX_PARAM_ATTACK, " ms"),
-        ("Centre release", UPMIX_PARAM_RELEASE, " ms"), ("Detector HPF", UPMIX_PARAM_DETECTOR_HPF, " Hz"),
-        ("Surround delay", UPMIX_PARAM_SURROUND_DELAY, " ms"), ("Surround HPF", UPMIX_PARAM_SURROUND_HPF, " Hz"),
-        ("Surround LPF", UPMIX_PARAM_SURROUND_LPF, " Hz"), ("Decorrelation", UPMIX_PARAM_DECORRELATION, "%"),
-        ("Centre presence", UPMIX_PARAM_PRESENCE, " dB"),
-    ] {
-        let (a, b) = up(i);
-        if a != b { c.push(format!("{name}: {}{unit} → {}{unit}", val(a), val(b))); }
+    // Stereo upmixer, both profiles; then the spatializer (macOS
+    // `upmixProfileChanges`, `spatialChanges`)
+    let (po, pn) = (crate::upmix::profiles(o), crate::upmix::profiles(n));
+    for p in 0..po.len() {
+        for d in upmix_profile_changes(&po[p], &pn[p]) {
+            c.push(format!("Upmixer profile {}: {d}", p + 1));
+        }
     }
+    c.extend(spatial_changes(o, n));
 
     // Volume leveller
     if o.leveller_enabled != n.leveller_enabled { c.push(format!("Volume Leveller: {}", on(n.leveller_enabled))); }
@@ -292,10 +356,21 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
 
     // Hardware configuration, when it travels with the preset
     if n.output_config_mode == 1 {
-        let pins = (0..MAX_PHYSICAL_OUTPUTS).filter(|&i| o.output_pins[i] != n.output_pins[i]).count();
+        let pins = (0..MAX_PHYSICAL_OUTPUTS)
+            .filter(|&i| o.output_pins[i] != n.output_pins[i] || o.output_pins_r[i] != n.output_pins_r[i])
+            .count();
         if pins > 0 { c.push(format!("{pins} pin assignment{} changed", if pins == 1 { "" } else { "s" })); }
         let types = (0..4).filter(|&i| o.output_types[i] != n.output_types[i]).count();
         if types > 0 { c.push(format!("{types} output type{} changed", if types == 1 { "" } else { "s" })); }
+        let levels = (0..MAX_PHYSICAL_OUTPUTS).filter(|&i| o.pwm_levels[i] != n.pwm_levels[i]).count();
+        if levels > 0 { c.push(format!("{levels} PWM quality level{} changed", if levels == 1 { "" } else { "s" })); }
+        if o.input_enable_mask & INPUT_ENABLE_I2S != n.input_enable_mask & INPUT_ENABLE_I2S {
+            c.push(format!("I2S input: {}", on(n.input_enable_mask & INPUT_ENABLE_I2S != 0)));
+        }
+        if o.input_enable_mask & INPUT_ENABLE_SPDIF != n.input_enable_mask & INPUT_ENABLE_SPDIF {
+            c.push(format!("S/PDIF inputs: {}", on(n.input_enable_mask & INPUT_ENABLE_SPDIF != 0)));
+        }
+        if o.decode_config_p1 != n.decode_config_p1 { c.push("AC-3 / DTS decode settings changed".into()); }
         if o.i2s_bck_pin != n.i2s_bck_pin { c.push(format!("BCK pin: GPIO {} → GPIO {}", o.i2s_bck_pin, n.i2s_bck_pin)); }
         if o.mck_enabled != n.mck_enabled { c.push(format!("MCK: {}", on(n.mck_enabled))); }
         if o.mck_pin != n.mck_pin { c.push(format!("MCK pin: GPIO {} → GPIO {}", o.mck_pin, n.mck_pin)); }
@@ -401,5 +476,41 @@ mod tests {
         let lines = diff(&a, &b);
         assert!(lines.iter().any(|l| l.starts_with("Master Volume")));
         assert!(lines.iter().any(|l| l == "1 pin assignment changed"));
+    }
+
+    /// The 1.1.7 layout: 8 inputs and 8 outputs (RP2350), both upmix
+    /// profiles and the spatializer, field by field as on macOS.
+    #[test]
+    fn diff_covers_eight_in_eight_out_and_the_new_sections() {
+        let mut a = DspState::default();
+        decode_bulk(include_bytes!("testdata/v38_rp2350.bin"), &mut a).unwrap();
+        a.channel_names = [[0; CHANNEL_NAME_LEN]; MAX_CHANNELS];
+        assert_eq!((a.num_input_channels, a.num_output_channels), (8, 8));
+        let mut b = a.clone();
+        assert!(diff(&a, &b).is_empty());
+        b.input_preamp_db[7] = -2.0;
+        b.filters[7][0].gain = 3.0;
+        b.filters[15][9].freq = 5000.0;
+        b.output_muted[7] = true;
+        b.matrix_routing[7][7] = !a.matrix_routing[7][7];
+        let mut p = crate::upmix::profiles(&b);
+        p[1].src_a = 4;
+        p[1].routes[6].out_mask ^= 0x80;
+        p[0].back_offset_ms = 5.0;
+        crate::upmix::set_profiles(&mut b, &p);
+        b.spatial_mode = 1;
+        b.spatial[3] = 20.0;
+        let lines = diff(&a, &b);
+        eprintln!("{lines:#?}");
+        let has = |s: &str| lines.iter().any(|l| l == s);
+        assert!(has("Preamp SR: 0.0 dB → -2.0 dB") || lines.iter().any(|l| l.starts_with("Preamp") && l.ends_with("-2.0 dB")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Input 8")), "{lines:?}");
+        assert!(has("1 band changed on Output 8"), "{lines:?}");
+        assert!(has("Output 8 muted"), "{lines:?}");
+        assert!(has("Upmixer profile 2: sources 3/4 → 5/4"), "{lines:?}");
+        assert!(has("Upmixer profile 2: Back B routing changed"), "{lines:?}");
+        assert!(has(&format!("Upmixer profile 1: back offset {} ms → 5 ms", val(a.upmix_v2[4..8].try_into().map(f32::from_le_bytes).unwrap()))), "{lines:?}");
+        assert!(has("Spatializer mode: Width → Crosstalk Cancellation"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Spatializer speaker span: ") && l.ends_with("→ 20°")), "{lines:?}");
     }
 }

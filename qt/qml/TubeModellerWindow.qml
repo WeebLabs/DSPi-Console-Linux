@@ -694,13 +694,11 @@ AppWindow {
         parent: Overlay.overlay
         items: [
             { key: "all", text: "All Outputs" },
-            { key: "nosub", text: "Exclude Sub" },
             { key: "none", text: "None" }
         ]
         onTriggered: {
             var all = (1 << win.numOut) - 1
             if (key === "all") bridge.setTubeParam(win.pMask, all)
-            else if (key === "nosub") bridge.setTubeParam(win.pMask, all & ~(1 << (win.numOut - 1)))
             else if (key === "none") bridge.setTubeParam(win.pMask, 0)
         }
     }

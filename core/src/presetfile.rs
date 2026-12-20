@@ -7,29 +7,60 @@
 //! older builds load.
 //!
 //! Channels carry the Windows Console's channel id and, additively, the
-//! input / output index; the index wins when present.
+//! input / output index; the index wins when present. Firmware 1.1.7 has no
+//! PDM sub output: a 1.1.6 document's PDM channel (output 9, id 10 on
+//! RP2350) and its crosspoints name an output this device doesn't have and
+//! are reported as missing, as the macOS Console does.
 //!
-//! Import builds the new state and writes it in one bulk SET. Volumes and the
-//! hardware I/O are applied only when the user asks; the I/O fields that
-//! changed are also sent one by one, since the firmware's bulk SET leaves
-//! pins and limiters alone when the output config is device-global.
+//! Import follows the macOS Console (`PresetDocumentTransfer`): the audio
+//! processing goes in one bulk SET that leaves the device's I/O, input source,
+//! limiters and decode settings as they are; volumes and the hardware I/O are
+//! applied only when the user asks, the I/O through `pinio::PinIoApply` and
+//! single SETs. What could not be applied is reported, in the macOS wording.
 
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::commands::round_master_volume;
+use crate::pinio::{input_source_title, PinIoConfig, ADAT_INPUT_PIN_UNSET};
 use crate::protocol::*;
 use crate::state::DspState;
 use crate::types::*;
-use crate::usb::Result;
+use crate::transport::Result;
+use crate::upmix::{migrated_routes, profiles, set_profiles, MigrationCrosspoint, UpmixProfile};
 use crate::DspiCore;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
-/// Windows Console channel ids: inputs 0-1 and 11-16, outputs from 2, and
-/// the RP2350 PDM output at 10.
+/// Windows Console channel ids: inputs 0-1 and 11-16, outputs from 2.
 const EXTRA_INPUT_BASE: i64 = 11;
 const OUTPUT_BASE: i64 = 2;
-const PDM_ID_RP2350: i64 = 10;
+/// Spatializer defaults (firmware `spatial.h`), for a block missing a field.
+const SPATIAL_DEFAULTS: [f32; SPATIAL_PARAM_COUNT] = [125.0, 150.0, 700.0, 10.0, 3.0, 100.0, 0.0];
+const SPATIAL_KEYS: [&str; SPATIAL_PARAM_COUNT] =
+    ["widthPct", "bassWidthPct", "shelfHz", "spanDeg", "attenDb", "midPct", "trimDb"];
+/// The ranges the firmware clamps the spatializer to (macOS `SPATIAL_*_RANGE`).
+const SPATIAL_RANGES: [(f32, f32); SPATIAL_PARAM_COUNT] =
+    [(0.0, 200.0), (0.0, 200.0), (100.0, 1500.0), (5.0, 30.0), (2.5, 20.0), (0.0, 100.0), (-12.0, 0.0)];
+
+/// Document defaults for an `io` block missing a field (macOS `IoBlock`).
+const OUTPUT_PIN_DEFAULTS: [u8; 4] = [6, 7, 8, 9];
+const SPDIF_RX_PIN_DEFAULTS: [u8; 4] = [5, 20, 21, 22];
+const I2S_RX_PIN_DEFAULTS: [u8; 4] = [1, 2, 3, 4];
+const ADAT_PIN_DEFAULT: u8 = 12;
+const DAC_HW_MUTE_PIN_NONE: u8 = 0xFF;
+const MASTER_VOLUME_MODE_WITH_PRESET: u8 = 1;
+/// This Console has no Bluetooth (radio) support, so a Bluetooth source is
+/// never selectable here.
+const BLUETOOTH_SKIP: &str = "Input source Bluetooth (this device has no Bluetooth input)";
+
+/// The S/PDIF block count for a 1.1.6 document's optional-input mask (bit 0
+/// = input 2): the highest input it enables, so a sparse mask (only input 3)
+/// is count 3 and no input is renumbered (macOS `resolvedSpdifCount`).
+fn spdif_count_from_mask(mask: u8) -> u8 {
+    let mask = mask & 0x07;
+    if mask == 0 { 1 } else { 1 + (8 - mask.leading_zeros() as u8) }
+}
 
 fn platform_name(id: u8) -> &'static str {
     if id == 1 { "RP2350" } else { "RP2040" }
@@ -39,8 +70,8 @@ fn id_for_input(i: usize) -> i64 {
     if i < 2 { i as i64 } else { EXTRA_INPUT_BASE + (i as i64 - 2) }
 }
 
-fn id_for_output(o: usize, outputs: usize, rp2350: bool) -> i64 {
-    if rp2350 && o + 1 == outputs { PDM_ID_RP2350 } else { OUTPUT_BASE + o as i64 }
+fn id_for_output(o: usize) -> i64 {
+    OUTPUT_BASE + o as i64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,15 +80,12 @@ enum ChannelRef {
     Output(usize),
 }
 
-fn ref_for_id(id: i64, outputs: usize, rp2350: bool) -> Option<ChannelRef> {
+fn ref_for_id(id: i64, outputs: usize) -> Option<ChannelRef> {
     if (0..2).contains(&id) {
         return Some(ChannelRef::Input(id as usize));
     }
     if (EXTRA_INPUT_BASE..EXTRA_INPUT_BASE + (MAX_INPUTS as i64 - 2)).contains(&id) {
         return Some(ChannelRef::Input(2 + (id - EXTRA_INPUT_BASE) as usize));
-    }
-    if rp2350 && id == PDM_ID_RP2350 {
-        return Some(ChannelRef::Output(outputs - 1));
     }
     let o = id - OUTPUT_BASE;
     (o >= 0 && (o as usize) < outputs).then_some(ChannelRef::Output(o as usize))
@@ -165,7 +193,7 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
     for o in 0..n_out {
         let w = n_in + o;
         channels.push(json!({
-            "channelId": id_for_output(o, n_out, rp2350), "name": name_of(&s.channel_names[w]), "isOutput": true,
+            "channelId": id_for_output(o), "name": name_of(&s.channel_names[w]), "isOutput": true,
             "eqChannel": w, "outputIndex": o,
             "delayMs": s.channel_delays[w], "gainDb": s.output_gain_db[o], "muted": s.output_muted[o],
             "enabled": s.output_enabled[o], "outputDelayMs": s.output_delay_ms[o],
@@ -176,14 +204,13 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         }));
     }
     let mut matrix = Vec::new();
-    for i in 0..n_in.min(MAX_INPUTS) {
+    for i in 0..MAX_INPUTS {
         for o in 0..n_out {
             matrix.push(json!({ "input": i, "output": o, "enabled": s.matrix_routing[i][o],
                                 "invert": s.matrix_invert[i][o], "gainDb": s.matrix_gain[i][o] }));
         }
     }
 
-    let u = &s.upmix;
     let sh = &s.subharm;
     let t = &s.tube;
     let mut doc = Map::new();
@@ -218,13 +245,12 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         "driveDb": s.psybass_drive_db, "characterPct": s.psybass_character_pct,
         "originalDb": s.psybass_original_db, "outputMask": s.psybass_output_mask,
     }));
+    // Both profiles: profile 0 in the block, profile 1 in additionalProfiles
     doc.insert("upmix".into(), if rp2350 {
-        json!({
-            "enabled": u[0] != 0.0, "centerMode": u[1] as i64, "surroundMode": u[2] as i64,
-            "strengthPct": u[3], "centerWidthPct": u[4], "thresholdPct": u[5], "attackMs": u[6],
-            "releaseMs": u[7], "detectorHpfHz": u[8], "surroundDelayMs": u[9], "surroundHpfHz": u[10],
-            "surroundLpfHz": u[11], "decorrPct": u[12], "presenceDb": u[13],
-        })
+        let p = profiles(s);
+        let mut b = p[0].to_json();
+        b["additionalProfiles"] = json!([p[1].to_json()]);
+        b
     } else {
         Value::Null
     });
@@ -238,19 +264,41 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         "biasPct": t[4], "asymDb": t[5], "hardnessPct": t[6], "sagPct": t[7], "rectifier": t[8] as i64,
         "xfmrEnabled": t[9] != 0.0, "xfmrDamping": t[10], "xfmrResHz": t[11], "mixPct": t[12], "trimDb": t[13],
     }));
+    doc.insert("spatial".into(), json!({
+        "enabled": s.spatial_enabled, "mode": s.spatial_mode, "pairMask": s.spatial_pair_mask,
+        "widthPct": s.spatial[0], "bassWidthPct": s.spatial[1], "shelfHz": s.spatial[2], "spanDeg": s.spatial[3],
+        "attenDb": s.spatial[4], "midPct": s.spatial[5], "trimDb": s.spatial[6],
+    }));
+    // Stored plus one on the device; 0 is the firmware default
+    let dp1 = |k: usize, def: u8| if s.decode_config_p1[k] == 0 { def } else { s.decode_config_p1[k] - 1 };
+    doc.insert("decode".into(), json!({
+        "enabled": dp1(0, 1) != 0, "drcMode": dp1(1, 1), "dialnormMode": dp1(2, 1),
+    }));
     doc.insert("channels".into(), Value::Array(channels));
     doc.insert("matrix".into(), Value::Array(matrix));
     let rate_hz = [44_100u32, 48_000, 96_000][(s.i2s_input_rate as usize).min(2)];
+    let slots = (s.num_pin_outputs as usize).clamp(1, MAX_PHYSICAL_OUTPUTS);
     let mut io = json!({
-        "outputPins": s.output_pins[..(s.num_pin_outputs as usize).clamp(1, MAX_PHYSICAL_OUTPUTS)].to_vec(),
+        "outputPins": s.output_pins[..slots].to_vec(),
         "outputSlotTypes": s.output_types.to_vec(),
+        "outputPinsR": s.output_pins_r[..slots].to_vec(),
+        "pwmLevels": s.pwm_levels[..slots].to_vec(),
         "i2sBckPin": s.i2s_bck_pin, "mckEnabled": s.mck_enabled, "mckPin": s.mck_pin,
         "mckMultiplier": if s.mck_multiplier == 1 { 256 } else { 128 },
         "i2sClockMode": s.i2s_clock_mode, "i2sClockPinMode": s.i2s_clock_pin_mode, "i2sBckPinSlave": s.i2s_bck_pin_slave,
         "spdifRxPins": s.spdif_rx_pins[..3].to_vec(), "spdifRxPin4": s.spdif_rx_pins[3],
-        "spdifEnabledExt": (s.spdif_inputs_enabled >> 1) & 0x07,
+        // The old per-input mask, for readers that predate the block: inputs
+        // 2..count while the block is on
+        "spdifEnabledExt": if s.input_enable_mask & INPUT_ENABLE_SPDIF != 0 {
+            (((1u16 << s.spdif_rx_count.clamp(1, 4)) - 1) >> 1) as u8 & 0x07
+        } else {
+            0
+        },
+        "spdifInputEnabled": s.input_enable_mask & INPUT_ENABLE_SPDIF != 0,
+        "spdifInputCount": s.spdif_rx_count.clamp(1, 4),
         "i2sRxPins": s.i2s_rx_pins.to_vec(), "i2sInputChannels": s.i2s_input_channels,
         "i2sInputRateHz": rate_hz,
+        "i2sInputEnabled": s.input_enable_mask & INPUT_ENABLE_I2S != 0,
         "adatEnabled": s.adat_out_enabled, "adatPin": s.adat_out_pin,
         "adatInputEnabled": s.adat_input_enabled, "adatInputPin": s.adat_input_pin,
         "adatInputClockMode": s.adat_input_clock_mode, "dacHwMute": Value::Null,
@@ -309,6 +357,18 @@ pub struct ImportReport {
 }
 
 impl DspiCore {
+    /// Apply a document, in the macOS Console's order (`PresetDocumentApply`):
+    /// the audio processing, the volumes, then with Hardware I/O the pins
+    /// (through `PinIoApply`, which also selects the input source), the
+    /// limiters and the decode settings.
+    ///
+    /// The audio part goes in one bulk SET built from the device's own I/O,
+    /// source, limiters, decode and (unless the file sets it) master volume, so
+    /// the bulk changes none of those in either output-config mode: the firmware
+    /// applies the pins from a bulk SET only in WITH_PRESET mode, applies output
+    /// types and master volume whatever the mode, and switches on the block of
+    /// the source the bulk names. Those go through their own pin-checked SETs
+    /// once the bulk has landed.
     pub fn import_preset(&mut self, v: &Value, options: u32) -> Result<ImportReport> {
         let old = self.state.clone();
         let mut ns = self.state.clone();
@@ -316,13 +376,14 @@ impl DspiCore {
         let n_in = ns.num_input_channels as usize;
         let n_out = ns.num_output_channels as usize;
         let max_delay = self.max_delay_ms();
+        let hardware = options & IMPORT_HARDWARE != 0;
         let mut missing: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
-        let mut skip = |s: String| {
-            if !skipped.contains(&s) {
-                skipped.push(s);
+        fn skip(list: &mut Vec<String>, s: String) {
+            if !list.contains(&s) {
+                list.push(s);
             }
-        };
+        }
 
         // Global
         let g = v.get("global").cloned().unwrap_or(Value::Null);
@@ -334,10 +395,17 @@ impl DspiCore {
             ns.preamp_db = ns.input_preamp_db[0];
         }
         ns.bypass = flag(&g, "bypass", ns.bypass);
-        ns.input_source = int(&g, "inputSource", ns.input_source as i64).clamp(0, 6) as u8;
+        // 0..7 (7 = Bluetooth); anything else is the device's to refuse
+        let doc_source = int(&g, "inputSource", INPUT_SOURCE_USB as i64).clamp(0, 255) as u8;
         ns.lg_sound_sync_enabled = flag(&g, "lgSoundSyncEnabled", ns.lg_sound_sync_enabled);
         if options & IMPORT_VOLUMES != 0 {
-            ns.master_volume_db = f(&g, "masterVolumeDb", ns.master_volume_db).clamp(-128.0, 0.0);
+            // Master volume is per preset only when the device says so; in
+            // independent mode it is device-global and saved on its own.
+            if old.master_volume_mode == MASTER_VOLUME_MODE_WITH_PRESET {
+                ns.master_volume_db = round_master_volume(f(&g, "masterVolumeDb", ns.master_volume_db).clamp(-128.0, 0.0));
+            } else {
+                skip(&mut skipped, "Master volume (device is in independent master-volume mode)".into());
+            }
             ns.user_volume_db = f(&g, "userVolumeDb", ns.user_volume_db).clamp(-128.0, 0.0);
         }
         let links = g.get("inputPairLinked").and_then(Value::as_array).map(|a| {
@@ -380,17 +448,27 @@ impl DspiCore {
         }
         if let Some(b) = block(v, "upmix") {
             if rp2350 {
-                let u = &mut ns.upmix;
-                u[0] = flag(b, "enabled", false) as u8 as f32;
-                u[1] = int(b, "centerMode", u[1] as i64) as f32;
-                u[2] = int(b, "surroundMode", u[2] as i64) as f32;
-                for (k, key) in [(3, "strengthPct"), (4, "centerWidthPct"), (5, "thresholdPct"), (6, "attackMs"),
-                                 (7, "releaseMs"), (8, "detectorHpfHz"), (9, "surroundDelayMs"), (10, "surroundHpfHz"),
-                                 (11, "surroundLpfHz"), (12, "decorrPct"), (13, "presenceDb")] {
-                    u[k] = f(b, key, u[k]);
+                let mut p0 = UpmixProfile::from_json(b);
+                if UpmixProfile::is_v1(b) {
+                    // A v1 device routed through matrix rows 0-4; derive the
+                    // routes from the document's matrix as the firmware does
+                    // for an old preset slot (v2 spec §8.1)
+                    let m: Vec<MigrationCrosspoint> = v.get("matrix").and_then(Value::as_array).into_iter().flatten()
+                        .map(|x| MigrationCrosspoint {
+                            input: int(x, "input", -1).max(-1) as usize,
+                            output: int(x, "output", -1).max(-1) as usize,
+                            enabled: flag(x, "enabled", false),
+                            gain_db: f(x, "gainDb", 0.0),
+                            invert: flag(x, "invert", false),
+                        })
+                        .collect();
+                    p0.routes = migrated_routes(&m, n_out);
                 }
-            } else if flag(b, "enabled", false) {
-                skip("the stereo upmixer (not on RP2040)".into());
+                let p1 = b.get("additionalProfiles").and_then(Value::as_array).and_then(|a| a.first())
+                    .map(UpmixProfile::from_json).unwrap_or_default();
+                set_profiles(&mut ns, &[p0, p1]);
+            } else {
+                skip(&mut skipped, "Stereo upmixer (not supported by this device)".into());
             }
         }
         if let Some(b) = block(v, "subharm") {
@@ -416,16 +494,29 @@ impl DspiCore {
                 t[k] = f(b, key, t[k]);
             }
         }
+        if let Some(b) = block(v, "spatial") {
+            // Clamped as the firmware clamps; an unknown mode loads as width
+            // with the stage off (macOS `SpatialBlock.config`)
+            let mode = int(b, "mode", 0);
+            let known = mode == 0 || mode == 1;
+            ns.spatial_enabled = flag(b, "enabled", false) && known;
+            ns.spatial_mode = if known { mode as u8 } else { 0 };
+            ns.spatial_pair_mask = int(b, "pairMask", 0x01) as u8;
+            for (k, key) in SPATIAL_KEYS.iter().enumerate() {
+                let (lo, hi) = SPATIAL_RANGES[k];
+                ns.spatial[k] = f(b, key, SPATIAL_DEFAULTS[k]).clamp(lo, hi);
+            }
+        }
 
         // Channels
         let (mut n_channels, mut n_bands, mut n_xover) = (0, 0, 0);
-        let hardware = options & IMPORT_HARDWARE != 0;
+        let mut limiter_targets: Vec<(usize, bool, f32, f32, u8)> = Vec::new();
         for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
             let is_output = flag(c, "isOutput", false);
             let r = match (is_output, c.get("outputIndex").and_then(Value::as_i64), c.get("inputIndex").and_then(Value::as_i64)) {
                 (true, Some(o), _) => Some(ChannelRef::Output(o.max(0) as usize)),
                 (false, _, Some(i)) => Some(ChannelRef::Input(i.max(0) as usize)),
-                _ => ref_for_id(int(c, "channelId", -1), n_out, rp2350),
+                _ => ref_for_id(int(c, "channelId", -1), n_out),
             };
             let label = text(c, "name").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("channel {}", int(c, "channelId", -1)));
             let w = match r {
@@ -437,26 +528,29 @@ impl DspiCore {
                 }
             };
             n_channels += 1;
-            if let Some(name) = text(c, "name") {
+            // An empty name leaves the channel's own
+            if let Some(name) = text(c, "name").filter(|n| !n.is_empty()) {
                 set_name(&mut ns.channel_names[w], &name);
             }
             ns.channel_delays[w] = f(c, "delayMs", 0.0).clamp(0.0, max_delay);
+            // A channel without bands leaves its EQ alone; one with some
+            // flattens the rest, so it is never a blend of two configurations.
+            // Bands past the bank are dropped.
             let bands = c.get("eq").and_then(Value::as_array).cloned().unwrap_or_default();
-            if bands.len() > BANDS_PER_CHANNEL {
-                skip(format!("EQ bands beyond {BANDS_PER_CHANNEL} per channel"));
-            }
-            for b in 0..BANDS_PER_CHANNEL {
-                let (p, ok) = bands.get(b).map(|x| band_from(x, false)).unwrap_or((FilterParams::default(), true));
-                if !ok {
-                    skip("filter types this firmware doesn't have (set to Off)".into());
+            if !bands.is_empty() {
+                for b in 0..BANDS_PER_CHANNEL {
+                    let (p, ok) = bands.get(b).map(|x| band_from(x, false)).unwrap_or((FilterParams::default(), true));
+                    if !ok {
+                        skip(&mut skipped, "Filter types this firmware doesn't have (set to Off)".into());
+                    }
+                    if p.filter_type == FILTER_LINKWITZ_TRANSFORM && w < n_in {
+                        skip(&mut skipped, "Linkwitz Transforms on inputs (set to Off)".into());
+                        ns.filters[w][b] = FilterParams::default();
+                        continue;
+                    }
+                    n_bands += 1;
+                    ns.filters[w][b] = p;
                 }
-                if p.filter_type == FILTER_LINKWITZ_TRANSFORM && w < n_in {
-                    skip("Linkwitz Transforms on inputs (set to Off)".into());
-                    ns.filters[w][b] = FilterParams::default();
-                    continue;
-                }
-                n_bands += (p.filter_type != FILTER_FLAT) as usize;
-                ns.filters[w][b] = p;
             }
             if let Some(ChannelRef::Output(o)) = r.filter(|_| w >= n_in) {
                 ns.output_gain_db[o] = f(c, "gainDb", 0.0).clamp(-60.0, 12.0);
@@ -466,21 +560,26 @@ impl DspiCore {
                     ns.output_delay_ms[o] = f(c, "outputDelayMs", 0.0).clamp(0.0, max_delay);
                 }
                 let xs = c.get("crossover").and_then(Value::as_array).cloned().unwrap_or_default();
-                for b in 0..MAX_XOVER_BANDS {
-                    let (p, ok) = xs.get(b).map(|x| band_from(x, true)).unwrap_or((FilterParams::default(), true));
-                    if !ok {
-                        skip("crossover types this firmware doesn't have (set to Off)".into());
+                if !xs.is_empty() {
+                    for b in 0..MAX_XOVER_BANDS {
+                        let (p, ok) = xs.get(b).map(|x| band_from(x, true)).unwrap_or((FilterParams::default(), true));
+                        if !ok {
+                            skip(&mut skipped, "Crossover types this firmware doesn't have (set to Off)".into());
+                        }
+                        n_xover += 1;
+                        ns.xover[w][b] = p;
                     }
-                    n_xover += (p.filter_type != FILTER_FLAT) as usize;
-                    ns.xover[w][b] = p;
                 }
-                if hardware {
-                    if let Some(l) = block(c, "limiter") {
-                        ns.limiter_enabled[o] = flag(l, "enabled", false);
-                        ns.limiter_threshold_db[o] = f(l, "thresholdDb", ns.limiter_threshold_db[o]).clamp(-30.0, 0.0);
-                        ns.limiter_release_ms[o] = f(l, "releaseMs", ns.limiter_release_ms[o]).clamp(10.0, 1000.0);
-                        ns.limiter_link_group[o] = int(l, "linkGroup", 0).clamp(0, 4) as u8;
-                    }
+                // Limiters follow the output config, so they go with the
+                // hardware I/O; a channel without one leaves the output's alone
+                if let (true, Some(l)) = (hardware, block(c, "limiter")) {
+                    limiter_targets.push((
+                        o,
+                        flag(l, "enabled", false),
+                        f(l, "thresholdDb", -1.0),
+                        f(l, "releaseMs", 100.0),
+                        int(l, "linkGroup", 0).clamp(0, 4) as u8,
+                    ));
                 }
             }
         }
@@ -489,141 +588,212 @@ impl DspiCore {
         let mut n_points = 0;
         for x in v.get("matrix").and_then(Value::as_array).into_iter().flatten() {
             let (i, o) = (int(x, "input", -1), int(x, "output", -1));
-            if i < 0 || o < 0 || i as usize >= n_in.min(MAX_INPUTS) || o as usize >= n_out {
+            if i < 0 || o < 0 || i as usize >= MAX_INPUTS || o as usize >= n_out {
                 continue;
             }
             let (i, o) = (i as usize, o as usize);
             ns.matrix_routing[i][o] = flag(x, "enabled", false);
             ns.matrix_invert[i][o] = flag(x, "invert", false);
             ns.matrix_gain[i][o] = f(x, "gainDb", 0.0);
-            n_points += ns.matrix_routing[i][o] as usize;
+            n_points += 1;
         }
 
-        // Hardware I/O, when asked for
-        if hardware {
-            if let Some(io) = block(v, "io") {
-                if let Some(pins) = ints(io, "outputPins") {
-                    for (k, p) in pins.iter().enumerate().take(MAX_PHYSICAL_OUTPUTS) {
-                        ns.output_pins[k] = *p as u8;
-                    }
-                }
-                if let Some(types) = ints(io, "outputSlotTypes") {
-                    for (k, t) in types.iter().enumerate().take(4) {
-                        ns.output_types[k] = (*t).clamp(0, 1) as u8;
-                    }
-                }
-                ns.i2s_bck_pin = int(io, "i2sBckPin", ns.i2s_bck_pin as i64) as u8;
-                ns.mck_enabled = flag(io, "mckEnabled", ns.mck_enabled);
-                ns.mck_pin = int(io, "mckPin", ns.mck_pin as i64) as u8;
-                ns.mck_multiplier = (int(io, "mckMultiplier", 128) == 256) as u8;
-                ns.i2s_clock_mode = int(io, "i2sClockMode", ns.i2s_clock_mode as i64).clamp(0, 1) as u8;
-                ns.i2s_clock_pin_mode = int(io, "i2sClockPinMode", ns.i2s_clock_pin_mode as i64).clamp(0, 1) as u8;
-                ns.i2s_bck_pin_slave = int(io, "i2sBckPinSlave", ns.i2s_bck_pin_slave as i64) as u8;
-                if let Some(rx) = ints(io, "spdifRxPins") {
-                    for (k, p) in rx.iter().enumerate().take(3) {
-                        ns.spdif_rx_pins[k] = *p as u8;
-                    }
-                }
-                ns.spdif_rx_pins[3] = int(io, "spdifRxPin4", ns.spdif_rx_pins[3] as i64) as u8;
-                ns.spdif_inputs_enabled = 0x01 | ((int(io, "spdifEnabledExt", 0) as u8 & 0x07) << 1);
-                if let Some(rx) = ints(io, "i2sRxPins") {
-                    for (k, p) in rx.iter().enumerate().take(4) {
-                        ns.i2s_rx_pins[k] = *p as u8;
-                    }
-                }
-                ns.i2s_input_channels = int(io, "i2sInputChannels", ns.i2s_input_channels as i64) as u8;
-                ns.i2s_input_rate = match int(io, "i2sInputRateHz", 48_000) { 44_100 => 0, 96_000 => 2, _ => 1 };
-                if rp2350 {
-                    ns.adat_out_enabled = flag(io, "adatEnabled", ns.adat_out_enabled);
-                    ns.adat_out_pin = int(io, "adatPin", ns.adat_out_pin as i64) as u8;
-                    ns.adat_input_enabled = flag(io, "adatInputEnabled", ns.adat_input_enabled);
-                    ns.adat_input_pin = int(io, "adatInputPin", ns.adat_input_pin as i64) as u8;
-                    ns.adat_input_clock_mode = int(io, "adatInputClockMode", ns.adat_input_clock_mode as i64).clamp(0, 1) as u8;
-                }
-                if let (Some(d), true) = (block(io, "dacHwMute"), ns.dac_mute_supported) {
-                    ns.dac_mute_enabled = flag(d, "enabled", false);
-                    ns.dac_mute_active_low = flag(d, "activeLow", true);
-                    ns.dac_mute_pin = int(d, "pin", ns.dac_mute_pin as i64) as u8;
-                    ns.dac_mute_hold_ms = int(d, "holdMs", 0) as u16;
-                    ns.dac_mute_release_ms = int(d, "releaseMs", 0) as u16;
-                }
-            }
-        }
-
-        // One bulk write of the whole state; the device announces it with
-        // BULK_INVALIDATED, which re-reads everything
+        // The audio in one bulk write; the I/O, source, limiters and decode in
+        // it are the device's own (cloned from `old`), so it changes none of them
         self.state = ns;
         if let Err(e) = self.apply_all_params() {
             self.state = old;
             return Err(e);
         }
+        // The device applies the bulk from its main loop and answers
+        // BULK_LOCKED until then: re-read once it has, so the pin steps start
+        // from what the device holds
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.refresh_params().is_err() {
+            if std::time::Instant::now() >= deadline {
+                skip(&mut skipped, "Hardware IO, input source, limiters and decode settings (the device did not finish applying the audio settings in time)".into());
+                return Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, false));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
-        // The I/O that changed, one setting at a time
+        let multi_spdif = self.state.spdif_rx_count > 1;
+        let generation = self.device_manager.transport().map(|t| t.generation());
+        if !hardware {
+            // Without the hardware IO step the input blocks stay as they are,
+            // and the device refuses a source whose block is off
+            let now = self.state.input_source;
+            if now != doc_source {
+                if self.input_source_selectable(doc_source) {
+                    let st = self.set_input_source_and_wait(doc_source);
+                    if !matches!(st, Ok(PIN_CONFIG_SUCCESS)) {
+                        skip(&mut skipped, format!("Input source {} (refused by the device)", input_source_title(doc_source, multi_spdif)));
+                    }
+                } else if doc_source == INPUT_SOURCE_BLUETOOTH {
+                    skip(&mut skipped, BLUETOOTH_SKIP.into());
+                } else {
+                    skip(&mut skipped, format!(
+                        "Input source {} (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)",
+                        input_source_title(doc_source, multi_spdif)
+                    ));
+                }
+            }
+        }
+
         let mut hardware_written = false;
         if hardware {
-            let mut io_fail = |what: &str, st: Result<u8>| {
-                if !matches!(st, Ok(PIN_CONFIG_SUCCESS)) {
-                    skip(format!("{what} (refused by the device)"));
+            let io = block(v, "io").cloned().unwrap_or(Value::Object(Map::new()));
+            let limit = self.spdif_input_limit();
+            let current = self.current_pin_io_config(limit);
+            let mut t = PinIoConfig::default();
+            let slots = current.slot_types.as_ref().map_or(0, Vec::len);
+            let doc_types = ints(&io, "outputSlotTypes").unwrap_or_else(|| vec![0; 4]);
+            t.slot_types = Some((0..slots).map(|k| doc_types.get(k).copied().unwrap_or(0).clamp(0, 255) as u8).collect());
+            let doc_pins = ints(&io, "outputPins").unwrap_or_else(|| OUTPUT_PIN_DEFAULTS.iter().map(|&p| p as i64).collect());
+            let cur_pins = current.output_pins.clone().unwrap_or_default();
+            t.output_pins = Some((0..slots).map(|k| doc_pins.get(k).map_or(cur_pins[k], |&p| p as u8)).collect());
+            if let (Some(cur), Some(pins)) = (current.output_pins_r.clone(), ints(&io, "outputPinsR")) {
+                t.output_pins_r = Some((0..slots).map(|k| pins.get(k).map_or(cur[k], |&p| p as u8)).collect());
+            }
+            if let (Some(cur), Some(levels)) = (current.pwm_levels.clone(), ints(&io, "pwmLevels")) {
+                t.pwm_levels = Some((0..slots).map(|k| levels.get(k).map_or(cur[k], |&l| l.clamp(0, 2) as u8)).collect());
+            }
+            t.bck_pins = Some(vec![int(&io, "i2sBckPin", 14) as u8, int(&io, "i2sBckPinSlave", 26) as u8]);
+            t.mck_enabled = Some(flag(&io, "mckEnabled", false));
+            t.mck_pin = Some(int(&io, "mckPin", 13) as u8);
+            t.mck_multiplier = Some((int(&io, "mckMultiplier", 128) == 256) as u8);
+            t.clock_pin_mode = Some(int(&io, "i2sClockPinMode", 0).clamp(0, 255) as u8);
+            t.clock_mode = Some(int(&io, "i2sClockMode", 0).clamp(0, 255) as u8);
+            if let Some(pins) = current.spdif_pins.clone() {
+                let doc_rx = ints(&io, "spdifRxPins").unwrap_or_else(|| SPDIF_RX_PIN_DEFAULTS[..3].iter().map(|&p| p as i64).collect());
+                let pin4 = io.get("spdifRxPin4").and_then(Value::as_i64);
+                t.spdif_pins = Some((0..pins.len()).map(|i| {
+                    let doc = if i == 3 { pin4 } else { doc_rx.get(i).copied() };
+                    doc.map_or(pins[i], |p| p as u8)
+                }).collect());
+                t.spdif_enabled = Some(flag(&io, "spdifInputEnabled", true));
+                let count = match io.get("spdifInputCount").and_then(Value::as_i64) {
+                    Some(n) => n.clamp(1, 4) as u8,
+                    None => spdif_count_from_mask(int(&io, "spdifEnabledExt", 0) as u8),
+                };
+                t.spdif_count = Some(count.min(pins.len() as u8));
+                if count as usize > pins.len() {
+                    skip(&mut skipped, format!("S/PDIF inputs above {} (not supported by this firmware)", pins.len()));
                 }
-            };
-            let s = self.state.clone();
-            for k in 0..4 {
-                if s.output_types[k] != old.output_types[k] {
-                    let r = self.set_output_type(k as u8, s.output_types[k]);
-                    io_fail(&format!("output {} type", k + 1), r);
+                // The source goes with the pins: it is a pin-checked start
+                if doc_source == INPUT_SOURCE_BLUETOOTH && !self.input_source_selectable(doc_source) {
+                    skip(&mut skipped, BLUETOOTH_SKIP.into());
+                } else {
+                    t.input_source = Some(doc_source);
                 }
             }
-            for k in 0..(s.num_pin_outputs as usize).min(MAX_PHYSICAL_OUTPUTS) {
-                if s.output_pins[k] != old.output_pins[k] {
-                    let r = self.set_output_pin(k as u8, s.output_pins[k]);
-                    io_fail(&format!("output pin {}", k + 1), r);
+            if let Some(pins) = current.i2s_rx_pins.clone() {
+                let max_channels = 2 * pins.len() as i64;
+                let channels = int(&io, "i2sInputChannels", 2).min(max_channels);
+                if [2, 4, 6, 8].contains(&channels) {
+                    t.i2s_channels = Some(channels as u8);
                 }
+                t.i2s_enabled = Some(flag(&io, "i2sInputEnabled", doc_source == INPUT_SOURCE_I2S));
+                let doc_rx = ints(&io, "i2sRxPins").unwrap_or_else(|| I2S_RX_PIN_DEFAULTS.iter().map(|&p| p as i64).collect());
+                t.i2s_rx_pins = Some((0..pins.len()).map(|k| doc_rx.get(k).map_or(pins[k], |&p| p as u8)).collect());
+                t.i2s_rate = Some(match int(&io, "i2sInputRateHz", 48_000) { 44_100 => 0, 96_000 => 2, _ => 1 });
             }
-            if s.i2s_clock_pin_mode != old.i2s_clock_pin_mode {
-                let r = self.set_i2s_clock_pin_mode(s.i2s_clock_pin_mode);
-                io_fail("I2S clock pin mode", r);
+            if current.adat_pin.is_some() {
+                t.adat_pin = Some(int(&io, "adatPin", ADAT_PIN_DEFAULT as i64) as u8);
+                t.adat_enabled = Some(flag(&io, "adatEnabled", false));
+            } else if flag(&io, "adatEnabled", false) {
+                skip(&mut skipped, "ADAT output (not supported by this device)".into());
             }
-            if s.i2s_bck_pin != old.i2s_bck_pin {
-                let r = self.set_i2s_bck_pin(0, s.i2s_bck_pin);
-                io_fail("I2S BCK pin", r);
+            if current.adat_in_pin.is_some() {
+                let pin = int(&io, "adatInputPin", ADAT_INPUT_PIN_UNSET as i64) as u8;
+                if pin != ADAT_INPUT_PIN_UNSET {
+                    t.adat_in_pin = Some(pin);
+                }
+                t.adat_in_clock_mode = Some(int(&io, "adatInputClockMode", 0).clamp(0, 255) as u8);
+                t.adat_in_enabled = Some(flag(&io, "adatInputEnabled", false));
+            } else if flag(&io, "adatInputEnabled", false) {
+                skip(&mut skipped, "ADAT input (not supported by this device)".into());
             }
-            if s.i2s_bck_pin_slave != old.i2s_bck_pin_slave {
-                let r = self.set_i2s_bck_pin(1, s.i2s_bck_pin_slave);
-                io_fail("I2S slave BCK pin", r);
+
+            let (problems, notes) = self.apply_pin_io(t);
+            for p in problems.into_iter().chain(notes) {
+                skip(&mut skipped, p);
             }
-            if s.mck_pin != old.mck_pin {
-                let r = self.set_mck_pin(s.mck_pin);
-                io_fail("MCK pin", r);
-            }
-            if s.mck_multiplier != old.mck_multiplier {
-                let r = self.set_mck_multiplier(s.mck_multiplier);
-                io_fail("MCK multiplier", r);
-            }
-            if s.mck_enabled != old.mck_enabled {
-                let r = self.set_mck_enabled(s.mck_enabled);
-                io_fail("MCK output", r);
-            }
-            if rp2350 && s.adat_out_pin != old.adat_out_pin {
-                let r = self.set_adat_out_pin(s.adat_out_pin);
-                io_fail("ADAT output pin", r);
-            }
-            if rp2350 && s.adat_out_enabled != old.adat_out_enabled {
-                let r = self.set_adat_out_enabled(s.adat_out_enabled);
-                io_fail("ADAT output", r);
-            }
-            for o in 0..n_out {
-                if s.limiter_enabled[o] != old.limiter_enabled[o] { let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_ENABLED, s.limiter_enabled[o] as u8 as f32); }
-                if s.limiter_threshold_db[o] != old.limiter_threshold_db[o] { let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_THRESHOLD_DB, s.limiter_threshold_db[o]); }
-                if s.limiter_release_ms[o] != old.limiter_release_ms[o] { let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_RELEASE_MS, s.limiter_release_ms[o]); }
-                if s.limiter_link_group[o] != old.limiter_link_group[o] { let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_LINK_GROUP, s.limiter_link_group[o] as f32); }
+            let same_device = self.device_manager.transport().map(|t| t.generation()) == generation;
+            if same_device {
+                if let Some(d) = block(&io, "dacHwMute") {
+                    if self.state.dac_mute_supported {
+                        let (en, low) = (flag(d, "enabled", false), flag(d, "activeLow", true));
+                        let pin = int(d, "pin", DAC_HW_MUTE_PIN_NONE as i64) as u8;
+                        let (hold, release) = (int(d, "holdMs", 0) as u16, int(d, "releaseMs", 0) as u16);
+                        if self.set_dac_mute(en, low, pin, hold, release).is_ok() {
+                            // Validated on the device's main loop: read back what it kept
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            if self.fetch_dac_mute().is_err() {
+                                skip(&mut skipped, "External DAC hardware mute (refused by the device)".into());
+                            }
+                        } else {
+                            skip(&mut skipped, "External DAC hardware mute (refused by the device)".into());
+                        }
+                    } else {
+                        skip(&mut skipped, "External DAC hardware mute (not supported by this firmware)".into());
+                    }
+                }
+
+                // Limiters: leave the groups, set each output, rejoin in
+                // ascending order (macOS `applyLimiterSettings`)
+                limiter_targets.sort_by_key(|t| t.0);
+                for &(o, ..) in &limiter_targets {
+                    if self.state.limiter_link_group[o] != 0 {
+                        let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_LINK_GROUP, 0.0);
+                    }
+                }
+                for &(o, en, th, rel, _) in &limiter_targets {
+                    let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_THRESHOLD_DB, th);
+                    let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_RELEASE_MS, rel);
+                    let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_ENABLED, en as u8 as f32);
+                }
+                for &(o, .., group) in &limiter_targets {
+                    if group != 0 {
+                        let _ = self.set_limiter_param(o as u8, LIMITER_PARAM_LINK_GROUP, group as f32);
+                    }
+                }
+
+                // AC-3 / DTS decode; out-of-range modes take the defaults
+                if let Some(b) = block(v, "decode") {
+                    let drc = int(b, "drcMode", 1);
+                    let dn = int(b, "dialnormMode", 1);
+                    let want = [
+                        flag(b, "enabled", true) as u8,
+                        if (0..=2).contains(&drc) { drc as u8 } else { 1 },
+                        if (0..=1).contains(&dn) { dn as u8 } else { 1 },
+                    ];
+                    let p1 = self.state.decode_config_p1;
+                    let have = [
+                        if p1[0] == 0 { 1 } else { p1[0] - 1 },
+                        if p1[1] == 0 { 1 } else { p1[1] - 1 },
+                        if p1[2] == 0 { 1 } else { p1[2] - 1 },
+                    ];
+                    if want != have && self.set_decode_config(want[0] != 0, want[1], want[2]).is_err() {
+                        skip(&mut skipped, "AC-3 / DTS decode settings (refused by the device)".into());
+                    }
+                }
             }
             hardware_written = old.output_config_mode == 0;
         }
 
+        Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, hardware_written))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        n_channels: usize, n_bands: usize, n_xover: usize, n_points: usize, missing: Vec<String>, skipped: Vec<String>,
+        links: Option<u8>, hardware_written: bool,
+    ) -> ImportReport {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let mut lines = vec![format!(
             "Applied {n_channels} channel{}, {n_bands} EQ band{}, {n_xover} crossover band{} and {n_points} crosspoint{}.",
-            if n_channels == 1 { "" } else { "s" }, if n_bands == 1 { "" } else { "s" },
-            if n_xover == 1 { "" } else { "s" }, if n_points == 1 { "" } else { "s" }
+            plural(n_channels), plural(n_bands), plural(n_xover), plural(n_points)
         )];
         if !missing.is_empty() {
             lines.push(format!("Not present on this device: {}.", missing.join(", ")));
@@ -633,7 +803,7 @@ impl DspiCore {
         }
         let clean = missing.is_empty() && skipped.is_empty();
         lines.push("These changes are live but not yet stored on the device. Save them to a preset slot to keep them.".into());
-        Ok(ImportReport { lines, clean, links, hardware_written })
+        ImportReport { lines, clean, links, hardware_written }
     }
 }
 
@@ -645,13 +815,13 @@ mod tests {
     fn channel_ids_match_the_shared_schema() {
         assert_eq!(id_for_input(0), 0);
         assert_eq!(id_for_input(2), 11);
-        assert_eq!(id_for_output(0, 9, true), 2);
-        assert_eq!(id_for_output(8, 9, true), 10);
-        assert_eq!(id_for_output(4, 5, false), 6);
-        assert_eq!(ref_for_id(11, 9, true), Some(ChannelRef::Input(2)));
-        assert_eq!(ref_for_id(10, 9, true), Some(ChannelRef::Output(8)));
-        assert_eq!(ref_for_id(6, 5, false), Some(ChannelRef::Output(4)));
-        assert_eq!(ref_for_id(9, 5, false), None);
+        assert_eq!(id_for_output(0), 2);
+        assert_eq!(id_for_output(7), 9);
+        assert_eq!(ref_for_id(11, 8), Some(ChannelRef::Input(2)));
+        assert_eq!(ref_for_id(9, 8), Some(ChannelRef::Output(7)));
+        // 1.1.6's RP2350 PDM output (id 10) and RP2040 PDM (id 6) are gone
+        assert_eq!(ref_for_id(10, 8), None);
+        assert_eq!(ref_for_id(6, 4), None);
     }
 
     #[test]
@@ -671,7 +841,7 @@ mod tests {
         assert_eq!(provenance(&v).0, "Desk");
         assert!(block(&v, "psybass").is_none(), "null block is absent");
         let ch = &v["channels"][1];
-        assert_eq!(ref_for_id(int(ch, "channelId", -1), 9, true), Some(ChannelRef::Output(8)));
+        assert_eq!(ref_for_id(int(ch, "channelId", -1), 8), None, "the PDM output is gone");
         let (band, ok) = band_from(&ch["crossover"][0], true);
         assert!(ok && band.filter_type == 34 && band.freq == 80.0);
         assert_eq!(f(&v["global"], "inputPreampsDb", 0.0), 0.0, "wrong type takes the default");
@@ -689,8 +859,8 @@ mod tests {
         let mut s = DspState::default();
         s.platform_id = 1;
         s.num_input_channels = 8;
-        s.num_output_channels = 9;
-        s.num_pin_outputs = 5;
+        s.num_output_channels = 8;
+        s.num_pin_outputs = 4;
         s.filters[9][0] = FilterParams { filter_type: 1, bypass: false, freq: 250.0, q: 1.4, gain: -2.5, qp: 0.707 };
         set_name(&mut s.channel_names[8], "Left Woofer");
         s.matrix_routing[1][3] = true;
@@ -704,5 +874,239 @@ mod tests {
         assert_eq!(v["global"]["inputPairLinked"][0], true);
         assert!(v["matrix"].as_array().unwrap().iter().any(|x| x["input"] == 1 && x["output"] == 3 && x["enabled"] == true));
         assert!(text.find("\"channels\"").unwrap() < text.find("\"crossfeed\"").unwrap(), "keys sorted");
+        assert_eq!(v["io"]["outputPins"].as_array().unwrap().len(), 4);
+        assert_eq!(v["decode"]["enabled"], true);
+        assert_eq!(v["spatial"]["widthPct"], 0.0);
+    }
+
+    #[test]
+    fn old_spdif_mask_migrates_to_a_count() {
+        // As the macOS Console: the highest input the mask enables
+        for (mask, count) in [(0u8, 1u8), (1, 2), (2, 3), (3, 3), (4, 4), (5, 4)] {
+            assert_eq!(spdif_count_from_mask(mask), count, "mask {mask}");
+        }
+    }
+
+    // ── import_preset against a scripted device ──
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::registry::{vc, VendorCommand};
+    use crate::transport::mock::MockTransport;
+    use crate::transport::{CmdRequest, Dir};
+
+    const IMAGE: &[u8] = include_bytes!("testdata/v38_rp2350.bin");
+    const MAC_117: &str = include_str!("testdata/macos_1.1.7.dspipreset");
+    const MAC_116: &str = include_str!("testdata/macos_1.1.6.dspipreset");
+
+    /// A core on the captured RP2350 image, over a device that accepts every
+    /// SET, reads back what was set, applies a bulk SET at once and has no
+    /// pin conflicts. Board defaults: S/PDIF block on (count 1), I2S and
+    /// ADAT off, source USB, independent master volume and output config.
+    fn core() -> (DspiCore, Arc<MockTransport>) {
+        let regs: Arc<Mutex<HashMap<(u16, u16), Vec<u8>>>> = Arc::default();
+        let t = MockTransport::new(move |r: &CmdRequest| {
+            let mut regs = regs.lock().unwrap();
+            match r.dir {
+                Dir::Set => {
+                    regs.insert((r.id(), r.w_value), r.payload.clone());
+                    Ok(vec![])
+                }
+                Dir::Get if r.id() == vc::INPUT::SPDIF_RX_CONFIG.id => Ok(vec![4, 1, 1, 5, 20, 21, 22]),
+                Dir::Get => Ok(regs.get(&(r.id(), r.w_value)).cloned().unwrap_or_else(|| vec![0; r.w_length as usize])),
+            }
+        });
+        let mut s = DspState::default();
+        decode_bulk(IMAGE, &mut s).unwrap();
+        s.input_enable_mask = INPUT_ENABLE_SPDIF;
+        s.spdif_rx_count = 1;
+        s.input_source = INPUT_SOURCE_USB;
+        s.master_volume_mode = 0;
+        s.output_config_mode = 0;
+        s.master_volume_db = -30.0;
+        s.dac_mute_supported = true;
+        s.derive_input_flags();
+        *t.bulk.lock().unwrap() = encode_bulk(&s);
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        c.state = s;
+        (c, t)
+    }
+
+    fn sets(t: &MockTransport, cmd: &VendorCommand) -> Vec<(u16, Vec<u8>)> {
+        t.requests().into_iter().filter(|r| r.dir == Dir::Set && r.id() == cmd.id).map(|r| (r.w_value, r.payload)).collect()
+    }
+
+    /// The state of the image the import wrote with its bulk SET.
+    fn written(t: &MockTransport) -> DspState {
+        let mut s = DspState::default();
+        decode_bulk(&t.bulk.lock().unwrap(), &mut s).unwrap();
+        s
+    }
+
+    fn skipped(r: &ImportReport) -> String {
+        r.lines.iter().find(|l| l.starts_with("Skipped: ")).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_macos_117_file_without_hardware_io_leaves_the_io_alone() {
+        let (mut c, t) = core();
+        let old = c.state.clone();
+        let doc = parse(MAC_117).unwrap();
+        let r = c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
+        let w = written(&t);
+        // The bulk carries the device's own I/O, source and blocks
+        assert_eq!((w.input_source, w.input_enable_mask, w.spdif_rx_count), (old.input_source, old.input_enable_mask, old.spdif_rx_count));
+        assert_eq!((w.output_types, w.output_pins, w.output_pins_r), (old.output_types, old.output_pins, old.output_pins_r));
+        assert_eq!((w.limiter_enabled, w.decode_config_p1), (old.limiter_enabled, old.decode_config_p1));
+        // Independent master volume is left alone and said so; the user volume is applied
+        assert_eq!(w.master_volume_db, -30.0);
+        assert_eq!(w.user_volume_db, -6.0);
+        let sk = skipped(&r);
+        assert!(sk.contains("Master volume (device is in independent master-volume mode)"), "{sk}");
+        // Bluetooth is source 7, not S/PDIF 4, and cannot be selected here
+        assert!(sk.contains("Input source Bluetooth (this device has no Bluetooth input)"), "{sk}");
+        assert!(sets(&t, &vc::INPUT::SOURCE).is_empty());
+        // No I/O SETs without the option
+        for cmd in [vc::INPUT::SPDIF_RX_ENABLE, vc::INPUT::SPDIF_RX_COUNT, vc::INPUT::I2S_RX_ENABLE, vc::OUTPUT::PIN_R,
+                    vc::OUTPUT::TYPE, vc::INPUT::DECODE_CONFIG] {
+            assert!(sets(&t, &cmd).is_empty(), "{cmd:?}");
+        }
+        // Empty eq / crossover arrays and an empty name leave the channel alone
+        let out0 = n_in(&c) + 0;
+        assert_eq!(w.filters[out0], old.filters[out0]);
+        assert_eq!(w.xover[out0], old.xover[out0]);
+        assert_eq!(w.channel_names[out0], old.channel_names[out0]);
+        assert_eq!(name_of(&w.channel_names[n_in(&c) + 2]), "Sub");
+        assert_eq!(w.filters[0][0].freq, 120.0);
+        assert_eq!(w.xover[n_in(&c) + 2][0].filter_type, 34);
+        // Upmix v2, both profiles
+        let p = profiles(&w);
+        assert_eq!((p[0].base[3], p[0].routes[5].out_mask, p[0].routes[5].trim_q1, p[0].routes[5].invert), (80.0, 0x40, -12, true));
+        assert_eq!((p[0].back_offset_ms, p[0].base[13]), (3.0, -1.5));
+        assert_eq!((p[1].src_a, p[1].src_b, p[1].active_counts, p[1].base[3], p[1].routes[0].out_mask), (2, 3, 0x02, 60.0, 0x01));
+        // Spatial clamped as the firmware clamps
+        assert_eq!((w.spatial_enabled, w.spatial_mode, w.spatial[0]), (true, 1, 200.0));
+        assert!(!r.clean && !r.hardware_written);
+    }
+
+    fn n_in(c: &DspiCore) -> usize {
+        c.state.num_input_channels as usize
+    }
+
+    #[test]
+    fn a_macos_117_file_with_hardware_io_goes_through_the_pin_steps() {
+        let (mut c, t) = core();
+        let old = c.state.clone();
+        let doc = parse(MAC_117).unwrap();
+        let r = c.import_preset(&doc, IMPORT_HARDWARE).unwrap();
+        eprintln!("{:#?}", r.lines);
+        // The bulk still changes no I/O
+        let w = written(&t);
+        assert_eq!((w.output_types, w.input_enable_mask), (old.output_types, old.input_enable_mask));
+        // The I/O went in its own SETs
+        assert_eq!(sets(&t, &vc::INPUT::SPDIF_RX_COUNT), vec![(0, vec![2])]);
+        assert_eq!(sets(&t, &vc::INPUT::I2S_RX_ENABLE), vec![(0, vec![1])]);
+        assert!(sets(&t, &vc::OUTPUT::TYPE).contains(&(0, vec![OUTPUT_TYPE_PWM])));
+        assert!(sets(&t, &vc::OUTPUT::PWM_LEVEL).contains(&(0, vec![1])) || c.state.pwm_levels[0] == 1);
+        assert_eq!(sets(&t, &vc::INPUT::DECODE_CONFIG), vec![(0, vec![0, 2, 0, 0])]);
+        assert_eq!(c.state.decode_config_p1, [1, 3, 1]);
+        // Limiters: groups left first, values set, then rejoined
+        let groups = sets(&t, &LIMITER_COMMANDS[LIMITER_PARAM_LINK_GROUP as usize]);
+        let thresholds = sets(&t, &LIMITER_COMMANDS[LIMITER_PARAM_THRESHOLD_DB as usize]);
+        assert!(!thresholds.is_empty());
+        assert_eq!(groups.iter().map(|(o, _)| *o).collect::<Vec<_>>(), vec![0, 1], "joined in ascending order");
+        assert!(c.state.limiter_enabled[0] && c.state.limiter_enabled[1] && !c.state.limiter_enabled[2]);
+        assert_eq!((c.state.limiter_link_group[0], c.state.limiter_link_group[1]), (1, 1));
+        assert_eq!(c.state.limiter_threshold_db[0], -6.0);
+        // Bluetooth is still reported, not mapped to an S/PDIF input
+        let sk = skipped(&r);
+        assert!(sk.contains("Input source Bluetooth"), "{sk}");
+        assert!(!sets(&t, &vc::INPUT::SOURCE).iter().any(|(_, p)| p[0] == 6), "never S/PDIF 4");
+        assert!(r.hardware_written);
+        assert_eq!(c.state.spdif_rx_count, 2);
+        assert_ne!(c.state.input_enable_mask & INPUT_ENABLE_I2S, 0);
+    }
+
+    #[test]
+    fn a_116_file_reports_the_pdm_channel_migrates_the_upmix_and_skips_a_blocked_source() {
+        let (mut c, t) = core();
+        let doc = parse(MAC_116).unwrap();
+        let r = c.import_preset(&doc, 0).unwrap();
+        let missing = r.lines.iter().find(|l| l.starts_with("Not present")).cloned().unwrap_or_default();
+        assert!(missing.contains("PDM Sub"), "{missing}");
+        let w = written(&t);
+        // v1 upmix: routes from the matrix (rows 0-1 feed outputs 0 and 1 alone)
+        let p = profiles(&w);
+        assert_eq!((p[0].base[0], p[0].base[3]), (1.0, 70.0));
+        assert_eq!((p[0].routes[0].out_mask, p[0].routes[1].out_mask), (0x01, 0x02));
+        assert_eq!(p[0].routes[0].trim_q1, -2);
+        assert_eq!(p[1], UpmixProfile::default());
+        // I2S's block is off and Hardware I/O was not asked for
+        let sk = skipped(&r);
+        assert!(sk.contains("Input source I2S (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)"), "{sk}");
+        assert!(sets(&t, &vc::INPUT::SOURCE).is_empty());
+        assert_eq!(w.input_enable_mask, INPUT_ENABLE_SPDIF);
+    }
+
+    #[test]
+    fn a_116_file_with_hardware_io_turns_on_the_i2s_block_and_selects_it_last() {
+        let (mut c, t) = core();
+        let doc = parse(MAC_116).unwrap();
+        let r = c.import_preset(&doc, IMPORT_HARDWARE).unwrap();
+        eprintln!("{:#?}", r.lines);
+        assert_eq!(sets(&t, &vc::INPUT::I2S_RX_ENABLE), vec![(0, vec![1])]);
+        assert_eq!(sets(&t, &vc::INPUT::SPDIF_RX_COUNT), vec![(0, vec![2])], "mask 1 = inputs 1-2");
+        let log = t.requests();
+        let i2s_on = log.iter().position(|q| q.dir == Dir::Set && q.id() == vc::INPUT::I2S_RX_ENABLE.id).unwrap();
+        let source = log.iter().position(|q| q.dir == Dir::Set && q.id() == vc::INPUT::SOURCE.id).unwrap();
+        assert!(source > i2s_on);
+        assert_eq!(c.state.input_source, INPUT_SOURCE_I2S);
+        // The fifth (PDM) pin is not read as a slot
+        assert!(sets(&t, &vc::OUTPUT::PIN).iter().all(|(slot, _)| *slot < 4));
+        assert!(!skipped(&r).contains("Input source"), "{}", skipped(&r));
+    }
+
+    #[test]
+    fn master_volume_is_applied_in_with_preset_mode() {
+        let (mut c, t) = core();
+        c.state.master_volume_mode = MASTER_VOLUME_MODE_WITH_PRESET;
+        let r = c.import_preset(&parse(MAC_117).unwrap(), IMPORT_VOLUMES).unwrap();
+        assert_eq!(written(&t).master_volume_db, -20.0);
+        assert!(!skipped(&r).contains("Master volume"));
+    }
+
+    #[test]
+    fn upmix_v2_survives_an_export_and_import() {
+        let (mut c, _t) = core();
+        let mut p = profiles(&c.state);
+        p[0].routes[3] = crate::upmix::UpmixRoute { out_mask: 0x30, trim_q1: -5, invert: true };
+        p[0].src_a = 1;
+        p[0].src_b = 0;
+        p[1].base[0] = 1.0;
+        p[1].active_counts = 0x0C;
+        p[1].back_offset_ms = 7.5;
+        p[1].routes[6] = crate::upmix::UpmixRoute { out_mask: 0x80, trim_q1: 4, invert: false };
+        set_profiles(&mut c.state, &p);
+        let text = export(&c.state, "Round trip", "test", 0);
+        let doc = parse(&text).unwrap();
+        assert!(doc["upmix"]["routes"].is_array() && doc["upmix"]["additionalProfiles"][0]["sourceA"].is_number());
+        let (mut d, t) = core();
+        d.import_preset(&doc, 0).unwrap();
+        assert_eq!(profiles(&written(&t)), p);
+    }
+
+    #[test]
+    fn spdif_enabled_ext_follows_the_block() {
+        let mut s = DspState::default();
+        decode_bulk(IMAGE, &mut s).unwrap();
+        s.spdif_rx_count = 3;
+        s.input_enable_mask = INPUT_ENABLE_SPDIF;
+        let v = parse(&export(&s, "x", "t", 0)).unwrap();
+        assert_eq!(v["io"]["spdifEnabledExt"], 0b011);
+        s.input_enable_mask = 0;
+        let v = parse(&export(&s, "x", "t", 0)).unwrap();
+        assert_eq!(v["io"]["spdifEnabledExt"], 0);
     }
 }

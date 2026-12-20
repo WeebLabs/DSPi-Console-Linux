@@ -9,12 +9,18 @@
 
 #![allow(private_interfaces)] // FfiCore is intentionally opaque via raw pointers
 
+pub mod bandwriter;
+pub mod pinio;
+pub mod upmix;
+#[cfg(test)]
+mod hwtest;
 pub mod commands;
 pub mod device;
 pub mod dsp_math;
 pub mod notify;
 pub mod preset;
 pub mod protocol;
+pub mod registry;
 pub mod rta;
 pub mod siggen;
 pub mod stats;
@@ -24,6 +30,7 @@ pub mod filterfile;
 pub mod cs;
 pub mod presetdiff;
 pub mod state;
+pub mod transport;
 pub mod types;
 pub mod usb;
 
@@ -180,6 +187,91 @@ pub extern "C" fn dspi_preamp_max_db(core: *mut FfiCore) -> f32 {
 #[no_mangle]
 pub extern "C" fn dspi_inaccessible_devices(core: *mut FfiCore) -> u32 {
     with_core(core, |c| c.device_manager.inaccessible())
+}
+
+/// What the open board speaks (`dspi_protocol_info`).
+pub const DSPI_PROTOCOL_NONE: u8 = 0;
+/// Opened, but the probe has not settled yet.
+pub const DSPI_PROTOCOL_UNKNOWN: u8 = 1;
+/// Firmware 1.1.6 or older: only the firmware update is offered, and the
+/// board is never sent anything but the probe and the bootloader request.
+pub const DSPI_PROTOCOL_LEGACY: u8 = 2;
+/// The paged vendor protocol (firmware 1.1.7 and later).
+pub const DSPI_PROTOCOL_PAGED: u8 = 3;
+/// A paged protocol major newer than this build understands.
+pub const DSPI_PROTOCOL_UNSUPPORTED: u8 = 4;
+
+/// The open board's protocol, from the probe at open.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DspiProtocolInfo {
+    /// `DSPI_PROTOCOL_*`.
+    pub kind: u8,
+    /// Paged protocol version (paged and unsupported boards).
+    pub major: u8,
+    pub minor: u8,
+    /// Firmware version from the probe (legacy boards; the state holds a
+    /// paged board's).
+    pub fw_major: u8,
+    pub fw_minor: u8,
+    pub fw_patch: u8,
+    pub fw_beta: u8,
+    pub platform_id: u8,
+}
+
+#[no_mangle]
+pub extern "C" fn dspi_protocol_info(core: *mut FfiCore, out: *mut DspiProtocolInfo) {
+    use crate::transport::ProtocolState;
+    let info = with_core(core, |c| {
+        if !c.device_manager.is_connected() {
+            return DspiProtocolInfo::default();
+        }
+        let mut i = DspiProtocolInfo::default();
+        match c.device_manager.protocol() {
+            ProtocolState::Unknown => i.kind = DSPI_PROTOCOL_UNKNOWN,
+            ProtocolState::Legacy(p) => {
+                i.kind = DSPI_PROTOCOL_LEGACY;
+                (i.fw_major, i.fw_minor, i.fw_patch, i.fw_beta, i.platform_id) =
+                    (p.fw_major, p.fw_minor, p.fw_patch, p.fw_beta, p.platform_id);
+            }
+            ProtocolState::Paged { major, minor } => {
+                i.kind = DSPI_PROTOCOL_PAGED;
+                (i.major, i.minor) = (major, minor);
+            }
+            ProtocolState::Unsupported { major } => {
+                i.kind = DSPI_PROTOCOL_UNSUPPORTED;
+                i.major = major;
+            }
+        }
+        i
+    });
+    if !out.is_null() {
+        unsafe { *out = info };
+    }
+}
+
+/// Called (from any thread) when the device refused a change. It must only
+/// schedule `dspi_next_refusal` on the GUI thread.
+pub type RefusalCallback = extern "C" fn(user_data: *mut c_void);
+
+#[no_mangle]
+pub extern "C" fn dspi_set_refusal_callback(core: *mut FfiCore, callback: RefusalCallback, user_data: *mut c_void) {
+    with_core(core, |c| c.device_manager.refusals().set_waker(Some(callback), user_data));
+}
+
+/// Take the oldest refusal: the banner text ("Device refused a change:
+/// <reason>") and the detail for the log ("<PAGE.NAME> (wValue n):
+/// <reason>"). False when none is waiting. The device's state may now
+/// differ from what the UI shows: re-read it (`dspi_refresh_params`).
+#[no_mangle]
+pub extern "C" fn dspi_next_refusal(core: *mut FfiCore, message: *mut c_char, message_len: u32,
+                                    detail: *mut c_char, detail_len: u32) -> bool {
+    // The queue has its own lock: no need to wait for the core's
+    let queue = with_core(core, |c| c.device_manager.refusals());
+    let Some(r) = queue.take() else { return false };
+    copy_out(&r.message(), message, message_len);
+    copy_out(&r.detail(), detail, detail_len);
+    true
 }
 
 /// Select and open a device by serial number. Returns true on success.
@@ -924,6 +1016,50 @@ pub extern "C" fn dspi_set_adat_input_enabled(core: *mut FfiCore, enabled: bool)
     with_core(core, |c| c.set_adat_input_enabled(enabled).unwrap_or(255))
 }
 
+/// S/PDIF input block switch (INPUT.SPDIF_RX_ENABLE). PIN_CONFIG_* status.
+#[no_mangle]
+pub extern "C" fn dspi_set_spdif_rx_enable(core: *mut FfiCore, enabled: bool) -> u8 {
+    with_core(core, |c| c.set_spdif_rx_enable(enabled).unwrap_or(255))
+}
+
+/// S/PDIF inputs in the block, 1-4 (INPUT.SPDIF_RX_COUNT). PIN_CONFIG_* status.
+#[no_mangle]
+pub extern "C" fn dspi_set_spdif_rx_count(core: *mut FfiCore, count: u8) -> u8 {
+    with_core(core, |c| c.set_spdif_rx_count(count).unwrap_or(255))
+}
+
+/// I2S input block switch (INPUT.I2S_RX_ENABLE). PIN_CONFIG_* status.
+#[no_mangle]
+pub extern "C" fn dspi_set_i2s_input_enable(core: *mut FfiCore, enabled: bool) -> u8 {
+    with_core(core, |c| c.set_i2s_input_enable(enabled).unwrap_or(255))
+}
+
+/// Whether the device would accept `source` as the input source now: its
+/// input block is on (and, for S/PDIF, within the count; ADAT needs a pin).
+#[no_mangle]
+pub extern "C" fn dspi_input_source_selectable(core: *mut FfiCore, source: u8) -> bool {
+    with_core(core, |c| c.input_source_selectable(source))
+}
+
+/// PWM right-channel pin of a slot. PIN_CONFIG_* status.
+#[no_mangle]
+pub extern "C" fn dspi_set_output_pin_r(core: *mut FfiCore, slot: u8, pin: u8) -> u8 {
+    with_core(core, |c| c.set_output_pin_r(slot, pin).unwrap_or(0xFF))
+}
+
+/// PWM quality level of a slot: 0 Low, 1 Medium, 2 High.
+#[no_mangle]
+pub extern "C" fn dspi_set_pwm_level(core: *mut FfiCore, slot: u8, level: u8) -> bool {
+    with_core(core, |c| c.set_pwm_level(slot, level).is_ok())
+}
+
+/// AC-3 / DTS decode: enable, DRC mode (0 off, 1 full, 2 half), dialnorm
+/// (0 ignore, 1 apply).
+#[no_mangle]
+pub extern "C" fn dspi_set_decode_config(core: *mut FfiCore, enabled: bool, drc: u8, dialnorm: u8) -> bool {
+    with_core(core, |c| c.set_decode_config(enabled, drc, dialnorm).is_ok())
+}
+
 /// ADAT input data pin; 0xFF clears it.
 #[no_mangle]
 pub extern "C" fn dspi_set_adat_input_pin(core: *mut FfiCore, pin: u8) -> u8 {
@@ -1033,15 +1169,18 @@ pub extern "C" fn dspi_fetch_ctrl_ifaces(core: *mut FfiCore) -> bool {
     with_core(core, |c| c.fetch_ctrl_ifaces().is_ok())
 }
 
-/// Send a UART config; read the outcome with `dspi_fetch_ctrl_ifaces` ~250 ms later.
+/// Send a UART config; read the outcome with `dspi_fetch_ctrl_ifaces` ~250 ms
+/// later. Returns 0 when the device accepted it, else the PIN_CONFIG_* code of
+/// its refusal (0xFF when it gave none).
 #[no_mangle]
-pub extern "C" fn dspi_set_uart(core: *mut FfiCore, config: UartConfig) -> bool {
-    with_core(core, |c| c.set_uart(config).is_ok())
+pub extern "C" fn dspi_set_uart(core: *mut FfiCore, config: UartConfig) -> u8 {
+    with_core(core, |c| c.set_uart(config).unwrap_or(0xFF))
 }
 
+/// As `dspi_set_uart`: 0 accepted, else the PIN_CONFIG_* refusal (0xFF none).
 #[no_mangle]
-pub extern "C" fn dspi_set_i2c(core: *mut FfiCore, config: I2cConfig) -> bool {
-    with_core(core, |c| c.set_i2c(config).is_ok())
+pub extern "C" fn dspi_set_i2c(core: *mut FfiCore, config: I2cConfig) -> u8 {
+    with_core(core, |c| c.set_i2c(config).unwrap_or(0xFF))
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1188,6 +1327,21 @@ pub extern "C" fn dspi_siggen_get_status(core: *mut FfiCore, out: *mut siggen::S
 // ═══════════════════════════════════════════════════════════════════
 // FFI — Statistics
 // ═══════════════════════════════════════════════════════════════════
+
+/// Every Statistics-window counter, each telemetry struct read once.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_stats(core: *mut FfiCore, out: *mut crate::stats::StatsSnapshot) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    with_core(core, |c| match c.fetch_stats() {
+        Ok(v) => {
+            unsafe { *out = v };
+            true
+        }
+        Err(_) => false,
+    })
+}
 
 /// One REQ_GET_STATUS u32 counter (STAT_*).
 #[no_mangle]

@@ -21,7 +21,7 @@ Rectangle {
     readonly property bool installing: phase === "writing" || phase === "waitingForDevice"
     // A running DSPi the board step talks about instead of a bootloader:
     // 1 matches, 2 older, 3 newer (0 = none, or the installer owns the step)
-    readonly property int connectedMatch: !confirmed && bridge.connected && (phase === "idle" || phase === "waitingForBoard")
+    readonly property int connectedMatch: !confirmed && bridge.deviceOpen && (phase === "idle" || phase === "waitingForBoard")
                                           ? firmware.match : 0
 
     // Detection runs only while the board step is on screen

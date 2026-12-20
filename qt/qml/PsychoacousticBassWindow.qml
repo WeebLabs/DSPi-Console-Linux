@@ -15,7 +15,6 @@ AppWindow {
     minimumHeight: 360 + titlebarHeight
 
     readonly property int numOut: bridge.numOutputChannels
-    readonly property int pdm: numOut - 1
 
     // Apply preset: cutoff, harmonics, drive, character, original (macOS values)
     readonly property var presets: [
@@ -304,13 +303,11 @@ AppWindow {
         parent: Overlay.overlay
         items: [
             { key: "all", text: "All Outputs" },
-            { key: "nosub", text: "Exclude Sub (Recommended)" },
             { key: "none", text: "None" }
         ]
         onTriggered: {
             var all = (1 << win.numOut) - 1
             if (key === "all") bridge.setPsybassOutputMask(all)
-            else if (key === "nosub") bridge.setPsybassOutputMask(all & ~(1 << win.pdm))
             else if (key === "none") bridge.setPsybassOutputMask(0)
         }
     }

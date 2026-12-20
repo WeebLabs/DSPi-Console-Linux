@@ -30,7 +30,6 @@ AppWindow {
     readonly property int inputCount: upmixRows ? (bridge.upmixParams[2] === 0 ? 3 : 5)
                                     : Math.min(bridge.numInputChannels, Math.max(2, bridge.activeInputChannels))
     readonly property bool multichannel: !upmixRows && inputCount > 2
-    readonly property int pdm: numOut - 1
     readonly property int gridWidth: labelWidth + numOut * colWidth + 12
 
     property int rev: 0
@@ -54,16 +53,7 @@ AppWindow {
         return bridge.channelColor(bridge.inputAppId(i))
     }
     function outEnabled(o) { rev; return bridge.outputEnabled(o) }
-    function conflicts(o) { rev; return bridge.core1ConflictOutputs(o) }
-
-    function toggleEnable(o) {
-        if (outEnabled(o)) { bridge.setOutputEnable(o, false); return }
-        var c = conflicts(o)
-        if (c.length === 0) { bridge.setOutputEnable(o, true); return }
-        pdmDialog.output = o
-        pdmDialog.conflicting = c
-        pdmDialog.open()
-    }
+    function toggleEnable(o) { bridge.setOutputEnable(o, !outEnabled(o)) }
 
     // Section title above a card (as in Settings)
     component SectionTitle: Text {
@@ -267,8 +257,6 @@ AppWindow {
                                     readonly property bool connected: { rev; return bridge.matrixRouting(inputIndex, o) }
                                     readonly property real gain: { rev; return bridge.matrixGain(inputIndex, o) }
                                     readonly property bool inverted: { rev; return bridge.matrixInvert(inputIndex, o) }
-                                    // A PDM column that would displace enabled outputs
-                                    readonly property bool conflictRing: o === pdm && !outEnabled(o) && conflicts(o).length > 0
                                     opacity: isMacOS ? (outEnabled(o) ? 1.0 : 0.3) : outEnabled(o) ? 1.0 : 0.4
 
                                     ValueField {
@@ -285,7 +273,7 @@ AppWindow {
                                         width: 22; height: 22; radius: 11
                                         color: parent.connected ? inColor(inputIndex) : "transparent"
                                         border.width: parent.connected ? 0 : 1.5
-                                        border.color: isMacOS ? MacColors.opacity(parent.conflictRing ? MacColors.orange : MacColors.secondaryLabel, parent.conflictRing ? (pointMouse.containsMouse ? 0.5 : 0.35) : (pointMouse.containsMouse ? 0.3 : 0.12)) : parent.conflictRing ? warn
+                                        border.color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, pointMouse.containsMouse ? 0.3 : 0.12)
                                                     : pointMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.45) : Qt.rgba(1, 1, 1, 0.20)
                                         scale: pointMouse.containsMouse ? 1.08 : 1.0
                                         Behavior on scale { NumberAnimation { duration: 90 } }
@@ -340,12 +328,11 @@ AppWindow {
                         Item {
                             width: colWidth; height: 44
                             readonly property bool isOn: outEnabled(index)
-                            readonly property bool wouldConflict: !isOn && conflicts(index).length > 0
                             Icon {
                                 anchors.centerIn: parent
                                 name: "power"
                                 size: 20
-                                color: isMacOS ? (parent.isOn ? MacColors.blue : parent.wouldConflict ? MacColors.opacity(MacColors.orange, 0.4) : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.wouldConflict ? warn : parent.isOn ? accent : Qt.rgba(1, 1, 1, 0.3)
+                                color: isMacOS ? (parent.isOn ? MacColors.blue : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.isOn ? accent : Qt.rgba(1, 1, 1, 0.3)
                             }
                             MouseArea {
                                 anchors.fill: parent
@@ -428,26 +415,5 @@ AppWindow {
                 }
             }
         }
-    }
-
-    // PDM and the Core 1 EQ-worker outputs cannot run together
-    AppDialog {
-        id: pdmDialog
-        property int output: 0
-        property var conflicting: []
-        readonly property bool enablingPdm: output === pdm
-        icon: "power"
-        title: enablingPdm ? "Enable PDM?" : "Disable PDM?"
-        message: {
-            var names = pdmDialog.conflicting.map(function (o) { return "OUT" + (o + 1) }).join(", ")
-            return pdmDialog.enablingPdm
-                ? "The PDM output shares a processor core with " + names + ". Enabling PDM disables them."
-                : "OUT" + (pdmDialog.output + 1) + " shares a processor core with the PDM output. Enabling it disables PDM."
-        }
-        buttons: [
-            { key: "cancel", text: "Cancel" },
-            { key: "confirm", text: enablingPdm ? "Enable PDM" : "Disable PDM", role: "primary" }
-        ]
-        onChosen: if (key === "confirm") bridge.enableOutputResolvingConflict(pdmDialog.output)
     }
 }

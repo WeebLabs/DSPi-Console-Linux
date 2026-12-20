@@ -9,7 +9,8 @@
 //! gaps and walk steps are only visible by polling the status.
 
 use crate::protocol::*;
-use crate::usb::{Result, UsbError};
+use crate::registry::vc;
+use crate::transport::{DeviceError, LinkStatus, Result};
 use crate::DspiCore;
 
 pub const SIGGEN_VERSION: u8 = 1;
@@ -185,9 +186,14 @@ impl DspiCore {
     /// `supported` false when the firmware has no generator.
     pub fn fetch_siggen_caps(&self) -> Result<SiggenCaps> {
         let mut caps = SiggenCaps::default();
-        let header = match self.get(REQ_SIGGEN_GET_CAPS, 0xFFFF, WINDEX_OUTPUT, CAPS_HEADER_SIZE as u16) {
+        let dev = self.dev()?;
+        if dev.implements(&vc::MEAS::SIGGEN_CAPS) == Some(false) {
+            return Ok(caps);
+        }
+        let header = match dev.get(&vc::MEAS::SIGGEN_CAPS, 0) {
             Ok(b) if b.len() >= CAPS_HEADER_SIZE && b[0] == SIGGEN_VERSION => b,
-            Ok(_) | Err(UsbError::Rusb(rusb::Error::Pipe)) => return Ok(caps),
+            Ok(_) => return Ok(caps),
+            Err(e) if e.status().is_some_and(|s| s.is_vendor_result()) => return Ok(caps),
             Err(e) => return Err(e),
         };
         caps.type_count = header[1].min(SIGGEN_TYPE_COUNT as u8);
@@ -198,7 +204,7 @@ impl DspiCore {
             // A descriptor that can't be read is marked (id 0xFF), and the
             // host uses its own table for that type
             caps.types[t as usize].id = 0xFF;
-            let read = self.get_exact(REQ_SIGGEN_GET_CAPS, t as u16, WINDEX_OUTPUT, TYPE_DESC_SIZE as u16, TYPE_DESC_SIZE);
+            let read = dev.get_min(&vc::MEAS::SIGGEN_TYPE_DESC, t as u16, TYPE_DESC_SIZE);
             if let Some(info) = read.ok().and_then(|b| SiggenTypeInfo::parse(&b)) {
                 caps.types[t as usize] = info;
             }
@@ -209,25 +215,33 @@ impl DspiCore {
 
     /// The config the generator runs (or last ran).
     pub fn fetch_siggen_config(&self) -> Result<SiggenConfig> {
-        let b = self.get_exact(REQ_SIGGEN_GET_CONFIG, 0, WINDEX_OUTPUT, CONFIG_SIZE as u16, CONFIG_SIZE)?;
-        SiggenConfig::parse(&b).ok_or(UsbError::InvalidArgument)
+        let b = self.get_min(&vc::MEAS::SIGGEN_CONFIG, 0, CONFIG_SIZE)?;
+        SiggenConfig::parse(&b).ok_or(DeviceError::ShortRead { expected: CONFIG_SIZE, actual: b.len() })
     }
 
     /// Stage a config (a running generator restarts with it, fading).
     pub fn set_siggen_config(&self, cfg: &SiggenConfig) -> Result<()> {
-        self.send(REQ_SIGGEN_SET_CONFIG, 0, WINDEX_OUTPUT, &cfg.encode())
+        self.send(&vc::MEAS::SIGGEN_CONFIG, 0, &cfg.encode())
     }
 
     /// SIGGEN_CTL_*: STOP fades out, STOP_NOW cuts, START plays the staged
     /// config. Err on a refusal (START without a valid config).
     pub fn siggen_control(&self, action: u16) -> Result<()> {
-        let b = self.get_exact(REQ_SIGGEN_CONTROL, action, WINDEX_OUTPUT, 1, 1)?;
-        if b[0] == 1 { Ok(()) } else { Err(UsbError::InvalidArgument) }
+        let cmd = match action {
+            SIGGEN_CTL_STOP => vc::MEAS::SIGGEN_STOP,
+            SIGGEN_CTL_START => vc::MEAS::SIGGEN_START,
+            SIGGEN_CTL_STOP_NOW => vc::MEAS::SIGGEN_STOP_NOW,
+            _ => return Err(DeviceError::InvalidArgument),
+        };
+        match self.dev()?.set(&cmd, 0, &[], true) {
+            LinkStatus::Ok => Ok(()),
+            s => Err(DeviceError::from(s)),
+        }
     }
 
     pub fn fetch_siggen_status(&self) -> Result<SiggenStatus> {
-        let b = self.get_exact(REQ_SIGGEN_GET_STATUS, 0, WINDEX_OUTPUT, STATUS_SIZE as u16, STATUS_SIZE)?;
-        SiggenStatus::parse(&b).ok_or(UsbError::InvalidArgument)
+        let b = self.dev()?.poll(&vc::MEAS::SIGGEN_STATUS, 0, STATUS_SIZE as u16)?;
+        SiggenStatus::parse(&b).ok_or(DeviceError::ShortRead { expected: STATUS_SIZE, actual: b.len() })
     }
 }
 

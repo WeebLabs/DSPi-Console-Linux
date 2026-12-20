@@ -1,16 +1,20 @@
-//! Device enumeration, selection, and hot-plug detection.
+//! Device enumeration, selection, and hot-plug detection. A selected DSPi
+//! is opened as a `UsbTransport`, which probes what it speaks; the command
+//! layer reaches it only through the `transport::Device` handle.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use log::{info, warn};
-use rusb::{Device, GlobalContext};
+use rusb::{Device as UsbDevice, GlobalContext};
 
-use crate::notify::{NotifyHub, NotifyListener};
-use crate::rta::{RtaHub, RtaWorker};
+use crate::bandwriter::BandWriter;
+use crate::notify::NotifyHub;
 use crate::protocol::{LEGACY_VENDOR_ID, PRODUCT_ID, VENDOR_ID};
+use crate::rta::{RtaHub, RtaWorker};
+use crate::transport::{Device, DeviceError, ProtocolState, RefusalQueue, SessionId, Transport, WriteSequence, USB_SESSION};
 use crate::types::DeviceInfo;
-use crate::usb::{UsbConnection, UsbError};
+use crate::usb::UsbTransport;
 
 /// Manages DSPi device discovery and connection lifecycle.
 pub struct DeviceManager {
@@ -18,8 +22,8 @@ pub struct DeviceManager {
     devices: HashMap<String, DeviceInfo>,
     /// Serial of the selected/active device.
     selected_serial: Option<String>,
-    /// Active USB connection.
-    connection: Option<UsbConnection>,
+    /// The open board, whatever protocol it speaks.
+    transport: Option<Arc<UsbTransport>>,
     /// Vendor ID of the connected device (current or legacy firmware).
     connected_vid: Option<u16>,
     /// Notification packets from the connected device.
@@ -27,13 +31,18 @@ pub struct DeviceManager {
     /// DSPis on the bus that couldn't be opened (no permission: the udev
     /// rule is missing), as of the last scan or poll.
     inaccessible: u32,
-    /// Reads the notification endpoint while connected (holds its own
-    /// reference to the device handle).
-    notify_listener: Option<NotifyListener>,
+    /// Writes the device refused, for the GUI.
+    refusals: Arc<RefusalQueue>,
+    sequence: Arc<WriteSequence>,
+    /// Coalesces FILTER.BAND writes per band.
+    band_writer: Arc<BandWriter>,
     /// Spectrum analyser requests and results.
     rta_hub: Arc<RtaHub>,
     /// Polls the analyser while connected, once started.
     rta_worker: Option<RtaWorker>,
+    /// A scripted board for the command-layer tests.
+    #[cfg(test)]
+    test_transport: Option<Arc<dyn Transport>>,
 }
 
 /// What a USB device turned out to be.
@@ -54,14 +63,24 @@ impl DeviceManager {
         Self {
             devices: HashMap::new(),
             selected_serial: None,
-            connection: None,
+            transport: None,
             connected_vid: None,
             notify_hub: Arc::new(NotifyHub::default()),
-            notify_listener: None,
             inaccessible: 0,
+            refusals: Arc::new(RefusalQueue::default()),
+            sequence: Arc::new(WriteSequence::default()),
+            band_writer: Arc::new(BandWriter::new()),
             rta_hub: Arc::new(RtaHub::default()),
             rta_worker: None,
+            #[cfg(test)]
+            test_transport: None,
         }
+    }
+
+    /// Attach a scripted transport in place of a USB board (tests only).
+    #[cfg(test)]
+    pub(crate) fn attach_for_test(&mut self, t: Arc<dyn Transport>) {
+        self.test_transport = Some(t);
     }
 
     /// The spectrum analyser's shared state.
@@ -75,9 +94,48 @@ impl DeviceManager {
         if self.rta_worker.is_some() {
             return;
         }
-        if let Some(conn) = &self.connection {
-            self.rta_worker = Some(RtaWorker::start(conn.shared_handle(), conn.bus(), Arc::clone(&self.rta_hub)));
+        if let Some(dev) = self.device() {
+            self.rta_worker = Some(RtaWorker::start(dev, Arc::clone(&self.rta_hub)));
         }
+    }
+
+    /// Refused writes waiting for the GUI.
+    pub fn refusals(&self) -> Arc<RefusalQueue> {
+        Arc::clone(&self.refusals)
+    }
+
+    pub fn band_writer(&self) -> Arc<BandWriter> {
+        Arc::clone(&self.band_writer)
+    }
+
+    /// The command handle of a connected board that speaks the paged
+    /// protocol. None for no board, a legacy board or an unknown one: none
+    /// of those may be sent any command.
+    pub fn device(&self) -> Option<Device> {
+        let t = self.transport()?;
+        if !t.is_connected() || !t.protocol().is_paged() {
+            return None;
+        }
+        Some(Device::new(t, Arc::clone(&self.refusals), Arc::clone(&self.sequence)))
+    }
+
+    /// The open board's transport, whatever it speaks.
+    pub fn transport(&self) -> Option<Arc<dyn Transport>> {
+        #[cfg(test)]
+        if let Some(t) = &self.test_transport {
+            return Some(Arc::clone(t));
+        }
+        self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)
+    }
+
+    /// What the open board speaks (Unknown when none is open).
+    pub fn protocol(&self) -> ProtocolState {
+        self.transport().map(|t| t.protocol()).unwrap_or(ProtocolState::Unknown)
+    }
+
+    /// This console's session on the open link, for echo suppression.
+    pub fn session(&self) -> SessionId {
+        self.transport.as_ref().map(|t| t.session()).unwrap_or(USB_SESSION)
     }
 
     /// The queue the notification listener fills.
@@ -114,7 +172,7 @@ impl DeviceManager {
     }
 
     /// Probe a single USB device to check if it's a DSPi device.
-    fn probe_device(device: &Device<GlobalContext>) -> Probe {
+    fn probe_device(device: &UsbDevice<GlobalContext>) -> Probe {
         let Ok(desc) = device.device_descriptor() else { return Probe::Other };
         if !is_dspi(desc.vendor_id(), desc.product_id()) {
             return Probe::Other;
@@ -146,12 +204,13 @@ impl DeviceManager {
         Probe::Dspi(info)
     }
 
-    /// Select and open a specific device by serial number.
-    pub fn select_device(&mut self, serial: &str) -> Result<(), UsbError> {
+    /// Select and open a specific device by serial number, and probe what it
+    /// speaks (blocks while a freshly booted board settles, up to ~1.5 s).
+    pub fn select_device(&mut self, serial: &str) -> Result<(), DeviceError> {
         // Close existing connection
         self.disconnect();
 
-        let device_list = rusb::DeviceList::new().map_err(UsbError::Rusb)?;
+        let device_list = rusb::DeviceList::new().map_err(|_| DeviceError::NotConnected)?;
         for device in device_list.iter() {
             let desc = match device.device_descriptor() {
                 Ok(d) => d,
@@ -170,18 +229,19 @@ impl DeviceManager {
             };
             if dev_serial == serial {
                 let _ = handle.claim_interface(crate::protocol::VENDOR_INTERFACE);
-                let connection = UsbConnection::new(handle);
-                self.notify_listener =
-                    Some(NotifyListener::start(connection.shared_handle(), Arc::clone(&self.notify_hub)));
-                self.connection = Some(connection);
+                self.notify_hub.reset();
+                let sink = Arc::clone(&self.notify_hub) as Arc<dyn crate::transport::NotificationSink>;
+                let legacy_vid = desc.vendor_id() == LEGACY_VENDOR_ID;
+                let transport = UsbTransport::open(handle, legacy_vid, sink);
+                self.transport = Some(transport);
                 self.connected_vid = Some(desc.vendor_id());
                 self.selected_serial = Some(serial.to_owned());
-                info!("Connected to DSPi device: {serial}");
+                info!("Opened DSPi device {serial}: {:?}", self.protocol());
                 return Ok(());
             }
         }
 
-        Err(UsbError::NotConnected)
+        Err(DeviceError::NotConnected)
     }
 
     /// Close current device connection.
@@ -190,8 +250,9 @@ impl DeviceManager {
             info!("Disconnected from DSPi device: {serial}");
         }
         self.rta_worker = None;
-        self.notify_listener = None;
-        self.connection = None;
+        if let Some(t) = self.transport.take() {
+            t.close();
+        }
         self.connected_vid = None;
         // Retain selected_serial for auto-reconnect
     }
@@ -201,14 +262,9 @@ impl DeviceManager {
         self.connected_vid
     }
 
-    /// Check if currently connected to a device.
+    /// A board is open (it may still be a legacy one; see `protocol`).
     pub fn is_connected(&self) -> bool {
-        self.connection.is_some()
-    }
-
-    /// Get a reference to the active USB connection.
-    pub fn connection(&self) -> Option<&UsbConnection> {
-        self.connection.as_ref()
+        self.transport().is_some_and(|t| t.is_connected())
     }
 
     /// Get the selected serial number (retained even after disconnect for auto-reconnect).
@@ -255,7 +311,7 @@ impl DeviceManager {
 
         // Handle auto-reconnect on arrival
         let should_reconnect = match &self.selected_serial {
-            Some(sel) => self.connection.is_none() && arrivals.contains(sel),
+            Some(sel) => self.transport.is_none() && arrivals.contains(sel),
             None => false,
         };
         if should_reconnect {
@@ -266,12 +322,9 @@ impl DeviceManager {
 
         // Handle disconnect on departure
         for dep in &departures {
-            if Some(dep.as_str()) == self.selected_serial.as_deref() && self.connection.is_some() {
+            if Some(dep.as_str()) == self.selected_serial.as_deref() && self.transport.is_some() {
                 info!("Selected device departed: {dep}");
-                self.rta_worker = None;
-                self.notify_listener = None;
-                self.connection = None;
-                self.connected_vid = None;
+                self.disconnect();
             }
         }
 

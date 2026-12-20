@@ -31,7 +31,6 @@ AppWindow {
     readonly property var params: bridge.subharmParams
     readonly property bool active: params[pEnabled] > 0
     readonly property int numOut: bridge.numOutputChannels
-    readonly property int pdm: numOut - 1
     readonly property int mask: params[pMask]
     readonly property int selectMode: params[pSelect]
 
@@ -511,13 +510,11 @@ AppWindow {
         id: outputPresetMenu
         parent: Overlay.overlay
         items: [
-            { key: "sub", text: "Sub only (Recommended)" },
             { key: "all", text: "All Outputs" },
             { key: "none", text: "None" }
         ]
         onTriggered: {
-            if (key === "sub") bridge.setSubharmParam(win.pMask, 1 << win.pdm)
-            else if (key === "all") bridge.setSubharmParam(win.pMask, (1 << win.numOut) - 1)
+            if (key === "all") bridge.setSubharmParam(win.pMask, (1 << win.numOut) - 1)
             else if (key === "none") bridge.setSubharmParam(win.pMask, 0)
         }
     }

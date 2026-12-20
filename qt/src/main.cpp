@@ -239,7 +239,7 @@ int main(int argc, char *argv[])
 #endif
     app.setApplicationName("DSPi Console");
     app.setOrganizationName("DSPi");
-    app.setApplicationVersion("1.1.6-beta4");   // firmware release this Console targets
+    app.setApplicationVersion("1.1.7-beta3");   // firmware release this Console targets
 #ifndef Q_OS_MACOS
     // The Wayland app id, matched to dspi-console.desktop for the taskbar icon
     app.setDesktopFileName(QStringLiteral("dspi-console"));

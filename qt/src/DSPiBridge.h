@@ -32,6 +32,10 @@ class DSPiBridge : public QObject
 
     // Connection / device
     Q_PROPERTY(bool connected READ connected NOTIFY statusChanged)
+    // A board is open over USB, whatever it speaks. `connected` is only a
+    // board this Console can drive (paged protocol); a 1.1.6 board is open
+    // but never connected, so only the firmware update reaches it.
+    Q_PROPERTY(bool deviceOpen READ deviceOpen NOTIFY statusChanged)
     // The live settings differ from the active preset (the `*` after its name)
     Q_PROPERTY(bool presetDirty READ presetDirty NOTIFY presetDirtyChanged)
     // Why the last connection attempt failed ("" if it didn't)
@@ -134,6 +138,7 @@ public:
 
     // Property getters
     bool connected() const;
+    bool deviceOpen() const;
     QString selectedSerial() const;
     QStringList availableSerials() const;
     int inaccessibleDevices() const { return m_inaccessible; }
@@ -234,7 +239,6 @@ public:
     Q_INVOKABLE bool outputMuted(int idx) const;
     Q_INVOKABLE float outputGainDB(int idx) const;
     Q_INVOKABLE float outputDelayMS(int idx) const;
-    Q_INVOKABLE bool isPdmOutput(int idx) const;
 
     // Matrix (input index, output index)
     Q_INVOKABLE bool matrixRouting(int input, int output) const;
@@ -358,6 +362,10 @@ public:
     Q_INVOKABLE int setI2sRxPin(int pair, int pin);
     Q_INVOKABLE int setI2sInputChannels(int channels);
     Q_INVOKABLE int setAdatInputEnabled(bool enabled);
+    // Input block switches (INPUT.SPDIF_RX_ENABLE / I2S_RX_ENABLE): a source
+    // is selectable only while its block is on. PIN_CONFIG_* status.
+    Q_INVOKABLE int setSpdifRxEnabled(bool enabled);
+    Q_INVOKABLE int setI2sInputEnabled(bool enabled);
     Q_INVOKABLE int setAdatInputPin(int pin);
     Q_INVOKABLE int setAdatInputClockMode(int mode);
     Q_INVOKABLE void setInputRate(int index);
@@ -386,11 +394,8 @@ public:
     Q_INVOKABLE QVariantList fetchSubharmMeter();         // 0..1 per output
 
     // Matrix helpers
-    Q_INVOKABLE void directRouting();          // input k -> output k at 0 dB, PDM off
+    Q_INVOKABLE void directRouting();          // input k -> output k at 0 dB
     Q_INVOKABLE void clearRouting();           // disconnect all, keep gains/polarity
-    // Outputs that would be switched off to enable `output` (PDM vs Core 1 EQ worker)
-    Q_INVOKABLE QVariantList core1ConflictOutputs(int output) const;
-    Q_INVOKABLE void enableOutputResolvingConflict(int output);
 
     // Input stereo-pair links (IN1/2, IN3/4, ...). A linked pair mirrors
     // preamp and filter edits. Every pair starts unlinked; links are
@@ -549,6 +554,9 @@ private:
     static void hotplugCallback(uint8_t event, const char *serial, void *userData);
     static void notifyCallback(void *userData);
     void scheduleNotifications();
+    static void refusalCallback(void *userData);
+    void processRefusals();
+    bool m_resyncPending = false;
 };
 
 #endif // DSPIBRIDGE_H

@@ -1,0 +1,1693 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Living Room",
+    "savedUtc": "2026-12-01T10:00:00Z",
+    "appVersion": "1.1.7-beta3",
+    "platform": "RP2350",
+    "firmwareVersion": "1.1.7-beta3",
+    "wireFormatVersion": 38,
+    "inputChannelCount": 8,
+    "outputChannelCount": 8,
+    "masterVolumeMode": 1,
+    "outputConfigMode": 0
+  },
+  "global": {
+    "inputPreampsDb": [
+      -3,
+      -3,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "bypass": false,
+    "masterVolumeDb": -20,
+    "userVolumeDb": -6,
+    "inputSource": 7,
+    "lgSoundSyncEnabled": false,
+    "inputPairLinked": [
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "loudness": {
+    "enabled": false,
+    "refSpl": 83,
+    "intensityPct": 100,
+    "outputMask": 3
+  },
+  "crossfeed": {
+    "enabled": false,
+    "preset": 0,
+    "freqHz": 700,
+    "feedDb": 4.5,
+    "itd": true,
+    "outputPairMask": 1
+  },
+  "leveller": {
+    "enabled": false,
+    "speed": 0,
+    "lookahead": true,
+    "amountPct": 50,
+    "maxGainDb": 15,
+    "gateDb": -96,
+    "detectorMask": 255,
+    "applyMask": 255
+  },
+  "psybass": {
+    "enabled": false,
+    "cutoffHz": 80,
+    "harmonicsDb": 0,
+    "driveDb": 6,
+    "characterPct": 50,
+    "originalDb": 0,
+    "outputMask": 3
+  },
+  "upmix": {
+    "enabled": true,
+    "centerMode": 1,
+    "surroundMode": 2,
+    "strengthPct": 80,
+    "centerWidthPct": 25,
+    "thresholdPct": 30,
+    "attackMs": 10,
+    "releaseMs": 100,
+    "detectorHpfHz": 200,
+    "surroundDelayMs": 12,
+    "surroundHpfHz": 300,
+    "surroundLpfHz": 7000,
+    "decorrPct": 90,
+    "presenceDb": -1.5,
+    "sourceA": 0,
+    "sourceB": 1,
+    "activeCounts": 1,
+    "backOffsetMs": 3,
+    "routes": [
+      {
+        "outputMask": 4,
+        "trimDb": 0,
+        "invert": false
+      },
+      {
+        "outputMask": 8,
+        "trimDb": 0,
+        "invert": false
+      },
+      {
+        "outputMask": 16,
+        "trimDb": -3,
+        "invert": false
+      },
+      {
+        "outputMask": 0,
+        "trimDb": 0,
+        "invert": false
+      },
+      {
+        "outputMask": 0,
+        "trimDb": 0,
+        "invert": false
+      },
+      {
+        "outputMask": 64,
+        "trimDb": -6,
+        "invert": true
+      },
+      {
+        "outputMask": 128,
+        "trimDb": -6,
+        "invert": false
+      }
+    ],
+    "additionalProfiles": [
+      {
+        "enabled": false,
+        "centerMode": 1,
+        "surroundMode": 2,
+        "strengthPct": 60,
+        "centerWidthPct": 25,
+        "thresholdPct": 30,
+        "attackMs": 10,
+        "releaseMs": 100,
+        "detectorHpfHz": 200,
+        "surroundDelayMs": 12,
+        "surroundHpfHz": 300,
+        "surroundLpfHz": 7000,
+        "decorrPct": 90,
+        "presenceDb": -1.5,
+        "sourceA": 2,
+        "sourceB": 3,
+        "activeCounts": 2,
+        "backOffsetMs": 3,
+        "routes": [
+          {
+            "outputMask": 1,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          },
+          {
+            "outputMask": 0,
+            "trimDb": 0,
+            "invert": false
+          }
+        ]
+      }
+    ]
+  },
+  "subharm": {
+    "enabled": false,
+    "lowDb": 0,
+    "highDb": 0,
+    "topDb": -60,
+    "boostDb": 0,
+    "outputMask": 4,
+    "selectMode": 0,
+    "selectDepthPct": 100,
+    "selectHoldMs": 150,
+    "ceilingDb": 0,
+    "linkPairs": true
+  },
+  "tube": {
+    "enabled": false,
+    "outputMask": 3,
+    "tubeType": 0,
+    "driveDb": 0,
+    "biasPct": 50,
+    "asymDb": 0,
+    "hardnessPct": 50,
+    "sagPct": 0,
+    "rectifier": 0,
+    "xfmrEnabled": false,
+    "xfmrDamping": 0.5,
+    "xfmrResHz": 20000,
+    "mixPct": 100,
+    "trimDb": 0
+  },
+  "spatial": {
+    "enabled": true,
+    "mode": 1,
+    "pairMask": 1,
+    "widthPct": 250,
+    "bassWidthPct": 150,
+    "shelfHz": 700,
+    "spanDeg": 10,
+    "attenDb": 3,
+    "midPct": 100,
+    "trimDb": 0
+  },
+  "decode": {
+    "enabled": false,
+    "drcMode": 2,
+    "dialnormMode": 0
+  },
+  "channels": [
+    {
+      "channelId": 0,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 0,
+      "inputIndex": 0,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [
+        {
+          "type": 1,
+          "freqHz": 120,
+          "q": 1.4,
+          "gain": 3.5,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 1,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 1,
+      "inputIndex": 1,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 11,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 2,
+      "inputIndex": 2,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 12,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 3,
+      "inputIndex": 3,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 13,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 4,
+      "inputIndex": 4,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 14,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 5,
+      "inputIndex": 5,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 15,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 6,
+      "inputIndex": 6,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 16,
+      "name": "",
+      "isOutput": false,
+      "eqChannel": 7,
+      "inputIndex": 7,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 2,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 8,
+      "outputIndex": 0,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": true,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 1
+      },
+      "eq": [],
+      "crossover": []
+    },
+    {
+      "channelId": 3,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 9,
+      "outputIndex": 1,
+      "delayMs": 0.5,
+      "gainDb": -2,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": true,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 1
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 4,
+      "name": "Sub",
+      "isOutput": true,
+      "eqChannel": 10,
+      "outputIndex": 2,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": [
+        {
+          "type": 34,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ]
+    },
+    {
+      "channelId": 5,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 11,
+      "outputIndex": 3,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 6,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 12,
+      "outputIndex": 4,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 7,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 13,
+      "outputIndex": 5,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 8,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 14,
+      "outputIndex": 6,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    },
+    {
+      "channelId": 9,
+      "name": "",
+      "isOutput": true,
+      "eqChannel": 15,
+      "outputIndex": 7,
+      "delayMs": 0,
+      "gainDb": 0,
+      "muted": false,
+      "enabled": true,
+      "outputDelayMs": 0,
+      "limiter": {
+        "enabled": false,
+        "thresholdDb": -6,
+        "releaseMs": 200,
+        "linkGroup": 0
+      },
+      "eq": [
+        {
+          "type": 2,
+          "freqHz": 80,
+          "q": 0.707,
+          "gain": 4,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        },
+        {
+          "type": 0,
+          "freqHz": 1000,
+          "q": 0.707,
+          "gain": 0,
+          "qp": 0.707,
+          "bypass": false
+        }
+      ],
+      "crossover": []
+    }
+  ],
+  "matrix": [
+    {
+      "input": 0,
+      "output": 0,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 2,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 4,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 6,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 0,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 1,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 3,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 5,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 1,
+      "output": 7,
+      "enabled": true,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 2,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 3,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 4,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 5,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 6,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 0,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 1,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 2,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 3,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 4,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 5,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 6,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    },
+    {
+      "input": 7,
+      "output": 7,
+      "enabled": false,
+      "invert": false,
+      "gainDb": 0
+    }
+  ],
+  "io": {
+    "outputPins": [
+      6,
+      7,
+      8,
+      9
+    ],
+    "outputSlotTypes": [
+      2,
+      0,
+      0,
+      0
+    ],
+    "outputPinsR": [
+      7,
+      6,
+      9,
+      8
+    ],
+    "pwmLevels": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "i2sBckPin": 14,
+    "mckEnabled": false,
+    "mckPin": 13,
+    "mckMultiplier": 128,
+    "i2sClockMode": 0,
+    "i2sClockPinMode": 0,
+    "i2sBckPinSlave": 26,
+    "spdifRxPins": [
+      5,
+      20,
+      21
+    ],
+    "spdifRxPin4": 22,
+    "spdifEnabledExt": 1,
+    "spdifInputEnabled": true,
+    "spdifInputCount": 2,
+    "i2sRxPins": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "i2sInputChannels": 2,
+    "i2sInputRateHz": 48000,
+    "i2sInputEnabled": true,
+    "adatEnabled": false,
+    "adatPin": 12,
+    "adatInputEnabled": false,
+    "adatInputPin": 255,
+    "adatInputClockMode": 0,
+    "dacHwMute": {
+      "enabled": false,
+      "activeLow": true,
+      "pin": 255,
+      "holdMs": 0,
+      "releaseMs": 0
+    }
+  }
+}
