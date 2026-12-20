@@ -22,6 +22,7 @@ pub mod monitor;
 pub mod presetfile;
 pub mod filterfile;
 pub mod cs;
+pub mod link;
 pub mod presetdiff;
 pub mod state;
 pub mod types;
