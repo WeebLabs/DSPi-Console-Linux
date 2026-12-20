@@ -8,6 +8,8 @@
 //!   notification relay, snapshot cache, locks, auth), with no sockets and no
 //!   async runtime; a server drives it.
 
+pub mod client;
+pub mod client_ffi;
 pub mod dnssd;
 pub mod ffi;
 pub mod fixture_device;
