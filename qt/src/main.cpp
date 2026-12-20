@@ -37,6 +37,7 @@
 #include "MeterItem.h"
 #include "WindowEffects.h"
 #include "TextFocusReleaser.h"
+#include "AppUpdater.h"
 
 static void setPlatformDarkMode()
 {
@@ -390,6 +391,7 @@ int main(int argc, char *argv[])
     StatsController stats(&bridge);
     MonitorModel monitor(&bridge);
     ConfigFiles configFiles(&bridge);
+    AppUpdater updater;
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("bridge", &bridge);
@@ -408,6 +410,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("stats", &stats);
     engine.rootContext()->setContextProperty("monitor", &monitor);
     engine.rootContext()->setContextProperty("configFiles", &configFiles);
+    engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("isMacOS", isMacOS);
 #ifdef Q_OS_MACOS
     // The native Console's colours, read by the MacColors singleton
@@ -430,6 +433,8 @@ int main(int argc, char *argv[])
     engine.load(QUrl(QStringLiteral("qrc:/qml/main.qml")));
     if (engine.rootObjects().isEmpty())
         return -1;
+    // Software Update: the launch check and the daily repeat
+    updater.start();
 
     auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     setupPlatformEffects(mainWindow);

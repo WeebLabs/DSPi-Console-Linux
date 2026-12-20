@@ -29,6 +29,9 @@ add_executable(DSPiConsole
     src/ConfigFiles.cpp
     src/MeterItem.cpp
     src/WindowEffects.cpp
+    src/AppUpdater.cpp
+    src/UpdateFeed.cpp
+    src/Ed25519.cpp
     resources.qrc
 )
 
@@ -78,6 +81,15 @@ elseif(UNIX)
         message(STATUS "KDE Frameworks not found — blur-behind disabled")
     endif()
 endif()
+
+# ── Unit tests (ctest) ──
+# Software Update: version ordering, the release offered, the signature
+# check and the AppImage install against a local feed
+enable_testing()
+add_executable(update_tests tests/update_tests.cpp src/AppUpdater.cpp src/UpdateFeed.cpp src/Ed25519.cpp)
+target_include_directories(update_tests PRIVATE src/)
+target_link_libraries(update_tests PRIVATE Qt5::Core Qt5::Network)
+add_test(NAME update_tests COMMAND update_tests)
 
 # ── Install and packages (Linux) ──
 # `cmake --install` lays out a system install; `cpack -G DEB` / `cpack -G RPM`

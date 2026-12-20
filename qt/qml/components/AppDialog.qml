@@ -116,6 +116,9 @@ Popup {
                     text: dlg.message
                     font.pixelSize: 13
                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.65)
+                    // A message may carry a link (<a href>), e.g. release notes
+                    linkColor: isMacOS ? MacColors.link : "#3a96ff"
+                    onLinkActivated: Qt.openUrlExternally(link)
                 }
                 TextField {
                     id: input

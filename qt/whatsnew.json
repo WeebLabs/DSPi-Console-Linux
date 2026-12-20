@@ -1,5 +1,106 @@
 [
   {
+    "version": "1.1.7-beta3",
+    "headline": "Wi-Fi control, Bluetooth audio and PWM outputs",
+    "items": [
+      "On a Pico W or Pico 2 W board, Console can control the DSPi over Wi-Fi with no USB cable. Meters and the spectrum analyser work too.",
+      "Set up the network and Wi-Fi control under Settings > Wireless, with the board plugged in over USB.",
+      "When you unplug the USB cable, Console carries on over Wi-Fi. Plug it back in and Console returns to USB.",
+      "One Console controls a board over Wi-Fi at a time. If another computer holds it, Console names that computer and offers Take Control.",
+      "Allow Any Console on This Network lets any Console on your network control the board.",
+      "Firmware updates still need a USB connection.",
+      "Reset Wireless Settings forgets the network and every Bluetooth pairing, and turns Wi-Fi control and Bluetooth off.",
+      "A phone or tablet can play to the board over Bluetooth. Set it up under Settings > Inputs > Bluetooth Input.",
+      "Bluetooth is a choice in the source menu. The phone's volume sets the User Volume.",
+      "Auto Switch changes to Bluetooth when a phone starts playing, and back to the previous input when it disconnects.",
+      "Forget Pairings removes every paired phone and leaves the Wi-Fi network alone.",
+      "Displays can show the track, artist, play state and progress. Control Surfaces can select Bluetooth and control playback.",
+      "Text Scroll Speed sets how fast long text scrolls on a display.",
+      "Any output slot can now be PWM, with Low, Medium or High quality.",
+      "A PWM output uses two neighbouring pins, one per channel. The pin menu lists them as pairs.",
+      "PWM needs an output latency of 3 ms or more.",
+      "The PDM subwoofer output is gone. RP2350 boards now have 8 outputs and RP2040 boards have 4.",
+      "Presets that used the PDM output still load, without that output."
+    ]
+  },
+  {
+    "version": "1.1.7-beta2",
+    "headline": "AC-3 and DTS decoding on the S/PDIF input",
+    "items": [
+      "On an RP2350 board, the S/PDIF input decodes AC-3 and DTS to six channels: L, R, C, LFE, Ls and Rs, on inputs 1 to 6.",
+      "Switch decoding on or off under Settings > Inputs > AC-3 / DTS Decoding. When it is off, these streams are muted.",
+      "Dynamic Range Control applies an AC-3 stream's built-in compression. Off keeps the full dynamic range.",
+      "Dialogue Normalisation evens out dialogue levels across programmes, like an AV receiver.",
+      "Decoding adds 32 ms of delay for AC-3 and 16 ms for DTS.",
+      "While a stream decodes, latency targets below 4 ms run as 4 ms.",
+      "An RP2040 board detects AC-3 and DTS and mutes them, so they never play as noise.",
+      "Stats shows the incoming stream's format and, while it decodes, the decode load.",
+      "Source Names no longer shows GPIO 255 for an ADAT input with no pin."
+    ]
+  },
+  {
+    "version": "1.1.7-beta1",
+    "headline": "A new protocol, input switches and the Stereo Spatializer",
+    "items": [
+      "Firmware 1.1.7 changes how Console and the board talk to each other. Update Console on every computer that controls the board, then install the firmware.",
+      "An older Console cannot see a board running 1.1.7. A DSPi Link hub running an older Console will not list one.",
+      "Console still recognises a board running 1.1.6 and can update it. Plug the board into the computer that runs the update.",
+      "When the board refuses a change, the status bar explains why. The controls then return to the board's actual settings.",
+      "Pin menus come from the board itself, so they offer only the pins it will accept.",
+      "A pin held by another function appears greyed out, with that function's name.",
+      "The Pin Overview lists stored pins as well as the pins in use.",
+      "A function that is switched off keeps its pin but does not hold it. Another function can use that pin meanwhile.",
+      "Each input has its own switch under Settings > Inputs. S/PDIF can run up to four inputs.",
+      "The source menu offers only the inputs that are switched on.",
+      "The Stereo Upmixer has two profiles, each with its own source pair and input channel counts.",
+      "Choose an upmixer layout from 3.0 to Vocal Cut, then click a speaker in the room to choose its outputs.",
+      "The upmixer no longer takes over rows of the matrix.",
+      "The new Stereo Spatializer is under Effects in the menu (Ctrl+Shift+R). Width widens or narrows the stereo image.",
+      "Crosstalk Cancellation lets a pair of speakers place sound beyond their own positions.",
+      "DSPi Link follows version 1.3 of its protocol. A new hub starts with open access.",
+      "Pairing is under Settings > Networking. Changing it asks every client to pair again.",
+      "Only the hub's own web page can control a DSPi Link hub. Other web pages on your network cannot.",
+      "A board shared by another hub must be updated on the computer it is plugged into.",
+      "When the board or hub is briefly busy, Console sends the command again.",
+      "The spectrum analyser can show several channels through an ESP32 bridge.",
+      "Software Update can offer beta releases. The option is under Settings > Software Update and is on by default."
+    ]
+  },
+  {
+    "version": "1.1.6",
+    "headline": "Choose your latency, and name your board and its inputs",
+    "items": [
+      "Settings > Global Parameters has a Latency section. Pick a target from 0.67 ms to 8 ms; the default is 4 ms. The 0.67 and 1 ms options suit S/PDIF, I2S and ADAT inputs, and run as 2 ms on USB.",
+      "Stats has an Output Ring Health section showing the fill target, underruns, the lowest fill and the worst input gaps, so you can tell whether a latency setting holds up.",
+      "Give the board its own name under Settings > Global Parameters > Device Name. The device menu and DSPi Link hubs show it.",
+      "Rename input sources under Settings > Inputs > Source Names, or right-click the source picker in the sidebar. The names appear wherever Console names a source.",
+      "Control Surfaces can drive the output limiter, save the active preset, and set the target latency. The Input & Presets family is now called Device.",
+      "Display pages for filter parameters can choose which band they show, and the page table fits each page on one line.",
+      "Hubs that change address are followed without a restart, and a hub that loses power drops off the device list within seconds.",
+      "On the RP2040, level meters and clip indicators no longer read 6 dB hot, so full-volume USB playback stops showing false clipping, and the signal generator plays at the level you set.",
+      "A bypassed EQ band no longer stays bypassed after a factory reset, a preset delete or loading an empty slot.",
+      "Outputs on a mixed S/PDIF and I2S layout no longer fall silent after the computer pauses playback."
+    ]
+  },
+  {
+    "version": "1.1.6-beta5",
+    "headline": "Share your DSPi on the network, and Console now updates itself",
+    "items": [
+      "DSPi Link shares the devices plugged into this computer with phones, browsers and other Consoles on your local network. Switch it on under Settings > Networking, then pair each new client with a six-digit code and choose whether it can only watch, change settings, or administer the hub.",
+      "A browser on the same network can open the hub's address to reach a web control page served by Console itself.",
+      "Console can find devices shared by other Consoles on the network and lists them in the device menu, marked with the hub they live on.",
+      "Console can keep running in the system tray as a sharing hub, and can start at login. Turn this on under Settings > Networking.",
+      "Console checks GitHub for new releases. Run as an AppImage, it can download, verify and install them in place; installed from a package, it tells you when one is out. Find it under Settings > Software Update, or choose Check for Updates from Help in the menu.",
+      "When several Consoles watch one device's spectrum analyser, the last one to choose channels drives and the others follow it, with a Take control button, instead of overwriting each other.",
+      "Saving a preset, importing a configuration, learning an IR code or installing firmware now holds other Consoles on DSPi Link off the device until it finishes. A change refused that way says another console is applying changes.",
+      "After a USB board is unplugged, Console switches to a device shared by another hub instead of leaving it unselected in the device menu.",
+      "With firmware beta 5, slave mode tracks an S/PDIF, ADAT or I2S source far more closely and with cleaner output clocks, and the RP2350 accepts 4-channel 24-bit USB audio.",
+      "Changing the computer's volume is once again followed by the device.",
+      "Stats shows S/PDIF and I2S output buffer fill in fine steps.",
+      "I2S input data pins may use GPIOs parked on unused pairs, which are listed under Unused pairs."
+    ]
+  },
+  {
     "version": "1.1.6-beta4",
     "headline": "Feature parity with the macOS Console",
     "items": [

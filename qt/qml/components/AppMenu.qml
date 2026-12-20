@@ -95,6 +95,7 @@ Popup {
         { text: "Help", icon: "question-circle", help: true, items: [
             { icon: "cap", text: "Getting Started…", window: "gettingStarted", help: true },
             { icon: "sparkles", text: "What's New in DSPi Console", window: "whatsNew", help: true },
+            { icon: "arrow-down-circle", text: "Check for Updates…", action: "checkForUpdates", always: true, help: true },
             { sep: true },
             { icon: "github", text: "DSPi Console on GitHub", window: "url:https://github.com/WeebLabs/DSPi-Console-Linux", help: true },
             { icon: "github", text: "DSPi Firmware on GitHub", window: "url:https://github.com/WeebLabs/DSPi", help: true }
@@ -137,6 +138,7 @@ Popup {
         case "factoryReset": factoryResetRequested(); break
         case "clearFavorites": autoeq.clearFavorites(); break
         case "autoeqUpdate": autoeqUpdateRequested(); break
+        case "checkForUpdates": updater.checkInteractively(); break
         default: fileAction(r.action)
         }
     }
