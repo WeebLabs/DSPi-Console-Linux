@@ -26,6 +26,49 @@ SettingsPage {
         return l.map(function(v) { return { text: v + " ms", value: v } })
     }
 
+    // ── Output latency (macOS GlobalSettingsTab latency section) ──
+    readonly property var lat: bridge.latency
+    readonly property bool anyPwm: lat.anySlotPwm === true
+    function latencyMs(us) {
+        return us % 1000 === 0 ? (us / 1000) + " ms" : (us / 1000).toFixed(2) + " ms"
+    }
+    function latencyOption(id) {
+        var o = lat.options || []
+        for (var i = 0; i < o.length; i++) if (o[i].id === id) return o[i]
+        return null
+    }
+    readonly property var latencyOptions: {
+        var o = lat.options || [], list = []
+        for (var i = 0; i < o.length; i++) {
+            var t = latencyMs(o[i].latencyUs)
+            if ((o[i].flags & 0x02) && anyPwm) t += " (unavailable with PWM)"
+            else if (o[i].id === 5) t += " (default)"
+            list.push({ text: t, value: o[i].id })
+        }
+        // A stored id the table doesn't list
+        if (ctx && ctx.latencyId !== 0 && latencyOption(ctx.latencyId) === null) list.push({ text: "-", value: ctx.latencyId })
+        return list
+    }
+    readonly property string latencyCaption: {
+        var text = "Lower values reduce the delay from input to output. Higher values may benefit sources exhibiting high jitter in the event of audio stutters."
+        var sel = ctx ? latencyOption(ctx.latencyId) : null
+        if (sel && (sel.flags & 0x80) && sel.effectiveUs !== sel.latencyUs)
+            text += " At the current sample rate the output buffer is smaller than this, so it runs as " + latencyMs(sel.effectiveUs) + "."
+        text += " Values less than 2ms have no effect upon USB Audio."
+        if (anyPwm) {
+            text += " Values below 3 ms are unavailable while any output slot is set to PWM."
+            if (sel && (sel.flags & 0x02))
+                text += " The selected value is kept but runs as " + latencyMs(lat.effectiveUs) + " until no slot is PWM."
+        }
+        return text
+    }
+    // What the options run as follows the source and the slot types: read
+    // the table again when the page shows and when those change
+    onVisibleChanged: if (visible) bridge.refreshOutputLatency()
+    readonly property int sourceNow: bridge.inputSource
+    onSourceNowChanged: if (visible) bridge.refreshOutputLatency()
+    onAnyPwmChanged: if (visible) bridge.refreshOutputLatency()
+
     readonly property var presetOptions: {
         bridge.presetOccupied
         var o = []
@@ -35,6 +78,25 @@ SettingsPage {
             o.push({ text: (i + 1) + ". " + label, value: i })
         }
         return o
+    }
+
+    // The board's own name (macOS "Device Name", first on the page)
+    SettingsSection {
+        visible: bridge.deviceNameSupported
+        title: "Device Name"
+        icon: "chip"
+        enabled: bridge.connected
+        footnote: "Stored on the device, so it keeps this name on any computer. Shown in the device picker and on the front panel."
+        SettingsRow {
+            title: "Name"
+            detail: "Serial " + bridge.selectedSerial
+            NameField {
+                name: ctx && ctx.deviceNameEdit !== undefined ? ctx.deviceNameEdit : bridge.deviceName
+                pending: ctx ? ctx.pendingDeviceName !== undefined : false
+                clearHelp: "Remove the name"
+                onEdited: ctx.deviceNameEdit = text
+            }
+        }
     }
 
     SettingsSection {
@@ -52,6 +114,25 @@ SettingsPage {
             options: page.presetOptions
             value: ctx ? ctx.defaultSlot : 0
             onChosen: ctx.edit("defaultSlot", value)
+        }
+    }
+
+    SettingsSection {
+        visible: page.lat.supported === true && (page.lat.options || []).length > 0
+        title: "Latency"
+        icon: "clock"
+        enabled: bridge.connected
+        footnote: page.latencyCaption
+        SettingsChoiceRow {
+            title: "Target"
+            options: page.latencyOptions
+            value: ctx ? ctx.latencyId : 0
+            // An option PWM rules out can't be picked while a slot is PWM
+            onChosen: {
+                var o = page.latencyOption(value)
+                if (page.anyPwm && o && (o.flags & 0x02)) return
+                ctx.edit("latencyId", value)
+            }
         }
     }
 
@@ -101,6 +182,8 @@ SettingsPage {
             checked: ctx ? ctx.dacEnabled : false
             onToggled: {
                 ctx.edit("dacEnabled", checked)
+                // The firmware refuses a hold under 1 ms: enable with 5 ms (macOS)
+                if (checked && ctx.dacHoldMs < 1) ctx.edit("dacHoldMs", 5)
                 // No pin yet: take the first free one
                 if (checked && ctx.dacPin === 0xFF) {
                     var o = ctx.pinOptions(0xFF)

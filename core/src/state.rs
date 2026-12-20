@@ -222,6 +222,23 @@ pub struct DspState {
     // ── Core 1 mode ─────────────────────────────────────────────────
     pub core1_mode: u8,
 
+    // ── Names (preset directory, not the bulk image) ────────────────
+    /// SYS.DEVICE_NAME answers 32 bytes.
+    pub device_name_supported: bool,
+    /// The board's own name, NUL padded; empty = unnamed.
+    pub device_name: [u8; NAME_LEN],
+    /// INPUT.SOURCE_NAME answers 32 bytes for source 0.
+    pub source_names_supported: bool,
+    /// User name of each input source (`INPUT_SOURCE_*`); empty = built-in.
+    pub source_names: [[u8; NAME_LEN]; SOURCE_NAME_SLOTS],
+
+    // ── Output latency (flash directory, not the bulk image) ────────
+    /// OUTPUT.LATENCY_STATUS answered.
+    pub latency_supported: bool,
+    pub latency: LatencyStatus,
+    pub latency_option_count: u8,
+    pub latency_options: [LatencyOption; MAX_LATENCY_OPTIONS],
+
     // ── Presets ─────────────────────────────────────────────────────
     pub preset_occupied: u16,
     pub preset_names: [[u8; CHANNEL_NAME_LEN]; MAX_PRESETS],
@@ -344,6 +361,14 @@ impl Default for DspState {
             i2c: I2cConfig::default(),
             ctrl_status: CtrlIfaceStatus::default(),
             core1_mode: 0,
+            device_name_supported: false,
+            device_name: [0; NAME_LEN],
+            source_names_supported: false,
+            source_names: [[0; NAME_LEN]; SOURCE_NAME_SLOTS],
+            latency_supported: false,
+            latency: LatencyStatus { requested_id: 0, effective_id: 0, effective_us: 0, target_frames: 0, batch_frames: 0, pending: false, option_count: 0 },
+            latency_option_count: 0,
+            latency_options: [LatencyOption { id: 0, flags: 0, latency_us: 0, batch_us: 0, effective_us: 0 }; MAX_LATENCY_OPTIONS],
             preset_occupied: 0,
             preset_names: [[0u8; CHANNEL_NAME_LEN]; MAX_PRESETS],
             active_preset_slot: 0,
@@ -384,6 +409,26 @@ impl DspState {
             Some(ch - self.num_input_channels)
         } else {
             None
+        }
+    }
+
+    /// The name a source shows: the user's name when set, else the built-in
+    /// one (macOS `inputSourceTitle`).
+    pub fn source_title(&self, source: u8) -> String {
+        if let Some(n) = self.source_names.get(source as usize) {
+            let end = n.iter().position(|&b| b == 0).unwrap_or(n.len());
+            if end > 0 {
+                return String::from_utf8_lossy(&n[..end]).into_owned();
+            }
+        }
+        match source {
+            0 => "USB".into(),
+            1 => if self.spdif_rx_count > 1 { "S/PDIF 1".into() } else { "S/PDIF".into() },
+            2 => "I2S".into(),
+            3 => "ADAT".into(),
+            4..=6 => format!("S/PDIF {}", source - 2),
+            7 => "Bluetooth".into(),
+            _ => format!("Source {source}"),
         }
     }
 

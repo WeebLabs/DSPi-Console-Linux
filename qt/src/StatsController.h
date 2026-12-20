@@ -27,9 +27,9 @@ class StatsController : public QObject
     Q_PROPERTY(int reconnects READ reconnects NOTIFY infoChanged)
 
 public:
-    // Trace series: S/PDIF consumers 0-3, PDM DMA, PDM ring
-    enum { SeriesCount = 6, PdmDma = 4, PdmRing = 5, HistoryLength = 256 };
-    static constexpr quint8 Absent = 0xFF;
+    // Trace series: output slots 0-3
+    enum { SeriesCount = 4, HistoryLength = 256 };
+    static constexpr float Absent = -1.0f;
 
     explicit StatsController(DSPiBridge *bridge, QObject *parent = nullptr);
 
@@ -40,7 +40,7 @@ public:
     int reconnects() const { return m_reconnects; }
 
     // Oldest first; Absent where the buffer wasn't running
-    const std::array<quint8, HistoryLength> &history(int series) const { return m_history[series]; }
+    const std::array<float, HistoryLength> &history(int series) const { return m_history[series]; }
 
     Q_INVOKABLE void resetWatermarks();
 
@@ -60,13 +60,16 @@ private:
     bool m_watching = false;
     QTimer m_slow, m_fast;
     QVariantMap m_info, m_buffers;
-    std::array<std::array<quint8, HistoryLength>, SeriesCount> m_history;   // oldest first
+    std::array<std::array<float, HistoryLength>, SeriesCount> m_history;   // fill %, oldest first
 
     // Starvation baseline and event times (host clock, ms since epoch)
     bool m_haveStarvation = false;
     quint32 m_starvationTotal = 0;
     qint64 m_lastEvent = 0, m_previousEvent = 0;
     bool m_lgSupported = false;
+    // Buffer fill shown against the 512-frame ring: set with the ring
+    // health read, the feature gate for that ring size (macOS fillOnRingScale)
+    bool m_fillOnRing = false;
 
     QString m_serial;
     bool m_seenDevice = false;
@@ -74,7 +77,7 @@ private:
 };
 
 // One buffer's fill over the last 15 s: the watermark band, a 50 % guide
-// and the trace (dashed for the PDM ring), oldest on the left.
+// and the trace, oldest on the left.
 class BufferTraceItem : public QQuickPaintedItem
 {
     Q_OBJECT

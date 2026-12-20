@@ -64,13 +64,13 @@ AppWindow {
             { id: "overview", title: "Overview", icon: isMacOS ? "chip-fill" : "pins", tint: isMacOS ? "#627080" : "#636366", needsDevice: true,
               source: "settings/pages/OverviewPage.qml", keywords: "gpio pins map assignments in use free" },
             { id: "inputs", title: "Inputs", icon: "input", tint: "#04856f", needsDevice: true,
-              source: "settings/pages/InputsPage.qml", keywords: "spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv" },
+              source: "settings/pages/InputsPage.qml", keywords: "spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv source names rename label" },
             { id: "outputs", title: "Outputs", icon: isMacOS ? "connector" : "output", tint: isMacOS ? "#0278c7" : "#34c759", needsDevice: true,
               source: "settings/pages/OutputsPage.qml", keywords: "pins gpio spdif i2s pwm adat optical type reset" },
             { id: "i2s", title: "I2S Configuration", icon: isMacOS ? "waveform" : "clock", tint: "#ba3822", needsDevice: true,
               source: "settings/pages/I2SPage.qml", keywords: "bck lrclk bit clock mck master clock multiplier sample rate split unified" },
             { id: "global", title: "Global Parameters", icon: isMacOS ? "drive" : "globe", tint: isMacOS ? "#807701" : "#ff9f0a", needsDevice: true,
-              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset master volume hardware independent dac mute amplifier pop" }
+              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset master volume hardware independent dac mute amplifier pop device name board latency buffer delay target" }
         ]},
         { title: "Control", pages: [
             { id: "surfaces", title: "Control Surfaces", icon: isMacOS ? "dial" : "cs-pot", tint: "#8354a0", needsDevice: true, needs: "cs",
@@ -157,7 +157,9 @@ AppWindow {
 
     // Pending changes for the current device (asked about before a device switch)
     readonly property bool hasPendingChanges: ctx.dirty
-    function discardPending() { ctx.load() }
+    function discardPending() { ctx.load(); ctx.clearNames() }
+    // A rename from the sidebar supersedes any unsaved edit of that source
+    function dropSourceNameEdit(source) { ctx.dropSourceNameEdit(source) }
 
     SettingsContext {
         id: ctx

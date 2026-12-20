@@ -1373,10 +1373,112 @@ pub extern "C" fn dspi_fetch_buffer_stats(core: *mut FfiCore, out: *mut stats::B
     })
 }
 
+/// Re-express a buffer stats packet against the 512-frame output ring
+/// (firmware with the latency setting; the wire keeps a 768-frame scale).
+#[no_mangle]
+pub extern "C" fn dspi_buffer_stats_to_ring(stats: *mut stats::BufferStats) {
+    if stats.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *stats };
+    for o in s.spdif.iter_mut() {
+        *o = o.rescaled_to_ring();
+    }
+}
+
+/// Fill of one buffer slot in %, to frame resolution.
+#[no_mangle]
+pub extern "C" fn dspi_buffer_precise_fill(slot: *const stats::SpdifBufferStats) -> f64 {
+    if slot.is_null() {
+        return 0.0;
+    }
+    unsafe { &*slot }.precise_fill_pct()
+}
+
+/// The output ring health. Returns 1 and fills `out` when read, 0 on
+/// firmware without it (no latency setting), −1 when a read timed out
+/// (keep what is shown).
+#[no_mangle]
+pub extern "C" fn dspi_fetch_ring_health(core: *mut FfiCore, out: *mut stats::RingHealth) -> i8 {
+    if out.is_null() {
+        return -1;
+    }
+    with_core(core, |c| match c.fetch_ring_health() {
+        Ok(Some(h)) => {
+            unsafe { *out = h };
+            1
+        }
+        Ok(None) => 0,
+        Err(_) => -1,
+    })
+}
+
 /// Restart the buffer watermarks.
 #[no_mangle]
 pub extern "C" fn dspi_reset_buffer_stats(core: *mut FfiCore) -> bool {
     with_core(core, |c| c.reset_buffer_stats().is_ok())
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Output latency and names
+// ═══════════════════════════════════════════════════════════════════
+
+/// Re-read the latency status and option table into the state.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_output_latency(core: *mut FfiCore) -> bool {
+    with_core(core, |c| c.fetch_output_latency().is_ok())
+}
+
+/// The latency status alone (cheap; for polling `pending` after a set).
+#[no_mangle]
+pub extern "C" fn dspi_fetch_latency_status(core: *mut FfiCore, out: *mut LatencyStatus) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    with_core(core, |c| match c.fetch_latency_status() {
+        Ok(s) => {
+            unsafe { *out = s };
+            true
+        }
+        Err(_) => false,
+    })
+}
+
+/// Select an output latency option (stored and applied by the device on
+/// its main loop; poll `dspi_fetch_latency_status` until not pending).
+#[no_mangle]
+pub extern "C" fn dspi_set_output_latency(core: *mut FfiCore, id: u8) -> bool {
+    with_core(core, |c| c.set_output_latency(id).is_ok())
+}
+
+/// Store the board name (sanitized to printable ASCII, 31 characters).
+#[no_mangle]
+pub extern "C" fn dspi_set_device_name(core: *mut FfiCore, name: *const c_char) -> bool {
+    let Some(name) = c_str(name) else { return false };
+    with_core(core, |c| c.set_device_name(name).is_ok())
+}
+
+/// Store an input source's name; empty restores the built-in one.
+#[no_mangle]
+pub extern "C" fn dspi_set_source_name(core: *mut FfiCore, source: u8, name: *const c_char) -> bool {
+    let Some(name) = c_str(name) else { return false };
+    with_core(core, |c| c.set_source_name(source, name).is_ok())
+}
+
+/// Re-read the board and source names into the state.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_names(core: *mut FfiCore) -> bool {
+    with_core(core, |c| {
+        let a = c.fetch_source_names().is_ok();
+        c.fetch_device_name().is_ok() && a
+    })
+}
+
+/// A name sanitized as the device stores it (printable ASCII, 31 chars).
+#[no_mangle]
+pub extern "C" fn dspi_sanitize_name(name: *const c_char, out_buf: *mut c_char, buf_len: u32) -> bool {
+    let Some(name) = c_str(name) else { return false };
+    copy_out(&sanitize_name(name), out_buf, buf_len)
 }
 
 #[no_mangle]

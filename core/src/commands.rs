@@ -95,6 +95,12 @@ impl DspiCore {
         let s = &mut self.state;
         (s.fw_major, s.fw_minor, s.fw_patch, s.fw_beta) = (0, 0, 0, 0);
         s.compat = COMPAT_UNKNOWN;
+        // Nor its names or latency (read again below for a usable board)
+        s.device_name_supported = false;
+        s.device_name = [0; NAME_LEN];
+        s.source_names_supported = false;
+        s.source_names = [[0; NAME_LEN]; SOURCE_NAME_SLOTS];
+        s.latency_supported = false;
         let mut protocol = self.device_manager.protocol();
         if protocol == ProtocolState::Unknown {
             if let Some(t) = self.device_manager.transport() {
@@ -177,6 +183,9 @@ impl DspiCore {
         self.fetch_subharm_solo_internal();
         let _ = self.fetch_dac_mute();
         let _ = self.fetch_ctrl_ifaces();
+        let _ = self.fetch_output_latency();
+        let _ = self.fetch_source_names();
+        let _ = self.fetch_device_name();
         self.fetch_preset_directory_internal();
         // Only occupied slots have a name; an empty one is refused.
         for slot in 0..MAX_PRESETS as u8 {
@@ -716,6 +725,148 @@ impl DspiCore {
             s.bulk_raw[OFF_DAC_HW_MUTE..OFF_DAC_HW_MUTE + 8].copy_from_slice(&d[..8]);
         }
         Ok(())
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Output latency (OUTPUT.LATENCY*, macOS fetchOutputLatency)
+    // ═══════════════════════════════════════════════════════════════
+
+    /// Read the latency status (12 bytes; a refusal or short reply means the
+    /// firmware predates the setting).
+    pub fn fetch_latency_status(&self) -> Result<LatencyStatus> {
+        let d = self.dev()?.get_len(&vc::OUTPUT::LATENCY_STATUS, 0, 12)?;
+        LatencyStatus::parse(&d).ok_or(DeviceError::ShortRead { expected: 12, actual: d.len() })
+    }
+
+    /// Read the latency status and option table into the state. A failed
+    /// status read marks the setting unsupported, which hides it.
+    pub fn fetch_output_latency(&mut self) -> Result<()> {
+        let status = match self.fetch_latency_status() {
+            Ok(s) => s,
+            Err(e) => {
+                self.state.latency_supported = false;
+                return Err(e);
+            }
+        };
+        let len = (status.option_count as usize).min(MAX_LATENCY_OPTIONS) * 8;
+        let options = self.dev()?.get_len(&vc::OUTPUT::LATENCY_OPTIONS, 0, len as u16).map(|d| LatencyOption::table(&d));
+        let s = &mut self.state;
+        s.latency = status;
+        // A failed table read keeps the last table
+        if let Ok(t) = options {
+            s.latency_options = [LatencyOption::default(); MAX_LATENCY_OPTIONS];
+            s.latency_options[..t.len()].copy_from_slice(&t);
+            s.latency_option_count = t.len() as u8;
+        }
+        s.latency_supported = true;
+        Ok(())
+    }
+
+    /// Select a latency option. The device stores it and restarts the
+    /// outputs on its main loop, reporting `pending` until then: poll
+    /// `fetch_latency_status`, then `fetch_output_latency`. Options with
+    /// `LATENCY_FLAG_NOT_PWM` are refused (VC_ERR_STATE) while a slot is PWM.
+    pub fn set_output_latency(&mut self, id: u8) -> Result<()> {
+        self.send(&vc::OUTPUT::LATENCY, 0, &[id])?;
+        // Stored at once (the poll then reads what it runs as)
+        self.state.latency.requested_id = id;
+        Ok(())
+    }
+
+    /// Any output slot is PWM (macOS `anySlotIsPWM`).
+    pub fn any_slot_pwm(&self) -> bool {
+        let n = (self.state.num_pin_outputs as usize).min(MAX_PHYSICAL_OUTPUTS);
+        self.state.output_types[..n].contains(&OUTPUT_TYPE_PWM)
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Board and input source names (macOS fetchDeviceName / fetchInputSourceNames)
+    // ═══════════════════════════════════════════════════════════════
+
+    /// Read the board name. Supported only when the reply is 32 bytes.
+    pub fn fetch_device_name(&mut self) -> Result<()> {
+        let r = self.dev().and_then(|d| d.get_len(&vc::SYS::DEVICE_NAME, 0, NAME_LEN as u16));
+        let s = &mut self.state;
+        match r {
+            Ok(d) if d.len() == NAME_LEN => {
+                s.device_name_supported = true;
+                s.device_name = decode_name(&d);
+                Ok(())
+            }
+            Ok(d) => {
+                s.device_name_supported = false;
+                s.device_name = [0; NAME_LEN];
+                Err(DeviceError::ShortRead { expected: NAME_LEN, actual: d.len() })
+            }
+            Err(e) => {
+                s.device_name_supported = false;
+                s.device_name = [0; NAME_LEN];
+                Err(e)
+            }
+        }
+    }
+
+    /// Store the board name (sanitized; empty clears it). The device writes
+    /// flash on its main loop and echoes the name as NOTIFY 0x10.
+    pub fn set_device_name(&mut self, name: &str) -> Result<()> {
+        if !self.state.device_name_supported {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let clean = sanitize_name(name);
+        let mut d = [0u8; NAME_LEN];
+        d[..clean.len()].copy_from_slice(clean.as_bytes());
+        self.state.device_name = d;
+        self.send(&vc::SYS::DEVICE_NAME, 0, &d)
+    }
+
+    /// The sources that can carry a name: 0..=6, plus Bluetooth (7) on a
+    /// build with the radio.
+    fn named_sources(&self) -> Result<Vec<u8>> {
+        let bluetooth = self.dev()?.implements(&vc::RADIO::BT_CONFIG) != Some(false);
+        let mut v: Vec<u8> = (0..INPUT_SOURCE_BLUETOOTH).collect();
+        if bluetooth {
+            v.push(INPUT_SOURCE_BLUETOOTH);
+        }
+        Ok(v)
+    }
+
+    /// Read every source name. Source 0's reply decides support; a later
+    /// failed read leaves that source on its built-in name.
+    pub fn fetch_source_names(&mut self) -> Result<()> {
+        let mut names = [[0u8; NAME_LEN]; SOURCE_NAME_SLOTS];
+        let mut supported = false;
+        let dev = self.dev();
+        if let Ok(dev) = &dev {
+            for src in self.named_sources()? {
+                let d = dev.get_len(&vc::INPUT::SOURCE_NAME, src as u16, NAME_LEN as u16);
+                let ok = matches!(&d, Ok(d) if d.len() == NAME_LEN);
+                if src == 0 {
+                    if !ok {
+                        break;
+                    }
+                    supported = true;
+                }
+                if let (true, Ok(d)) = (ok, d) {
+                    names[src as usize] = decode_name(&d);
+                }
+            }
+        }
+        self.state.source_names_supported = supported;
+        self.state.source_names = names;
+        dev.map(|_| ())
+    }
+
+    /// Store one source's name (sanitized; empty restores the built-in
+    /// one). Echoed as NOTIFY 0x0F once it is in flash.
+    pub fn set_source_name(&mut self, source: u8, name: &str) -> Result<()> {
+        if !self.state.source_names_supported || source as usize >= SOURCE_NAME_SLOTS {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let clean = sanitize_name(name);
+        let mut d = [0u8; NAME_LEN];
+        d[..clean.len()].copy_from_slice(clean.as_bytes());
+        self.state.source_names[source as usize] = d;
+        self.send(&vc::INPUT::SOURCE_NAME, source as u16, &d)
     }
 
     /// Pulse the mute output for about a second. 0 = started, 3 = disabled.
@@ -1495,5 +1646,80 @@ mod tests {
         assert_eq!(c.state.subharm[SUBHARM_PARAM_HOLD as usize], 50.0);
         let _ = c.set_tube_param(TUBE_PARAM_RECTIFIER, 2.6);
         assert_eq!(c.state.tube[TUBE_PARAM_RECTIFIER as usize], 3.0);
+    }
+
+    fn mock_core(answer: impl FnMut(&crate::transport::CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> + Send + 'static)
+        -> (DspiCore, std::sync::Arc<crate::transport::mock::MockTransport>) {
+        let t = crate::transport::mock::MockTransport::new(answer);
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        (c, t)
+    }
+
+    #[test]
+    fn names_are_read_and_written() {
+        use crate::transport::Dir;
+        let (mut c, t) = mock_core(|r| {
+            if r.dir == Dir::Set {
+                return Ok(vec![]);
+            }
+            let mut d = vec![0u8; 32];
+            if r.id() == vc::SYS::DEVICE_NAME.id {
+                d[..6].copy_from_slice(b"Studio");
+            } else if r.id() == vc::INPUT::SOURCE_NAME.id && r.w_value == 1 {
+                d[..2].copy_from_slice(b"TV");
+            } else if r.id() == vc::INPUT::SOURCE_NAME.id && r.w_value == 3 {
+                return Err(VcStatus::VcAddress);
+            }
+            Ok(d)
+        });
+        c.fetch_source_names().unwrap();
+        c.fetch_device_name().unwrap();
+        assert!(c.state.source_names_supported && c.state.device_name_supported);
+        assert_eq!(&c.state.source_names[1][..3], b"TV\0");
+        assert_eq!(c.state.source_names[3], [0; NAME_LEN]);
+        assert_eq!(&c.state.device_name[..7], b"Studio\0");
+        // No command bitmap: Bluetooth's slot is read too (7 reads + 0..6)
+        let reads = t.requests().iter().filter(|r| r.id() == vc::INPUT::SOURCE_NAME.id).count();
+        assert_eq!(reads, 8);
+
+        c.set_source_name(2, "  Desk\u{e9} mixer  ").unwrap();
+        c.set_device_name(&"N".repeat(40)).unwrap();
+        let sets: Vec<_> = t.requests().into_iter().filter(|r| r.dir == Dir::Set).collect();
+        assert_eq!((sets[0].id(), sets[0].w_value, sets[0].payload.len()), (vc::INPUT::SOURCE_NAME.id, 2, 32));
+        assert_eq!(&sets[0].payload[..13], b"  Desk mixer ");
+        assert_eq!((sets[1].payload[30], sets[1].payload[31]), (b'N', 0));
+        assert_eq!(&c.state.source_names[2][..6], b"  Desk");
+    }
+
+    #[test]
+    fn short_name_reply_means_unsupported() {
+        let (mut c, _t) = mock_core(|_| Ok(vec![0, 0, 0x80, 0x3F]));
+        let _ = c.fetch_source_names();
+        let _ = c.fetch_device_name();
+        assert!(!c.state.source_names_supported && !c.state.device_name_supported);
+        assert!(c.set_device_name("x").is_err());
+    }
+
+    #[test]
+    fn latency_is_read_and_a_pwm_refusal_reported() {
+        use crate::transport::Dir;
+        let (mut c, t) = mock_core(|r| {
+            if r.dir == Dir::Set {
+                return if r.payload == [2] { Err(VcStatus::VcState) } else { Ok(vec![]) };
+            }
+            if r.id() == vc::OUTPUT::LATENCY_STATUS.id {
+                return Ok(vec![5, 5, 0xA0, 0x0F, 192, 0, 16, 0, 0, 2, 0, 0]);
+            }
+            Ok(vec![2, 0x03, 0xE8, 0x03, 0x4D, 0x01, 0xA0, 0x0F, 5, 0x80, 0xA0, 0x0F, 0xE8, 0x03, 0xA0, 0x0F])
+        });
+        c.fetch_output_latency().unwrap();
+        assert!(c.state.latency_supported);
+        assert_eq!((c.state.latency.requested_id, c.state.latency.target_frames, c.state.latency_option_count), (5, 192, 2));
+        assert_eq!(c.state.latency_options[0].flags & LATENCY_FLAG_NOT_PWM, LATENCY_FLAG_NOT_PWM);
+        let table = t.requests().into_iter().find(|r| r.id() == vc::OUTPUT::LATENCY_OPTIONS.id).unwrap();
+        assert_eq!(table.w_length, 16);
+        assert!(c.set_output_latency(2).is_err());
+        assert!(c.set_output_latency(6).is_ok());
     }
 }

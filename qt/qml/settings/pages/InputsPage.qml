@@ -18,6 +18,8 @@ SettingsPage {
         return Math.max(1, n)
     }
     readonly property int i2sPairs: Math.max(1, Math.min(4, (hw.i2sChannels || 2) / 2))
+    // Stereo pairs the board can take (multichannel I2S is RP2350 only)
+    readonly property int i2sMaxPairs: rp2350 ? 4 : 1
     readonly property bool anyI2sOutput: {
         var t = hw.outputTypes || []
         for (var i = 0; i < t.length; i++) if (t[i] === 1) return true
@@ -213,6 +215,33 @@ SettingsPage {
                 onChosen: page.report(bridge.setI2sRxPin(index, pin), pin, title + " now uses GPIO " + pin + ".")
             }
         }
+        // The parked pins of the pairs not in use, editable too, so a channel
+        // count raise refused for a clash can be fixed first (macOS
+        // "Unused pairs" disclosure)
+        SettingsRow {
+            id: unusedPairs
+            property bool expanded: false
+            visible: page.i2sMaxPairs > page.i2sPairs
+            title: "Unused pairs"
+            titleColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)
+            clickable: true
+            onActivated: expanded = !expanded
+            Icon {
+                name: unusedPairs.expanded ? "chev-up" : "chev-down"
+                size: 14
+                color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+            }
+        }
+        Repeater {
+            model: unusedPairs.expanded && unusedPairs.visible ? page.i2sMaxPairs - page.i2sPairs : 0
+            SettingsPinRow {
+                readonly property int pair: page.i2sPairs + index
+                title: "Serial Data " + (pair + 1)
+                detail: "Parked data pin for input channels " + (pair * 2 + 1) + "-" + (pair * 2 + 2) + "."
+                pin: page.hw.i2sRxPins ? page.hw.i2sRxPins[pair] : 0xFF
+                onChosen: page.report(bridge.setI2sRxPin(pair, pin), pin, title + " now uses GPIO " + pin + ".")
+            }
+        }
     }
 
     // ── ADAT (RP2350) ──
@@ -262,6 +291,30 @@ SettingsPage {
             visible: page.watchAdat
             lockState: page.adatLock
             adat: true
+        }
+    }
+
+    // ── Source names (macOS "Source Names", last on the page) ──
+    SettingsSection {
+        visible: bridge.sourceNamesSupported
+        title: "Source Names"
+        icon: "pencil"
+        enabled: bridge.connected
+        footnote: "Shown in the sidebar, on the front panel and on every connected computer. An empty name uses the built-in one."
+        Repeater {
+            model: bridge.allInputSources
+            SettingsRow {
+                title: modelData.builtIn
+                detail: modelData.detail
+                icon: modelData.icon
+                NameField {
+                    readonly property int source: modelData.id
+                    name: page.ctx ? page.ctx.sourceNameText(source) : ""
+                    pending: page.ctx ? page.ctx.pendingSourceNames[source] !== undefined : false
+                    clearHelp: "Use the built-in name"
+                    onEdited: page.ctx.editSourceName(source, text)
+                }
+            }
         }
     }
 

@@ -513,3 +513,192 @@ fn hw_import_preset() {
     // Back to a plain board
     core.factory_reset().expect("factory reset");
 }
+
+/// Poll the latency status until the device has applied a change (macOS
+/// setOutputLatency: up to 40 x 100 ms), then re-read the table.
+fn wait_latency(core: &mut DspiCore) {
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(100));
+        if matches!(core.fetch_latency_status(), Ok(s) if !s.pending) {
+            break;
+        }
+    }
+    core.fetch_output_latency().expect("latency after the change");
+}
+
+/// Output latency: the option table, a change and its read-back, and the
+/// device's refusals (an unknown id; a below-3 ms option while a slot is PWM).
+#[test]
+#[ignore]
+fn hw_output_latency() {
+    let mut core = paged();
+    core.fetch_output_latency().expect("OUTPUT.LATENCY_STATUS");
+    let s = core.state.latency;
+    let table = &core.state.latency_options[..core.state.latency_option_count as usize];
+    eprintln!("latency status {s:?}");
+    for o in table {
+        eprintln!("  option {o:?}");
+    }
+    assert!(core.state.latency_supported);
+    assert_eq!(table.len(), s.option_count as usize);
+    assert!(table.iter().any(|o| o.id == LATENCY_DEFAULT_ID));
+    assert!(s.target_frames > 0 && (s.target_frames as u32) < OUTPUT_RING_FRAMES, "target {}", s.target_frames);
+    let original = s.requested_id;
+    let refusals = core.device_manager.refusals();
+    while refusals.take().is_some() {}
+
+    // A change is stored and applied, then reads back
+    let other = if original == 6 { 7 } else { 6 };
+    core.set_output_latency(other).expect("set latency");
+    wait_latency(&mut core);
+    eprintln!("after {other}: {:?}", core.state.latency);
+    assert_eq!(core.state.latency.requested_id, other);
+    assert!(!core.state.latency.pending);
+
+    // An id the table lacks is refused with VC_ERR_VALUE, and reported
+    let r = core.set_output_latency(99);
+    eprintln!("id 99 -> {r:?}");
+    assert_eq!(r.unwrap_err().status(), Some(VcStatus::VcValue));
+    let refusal = refusals.take().expect("refusal queued");
+    eprintln!("{} / {}", refusal.message(), refusal.detail());
+    assert!(refusal.detail().contains("OUTPUT.LATENCY"));
+    core.fetch_output_latency().unwrap();
+    assert_eq!(core.state.latency.requested_id, other, "a refused id must not be stored");
+
+    // Below 3 ms with a PWM slot: VC_ERR_STATE
+    let slot = core.state.num_pin_outputs - 1;
+    let kind = core.state.output_types[slot as usize];
+    let pin_l = core.state.output_pins[slot as usize];
+    let pin_r = core.state.output_pins_r[slot as usize];
+    eprintln!("slot {slot}: type {kind}, pins {pin_l}/{pin_r}");
+    // A PWM slot needs both pins on one PWM slice (an even GPIO and the next):
+    // move it to a free pair first
+    let mut pwm = core.set_output_type(slot, OUTPUT_TYPE_PWM).expect("output type");
+    for base in [20u8, 18, 26, 16, 14, 12] {
+        if pwm == PIN_CONFIG_SUCCESS {
+            break;
+        }
+        let l = core.set_output_pin(slot, base).unwrap_or(0xFF);
+        let r = core.set_output_pin_r(slot, base + 1).unwrap_or(0xFF);
+        if l == PIN_CONFIG_SUCCESS && r == PIN_CONFIG_SUCCESS {
+            pwm = core.set_output_type(slot, OUTPUT_TYPE_PWM).expect("output type");
+        }
+        eprintln!("pins {base}/{} -> {l}/{r}, PWM {pwm}", base + 1);
+    }
+    eprintln!("slot {slot} to PWM -> {pwm}");
+    if pwm == PIN_CONFIG_SUCCESS {
+        thread::sleep(Duration::from_millis(300));
+        assert!(core.any_slot_pwm());
+        let r = core.set_output_latency(1);
+        eprintln!("0.67 ms with PWM -> {r:?}");
+        assert_eq!(r.unwrap_err().status(), Some(VcStatus::VcState));
+        assert!(refusals.take().is_some());
+        core.fetch_output_latency().unwrap();
+        let t = &core.state.latency_options[..core.state.latency_option_count as usize];
+        eprintln!("table with PWM: {t:?}");
+        assert_eq!(core.set_output_type(slot, kind).unwrap(), PIN_CONFIG_SUCCESS, "restore the slot type");
+        thread::sleep(Duration::from_millis(300));
+    } else {
+        eprintln!("could not switch slot {slot} to PWM here; PWM refusal not exercised");
+    }
+    if core.state.output_pins[slot as usize] != pin_l {
+        assert_eq!(core.set_output_pin(slot, pin_l).unwrap(), PIN_CONFIG_SUCCESS, "restore the slot pin");
+    }
+    if core.state.output_pins_r[slot as usize] != pin_r {
+        let _ = core.set_output_pin_r(slot, pin_r);
+    }
+
+    core.set_output_latency(original).expect("restore latency");
+    wait_latency(&mut core);
+    assert_eq!(core.state.latency.requested_id, original);
+}
+
+/// Board and source names: read, write, the device's echo (NOTIFY 0x10 /
+/// 0x0F), read-back, and clearing.
+#[test]
+#[ignore]
+fn hw_names() {
+    let mut core = paged();
+    assert!(core.state.device_name_supported, "SYS.DEVICE_NAME");
+    assert!(core.state.source_names_supported, "INPUT.SOURCE_NAME");
+    let name = |b: &[u8; NAME_LEN]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(NAME_LEN)]).into_owned();
+    let original_board = name(&core.state.device_name);
+    let original_i2s = name(&core.state.source_names[INPUT_SOURCE_I2S as usize]);
+    eprintln!("board name {original_board:?}; source names {:?}",
+              core.state.source_names.iter().map(name).collect::<Vec<_>>());
+    thread::sleep(Duration::from_millis(300));
+    core.process_notifications();
+
+    core.set_device_name("HW sweep board\u{e9}").unwrap();
+    core.set_source_name(INPUT_SOURCE_I2S, "Turntable").unwrap();
+    // Stored in flash on the main loop, then echoed
+    let mut flags = 0;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(100));
+        flags |= core.process_notifications().flags;
+        if flags & crate::notify::NOTIFY_NAMES != 0 && name(&core.state.device_name) == "HW sweep board" {
+            break;
+        }
+    }
+    eprintln!("flags {flags:#x}, board {:?}, I2S {:?}", name(&core.state.device_name),
+              name(&core.state.source_names[INPUT_SOURCE_I2S as usize]));
+    assert_ne!(flags & crate::notify::NOTIFY_NAMES, 0, "no name notification");
+    thread::sleep(Duration::from_millis(300));
+    core.state.device_name = [0; NAME_LEN];
+    core.state.source_names = [[0; NAME_LEN]; SOURCE_NAME_SLOTS];
+    core.fetch_device_name().unwrap();
+    core.fetch_source_names().unwrap();
+    assert_eq!(name(&core.state.device_name), "HW sweep board");
+    assert_eq!(name(&core.state.source_names[INPUT_SOURCE_I2S as usize]), "Turntable");
+    assert_eq!(core.state.source_title(INPUT_SOURCE_I2S), "Turntable");
+
+    // Empty restores the built-in name
+    core.set_source_name(INPUT_SOURCE_I2S, "").unwrap();
+    core.set_device_name("").unwrap();
+    thread::sleep(Duration::from_millis(800));
+    core.process_notifications();
+    core.fetch_device_name().unwrap();
+    core.fetch_source_names().unwrap();
+    assert_eq!(name(&core.state.device_name), "");
+    assert_eq!(core.state.source_title(INPUT_SOURCE_I2S), "I2S");
+
+    // Put back what the board had
+    if !original_board.is_empty() {
+        core.set_device_name(&original_board).unwrap();
+    }
+    if !original_i2s.is_empty() {
+        core.set_source_name(INPUT_SOURCE_I2S, &original_i2s).unwrap();
+    }
+    thread::sleep(Duration::from_millis(500));
+}
+
+/// Output ring health and the buffer fill against the 512-frame ring.
+#[test]
+#[ignore]
+fn hw_ring_health() {
+    let core = paged();
+    let h = core.fetch_ring_health().expect("ring health read").expect("firmware has the latency setting");
+    eprintln!("ring health {h:?}");
+    assert!(h.target_frames > 0 && (h.target_frames as u32) < OUTPUT_RING_FRAMES);
+    assert!((500..=10_000).contains(&h.target_us), "target {} us", h.target_us);
+    assert!(h.batch_frames > 0 && h.batch_frames < h.target_frames.max(64) * 2, "batch {}", h.batch_frames);
+    if h.has_lowest_fill {
+        assert!(h.lowest_fill <= OUTPUT_RING_FRAMES, "lowest {}", h.lowest_fill);
+    }
+    for _ in 0..3 {
+        let b = core.fetch_buffer_stats().unwrap();
+        for i in 0..b.num_spdif as usize {
+            let raw = b.spdif[i];
+            let ring = raw.rescaled_to_ring();
+            eprintln!("slot {i}: {}% raw ({} centi), {:.2}% of the ring, watermarks {}-{}%",
+                      raw.fill_pct, raw.fill_centi, ring.precise_fill_pct(), ring.min_pct, ring.max_pct);
+            assert!(ring.precise_fill_pct() <= 100.0);
+            // The precise field agrees with the whole-percent one
+            if raw.fill_centi != 0 {
+                assert!((raw.fill_centi as f64 / 100.0 - raw.fill_pct as f64).abs() <= 7.0);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}

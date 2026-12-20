@@ -320,6 +320,101 @@ pub struct PresetDirectory {
     pub master_volume_mode: u8,
 }
 
+/// OUTPUT.LATENCY_STATUS (12 bytes): the requested and effective output
+/// latency option, and the ring target and stream batch it runs with now.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LatencyStatus {
+    /// The stored option id (1..7; 0 never valid).
+    pub requested_id: u8,
+    /// The option the outputs run as now (source, rate and PWM applied).
+    pub effective_id: u8,
+    pub effective_us: u16,
+    pub target_frames: u16,
+    pub batch_frames: u16,
+    /// A new option is stored but not yet applied.
+    pub pending: bool,
+    pub option_count: u8,
+}
+
+impl LatencyStatus {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        if d.len() < 12 {
+            return None;
+        }
+        Some(Self {
+            requested_id: d[0],
+            effective_id: d[1],
+            effective_us: u16::from_le_bytes([d[2], d[3]]),
+            target_frames: u16::from_le_bytes([d[4], d[5]]),
+            batch_frames: u16::from_le_bytes([d[6], d[7]]),
+            pending: d[8] != 0,
+            option_count: d[9],
+        })
+    }
+}
+
+/// Option needs a sample-stream input (USB runs it as a higher one).
+pub const LATENCY_FLAG_STREAM_ONLY: u8 = 0x01;
+/// Option refused while any output slot is PWM.
+pub const LATENCY_FLAG_NOT_PWM: u8 = 0x02;
+/// Option runs as itself on the active source.
+pub const LATENCY_FLAG_AVAILABLE: u8 = 0x80;
+/// The firmware's default option (4 ms).
+pub const LATENCY_DEFAULT_ID: u8 = 5;
+/// Room for the option table (the firmware has 7).
+pub const MAX_LATENCY_OPTIONS: usize = 8;
+
+/// One OUTPUT.LATENCY_OPTIONS entry (8 bytes on the wire).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LatencyOption {
+    pub id: u8,
+    /// `LATENCY_FLAG_*`.
+    pub flags: u8,
+    /// Nominal ring fill target.
+    pub latency_us: u16,
+    pub batch_us: u16,
+    /// What selecting it gives now (source and rate applied).
+    pub effective_us: u16,
+}
+
+impl LatencyOption {
+    /// The table in an OUTPUT.LATENCY_OPTIONS reply, at most `MAX_LATENCY_OPTIONS`.
+    pub fn table(d: &[u8]) -> Vec<Self> {
+        d.chunks_exact(8)
+            .take(MAX_LATENCY_OPTIONS)
+            .map(|c| Self {
+                id: c[0],
+                flags: c[1],
+                latency_us: u16::from_le_bytes([c[2], c[3]]),
+                batch_us: u16::from_le_bytes([c[4], c[5]]),
+                effective_us: u16::from_le_bytes([c[6], c[7]]),
+            })
+            .collect()
+    }
+}
+
+/// Stored name size (device and input source names), NUL padded.
+pub const NAME_LEN: usize = 32;
+/// Input source name slots (sources 0..7; 7 is Bluetooth on radio builds).
+pub const SOURCE_NAME_SLOTS: usize = 8;
+
+/// What the device can store and the front panel can draw: printable ASCII,
+/// at most 31 characters (macOS `sanitizeInputSourceName`).
+pub fn sanitize_name(name: &str) -> String {
+    name.chars().filter(|c| (' '..='~').contains(c)).take(NAME_LEN - 1).collect()
+}
+
+/// A stored 32-byte name: up to the first NUL, ASCII only.
+pub fn decode_name(d: &[u8]) -> [u8; NAME_LEN] {
+    let mut out = [0u8; NAME_LEN];
+    for (o, &b) in out.iter_mut().zip(d.iter().take(NAME_LEN - 1).take_while(|&&b| b != 0)) {
+        *o = if (32..127).contains(&b) { b } else { b'?' };
+    }
+    out
+}
+
 /// Maximum channels in the wire format (inputs + outputs, RP2350).
 pub const MAX_CHANNELS: usize = 16;
 /// Maximum input channels (RP2350).
@@ -348,6 +443,28 @@ pub const MASTER_VOL_MUTE_DB: f32 = -128.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_status_and_options_decode() {
+        let s = LatencyStatus::parse(&[5, 4, 0xB8, 0x0B, 192, 0, 16, 0, 1, 7, 0, 0]).unwrap();
+        assert_eq!((s.requested_id, s.effective_id, s.effective_us, s.target_frames, s.batch_frames, s.pending, s.option_count),
+                   (5, 4, 3000, 192, 16, true, 7));
+        assert!(LatencyStatus::parse(&[0; 11]).is_none());
+        let t = LatencyOption::table(&[1, 0x83, 0x9E, 0x02, 0x4D, 0x01, 0xA0, 0x0F, 5, 0x80, 0xA0, 0x0F, 0xE8, 0x03, 0xA0, 0x0F, 9]);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0], LatencyOption { id: 1, flags: 0x83, latency_us: 670, batch_us: 333, effective_us: 4000 });
+        assert_eq!(t[1].id, 5);
+    }
+
+    #[test]
+    fn names_are_sanitized_and_decoded() {
+        assert_eq!(sanitize_name("Büro\tTV"), "BroTV");
+        assert_eq!(sanitize_name(&"x".repeat(40)).len(), 31);
+        let mut d = [0u8; 32];
+        d[..3].copy_from_slice(b"Den");
+        assert_eq!(&decode_name(&d)[..4], b"Den\0");
+        assert_eq!(decode_name(&[0xFF, b'a', 0, b'b'])[..3], [b'?', b'a', 0]);
+    }
 
     #[test]
     fn crossover_meta_decodes_table() {

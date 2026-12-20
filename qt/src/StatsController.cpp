@@ -10,6 +10,7 @@
 #include <algorithm>
 
 namespace {
+// The S/PDIF receiver's source, by its built-in name (macOS sourceString)
 QString inputSourceName(int s) {
     switch (s) {
     case 1: return "S/PDIF 1";
@@ -18,6 +19,7 @@ QString inputSourceName(int s) {
     case 4: return "S/PDIF 2";
     case 5: return "S/PDIF 3";
     case 6: return "S/PDIF 4";
+    case 7: return "Bluetooth";
     default: return "USB";
     }
 }
@@ -75,6 +77,7 @@ void StatsController::onDeviceChanged() {
     // Nothing carries over from the previous device
     m_haveStarvation = false;
     m_lgSupported = false;
+    m_fillOnRing = false;
     m_lastEvent = m_previousEvent = 0;
     for (auto &h : m_history) h.fill(Absent);
     m_buffers.clear();
@@ -141,6 +144,27 @@ void StatsController::pollSlow() {
         m["starvationPer"] = per;
     }
     m["lastEventMs"] = m_lastEvent;
+
+    // Output ring health, on firmware with the latency setting; a timed-out
+    // read keeps what was shown rather than zeros
+    RingHealth h {};
+    switch (dspi_fetch_ring_health(m_core, &h)) {
+    case 1:
+        m_fillOnRing = true;
+        m["ringHealth"] = QVariantMap{
+            { "targetFrames", int(h.target_frames) }, { "targetUs", int(h.target_us) }, { "batchFrames", int(h.batch_frames) },
+            { "underrunEpisodes", qulonglong(h.underrun_episodes) }, { "refusedBlocks", qulonglong(h.refused_blocks) },
+            { "lowestFill", h.has_lowest_fill ? QVariant(qulonglong(h.lowest_fill)) : QVariant() },
+            { "worstInputGapUs", qulonglong(h.worst_input_gap_us) }, { "worstUsbGapUs", qulonglong(h.worst_usb_gap_us) },
+            { "overBudgetSteps", qulonglong(h.over_budget_steps) }, { "pwmLateWrites", qulonglong(h.pwm_late_writes) },
+        };
+        break;
+    case 0:
+        m_fillOnRing = false;
+        break;
+    default:
+        if (m_info.contains("ringHealth")) m["ringHealth"] = m_info["ringHealth"];
+    }
     m["previousEventMs"] = m_previousEvent;
 
     // S/PDIF receiver
@@ -202,27 +226,23 @@ void StatsController::pollFast() {
     }
     BufferStats b {};
     if (!dspi_fetch_buffer_stats(m_core, &b)) return;
+    // Percentages against the 512-frame ring rather than the wire's 768-frame scale
+    if (m_fillOnRing) dspi_buffer_stats_to_ring(&b);
 
-    // History: one sample per poll and series, newest at the end
-    quint8 sample[SeriesCount];
-    for (int i = 0; i < 4; i++) sample[i] = i < b.num_spdif ? b.spdif[i].fill_pct : Absent;
-    sample[PdmDma] = b.pdm_active ? b.pdm.dma_fill_pct : Absent;
-    sample[PdmRing] = b.pdm_active ? b.pdm.ring_fill_pct : Absent;
-    for (int s = 0; s < SeriesCount; s++) {
-        std::rotate(m_history[s].begin(), m_history[s].begin() + 1, m_history[s].end());
-        m_history[s].back() = sample[s];
+    // History: one sample per poll and series, newest at the end. Older
+    // firmware's ring can pass its scale; pin the trace to the graph top
+    for (int i = 0; i < SeriesCount; i++) {
+        std::rotate(m_history[i].begin(), m_history[i].begin() + 1, m_history[i].end());
+        m_history[i].back() = i < b.num_spdif ? float(qMin(100.0, dspi_buffer_precise_fill(&b.spdif[i]))) : Absent;
     }
 
     QVariantMap m;
     m["numSpdif"] = b.num_spdif;
-    m["pdmActive"] = b.pdm_active;
     m["streaming"] = b.streaming;
     QVariantList rows;
     for (int i = 0; i < b.num_spdif; i++)
-        rows.append(QVariantMap{ { "fill", b.spdif[i].fill_pct }, { "min", b.spdif[i].min_pct }, { "max", b.spdif[i].max_pct } });
+        rows.append(QVariantMap{ { "fill", dspi_buffer_precise_fill(&b.spdif[i]) }, { "min", b.spdif[i].min_pct }, { "max", b.spdif[i].max_pct } });
     m["spdif"] = rows;
-    m["pdmDma"] = QVariantMap{ { "fill", b.pdm.dma_fill_pct }, { "min", b.pdm.dma_min_pct }, { "max", b.pdm.dma_max_pct } };
-    m["pdmRing"] = QVariantMap{ { "fill", b.pdm.ring_fill_pct }, { "min", b.pdm.ring_min_pct }, { "max", b.pdm.ring_max_pct } };
     m_buffers = m;
     // Every sample moves the traces
     emit buffersChanged();
@@ -283,8 +303,8 @@ void BufferTraceItem::paint(QPainter *p) {
     bool pen = false;
     const qreal step = w / (n - 1);
     for (int i = 0; i < n; i++) {
-        quint8 v = hist[i];
-        if (v == StatsController::Absent) { pen = false; continue; }
+        const float v = hist[i];
+        if (v < 0) { pen = false; continue; }
         QPointF pt(i * step, yFor(v));
         if (!pen) { path.moveTo(pt); pen = true; }
         else path.lineTo(pt);

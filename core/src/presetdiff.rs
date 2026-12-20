@@ -413,8 +413,8 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
     }
 
     if o.input_source != n.input_source {
-        let src = |v: u8| match v { 0 => "USB".to_string(), 1 => "S/PDIF".into(), 2 => "I2S".into(), 3 => "ADAT".into(),
-                                    4..=6 => format!("S/PDIF {}", v - 2), _ => format!("Source {v}") };
+        // Named as the sidebar names them now (the user's source names)
+        let src = |v: u8| n.source_title(v);
         c.push(format!("Input source: {} → {}", src(o.input_source), src(n.input_source)));
     }
     if o.lg_sound_sync_enabled != n.lg_sound_sync_enabled {

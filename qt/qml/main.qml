@@ -620,6 +620,67 @@ ApplicationWindow {
         onMenuRequested: appMenu.toggleAt(anchorItem)
     }
 
+    // Transient notice at the top right of the content (macOS shows it beside
+    // the connection status over the graph): a refused write for 5 s, other
+    // outcomes for 8 s. Hover shows the detail; clicks pass to the titlebar.
+    Item {
+        id: notice
+        z: 901
+        property string shownText: ""
+        property string shownDetail: ""
+        readonly property bool active: bridge.noticeText !== ""
+        readonly property real maxWidth: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24)
+        readonly property color tint: isMacOS ? MacColors.orange : "#ff9f0a"
+        Connections {
+            target: bridge
+            function onNoticeChanged() {
+                if (bridge.noticeText === "") return
+                notice.shownText = bridge.noticeText
+                notice.shownDetail = bridge.noticeDetail
+            }
+        }
+        visible: opacity > 0
+        opacity: active ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.InOutQuad } }
+        anchors.right: parent.right
+        anchors.rightMargin: isMacOS ? 16 : 104
+        y: Math.round((root.titlebarHeight - height) / 2)
+        width: noticeRow.width
+        height: noticeRow.height
+        Row {
+            id: noticeRow
+            spacing: 5
+            Icon {
+                anchors.verticalCenter: parent.verticalCenter
+                name: "warning"
+                size: 12
+                color: notice.tint
+            }
+            Text {
+                id: noticeLabel
+                anchors.verticalCenter: parent.verticalCenter
+                readonly property bool twoLines: bridge.noticeLines > 1
+                width: Math.min(implicitWidth, twoLines ? 300 : notice.maxWidth - 17)
+                text: notice.shownText
+                font.pixelSize: 11
+                color: notice.tint
+                wrapMode: twoLines ? Text.WordWrap : Text.NoWrap
+                maximumLineCount: twoLines ? 2 : 1
+                elide: Text.ElideRight
+            }
+        }
+        // Hover only, so the titlebar under it still drags
+        MouseArea {
+            id: noticeHover
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.NoButton
+        }
+        ToolTip.visible: noticeHover.containsMouse && notice.active
+        ToolTip.delay: 400
+        ToolTip.text: notice.shownDetail !== "" ? notice.shownDetail : notice.shownText
+    }
+
     WindowResizeEdges {
         window: root
         visible: !isMacOS && root.visibility !== Window.Maximized

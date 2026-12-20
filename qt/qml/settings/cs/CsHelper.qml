@@ -331,17 +331,10 @@ QtObject {
         "12AU7 / ECC82", "6SN7", "6SL7", "6DJ8 / ECC88 / 6922", "EF86 / 6267", "6SJ7",
         "EL84 / 6BQ5", "EL34", "6L6 / 5881", "6V6", "KT88 / 6550", "300B / 2A3"]
 
+    // The user's source name where set, else the built-in one
     function inputSourceName(v) {
-        var extra = (bridge.hardware.spdifMask & ~1) !== 0     // more than one S/PDIF input
-        switch (v) {
-        case 0: return "USB"
-        case 1: return extra ? "S/PDIF 1" : "S/PDIF"
-        case 2: return "I2S"
-        case 3: return "ADAT"
-        case 4: case 5: case 6: return "S/PDIF " + (v - 2)
-        case 7: return "Bluetooth"
-        default: return "Source " + v
-        }
+        bridge.sourceNames      // re-evaluate when a name changes
+        return bridge.inputSourceTitle(v)
     }
 
     function enumValueLabel(noun, v) {

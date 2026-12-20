@@ -17,8 +17,15 @@ Item {
     signal activated()
     default property alias control: trailing.data
 
-    // Hairline above every row except the first in its card
-    readonly property bool firstInCard: parent && parent.children.length > 0 && parent.children[0] === row
+    // Hairline above every row except the first in its card (a Repeater
+    // that makes the rows is not a row)
+    readonly property bool firstInCard: {
+        if (!parent) return false
+        var c = parent.children
+        for (var i = 0; i < c.length; i++)
+            if (String(c[i]).indexOf("QQuickRepeater") !== 0) return c[i] === row
+        return false
+    }
 
     width: parent ? parent.width : 400
     // macOS: the native grouped form's rows: 10 pt inset, 10.5 pt above and

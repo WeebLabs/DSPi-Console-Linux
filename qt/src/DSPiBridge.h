@@ -132,6 +132,25 @@ class DSPiBridge : public QObject
     // Core1
     Q_PROPERTY(int core1Mode READ core1Mode NOTIFY stateChanged)
 
+    // Transient notice (macOS DeviceRefusalNotice): a refused write, or
+    // another outcome worth a few seconds in the status area
+    Q_PROPERTY(QString noticeText READ noticeText NOTIFY noticeChanged)
+    Q_PROPERTY(QString noticeDetail READ noticeDetail NOTIFY noticeChanged)
+    Q_PROPERTY(int noticeLines READ noticeLines NOTIFY noticeChanged)
+
+    // Board and input source names (device-global, firmware 1.1.7)
+    Q_PROPERTY(bool deviceNameSupported READ deviceNameSupported NOTIFY stateChanged)
+    Q_PROPERTY(QString deviceName READ deviceName NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap knownDeviceNames READ knownDeviceNames NOTIFY stateChanged)
+    Q_PROPERTY(bool sourceNamesSupported READ sourceNamesSupported NOTIFY stateChanged)
+    Q_PROPERTY(QStringList sourceNames READ sourceNames NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList allInputSources READ allInputSources NOTIFY stateChanged)
+
+    // Output latency (OUTPUT.LATENCY*): {supported, requestedId, effectiveId,
+    // effectiveUs, targetFrames, batchFrames, pending, anySlotPwm, options:
+    // [{id, flags, latencyUs, batchUs, effectiveUs}]}
+    Q_PROPERTY(QVariantMap latency READ latency NOTIFY stateChanged)
+
 public:
     explicit DSPiBridge(QObject *parent = nullptr);
     ~DSPiBridge();
@@ -183,6 +202,16 @@ public:
     int outputConfigMode() const;
 
     int core1Mode() const;
+    QString noticeText() const { return m_noticeText; }
+    QString noticeDetail() const { return m_noticeDetail; }
+    int noticeLines() const { return m_noticeLines; }
+    bool deviceNameSupported() const { return usable() && state()->device_name_supported; }
+    QString deviceName() const;
+    QVariantMap knownDeviceNames() const { return m_knownNames; }
+    bool sourceNamesSupported() const { return usable() && state()->source_names_supported; }
+    QStringList sourceNames() const;
+    QVariantList allInputSources() const;   // [{id, title, builtIn, detail, icon}] for the Source Names section
+    QVariantMap latency() const;
     int inputSource() const;
     QVariantList inputSources() const;   // [{id, name}] available and enabled
     bool levellerEnabled() const;
@@ -328,6 +357,21 @@ public:
     Q_INVOKABLE void reconnect();
 
     Q_INVOKABLE void setInputSource(int source);
+
+    // Show a transient message where refusals show (macOS notice.show)
+    Q_INVOKABLE void showNotice(const QString &text, const QString &detail = QString(), int seconds = 8, int lines = 1);
+
+    // Names: the user's name when set, else the built-in one
+    Q_INVOKABLE QString inputSourceTitle(int source) const;
+    Q_INVOKABLE QString builtInSourceTitle(int source) const;
+    Q_INVOKABLE QString deviceTitle(const QString &serial) const;   // picker title
+    Q_INVOKABLE QString sanitizeName(const QString &name) const;    // printable ASCII, 31 chars
+    Q_INVOKABLE void setDeviceName(const QString &name);
+    Q_INVOKABLE void setSourceName(int source, const QString &name);
+
+    // Output latency
+    Q_INVOKABLE void refreshOutputLatency();
+    Q_INVOKABLE void setOutputLatency(int id);
     Q_INVOKABLE void setLevellerEnabled(bool en);
     Q_INVOKABLE void setPsybassEnabled(bool en);
 
@@ -484,6 +528,7 @@ signals:
     void deviceDeparted(const QString &serial);
     void magnitudesChanged();
     void dacMuteApplied(bool accepted);
+    void noticeChanged();
     void ctrlIfaceApplied(int which, int status);
     // A value shown on the graph changed mid-drag (output gain): redraw
     // straight away, without the full stateChanged refresh
@@ -557,6 +602,19 @@ private:
     static void refusalCallback(void *userData);
     void processRefusals();
     bool m_resyncPending = false;
+
+    void setNotice(const QString &text, const QString &detail, int ms, int lines);
+    QString m_noticeText, m_noticeDetail;
+    int m_noticeLines = 1;
+    QTimer *m_noticeTimer = nullptr;
+
+    QVariantMap m_knownNames;          // serial -> board name read this session
+    void rememberDeviceName();
+    static QString nameString(const uint8_t *name);
+
+    QTimer *m_latencyTimer = nullptr;  // polls a latency change until applied
+    int m_latencyPolls = 0;
+    QString m_latencySerial;
 };
 
 #endif // DSPIBRIDGE_H

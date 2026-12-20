@@ -69,6 +69,25 @@ DSPiBridge::DSPiBridge(QObject *parent)
     dspi_set_notify_callback(m_core, &DSPiBridge::notifyCallback, this);
     dspi_set_refusal_callback(m_core, &DSPiBridge::refusalCallback, this);
 
+    m_noticeTimer = new QTimer(this);
+    m_noticeTimer->setSingleShot(true);
+    connect(m_noticeTimer, &QTimer::timeout, this, [this]() { setNotice(QString(), QString(), 0, 1); });
+
+    // A latency change is stored and applied on the device's main loop:
+    // poll its status every 100 ms (up to 4 s) until it is no longer
+    // pending, then re-read the option table (macOS setOutputLatency)
+    m_latencyTimer = new QTimer(this);
+    m_latencyTimer->setInterval(100);
+    connect(m_latencyTimer, &QTimer::timeout, this, [this]() {
+        if (!usable() || m_selectedSerial != m_latencySerial) { m_latencyTimer->stop(); return; }
+        LatencyStatus st {};
+        const bool read = dspi_fetch_latency_status(m_core, &st);
+        if (++m_latencyPolls < 40 && !(read && !st.pending)) return;
+        m_latencyTimer->stop();
+        dspi_fetch_output_latency(m_core);
+        emit stateChanged();
+    });
+
     scanDevices();
 }
 
@@ -197,20 +216,205 @@ void DSPiBridge::refusalCallback(void *userData)
 void DSPiBridge::processRefusals()
 {
     char message[192], detail[192];
-    bool any = false;
+    QString lastMessage, lastDetail;
     while (dspi_next_refusal(m_core, message, sizeof(message), detail, sizeof(detail))) {
         qWarning().noquote() << "DSPi:" << message << "-" << detail;
-        any = true;
+        lastMessage = QString::fromUtf8(message);
+        lastDetail = QString::fromUtf8(detail);
     }
-    if (!any || m_resyncPending) return;
+    if (lastMessage.isEmpty()) return;
+    // The newest refusal shows for 5 s in the status area (macOS
+    // DeviceRefusalNotice.post); its hover text names the command
+    setNotice(lastMessage, lastDetail, 5000, 1);
+    if (m_resyncPending) return;
     m_resyncPending = true;
     QTimer::singleShot(150, this, [this]() {
         m_resyncPending = false;
         if (!usable() || !dspi_refresh_params(m_core)) return;
+        dspi_fetch_names(m_core);
         markAllDirty();
         emit stateChanged();
         emit magnitudesChanged();
     });
+}
+
+// ── Transient notice ──
+
+void DSPiBridge::setNotice(const QString &text, const QString &detail, int ms, int lines)
+{
+    m_noticeTimer->stop();
+    if (!text.isEmpty()) m_noticeTimer->start(ms);
+    if (text == m_noticeText && detail == m_noticeDetail && lines == m_noticeLines) return;
+    m_noticeText = text;
+    m_noticeDetail = detail;
+    m_noticeLines = lines;
+    emit noticeChanged();
+}
+
+void DSPiBridge::showNotice(const QString &text, const QString &detail, int seconds, int lines)
+{
+    setNotice(text, detail, qMax(1, seconds) * 1000, qBound(1, lines, 2));
+}
+
+// ── Names ──
+
+QString DSPiBridge::nameString(const uint8_t *name)
+{
+    int n = 0;
+    while (n < NAME_LEN && name[n]) n++;
+    return QString::fromLatin1(reinterpret_cast<const char *>(name), n);
+}
+
+QString DSPiBridge::deviceName() const
+{
+    return deviceNameSupported() ? nameString(state()->device_name) : QString();
+}
+
+// The picker names each local board by the name last read from it this
+// session (macOS knownDeviceNames)
+void DSPiBridge::rememberDeviceName()
+{
+    if (m_selectedSerial.isEmpty() || !deviceNameSupported()) return;
+    m_knownNames[m_selectedSerial] = deviceName();
+}
+
+QString DSPiBridge::deviceTitle(const QString &serial) const
+{
+    const QString name = m_knownNames.value(serial).toString();
+    if (!name.isEmpty()) return name;
+    return serial.length() >= 8 ? QString("DSPi (%1)").arg(serial.right(8)) : QStringLiteral("DSPi");
+}
+
+QStringList DSPiBridge::sourceNames() const
+{
+    QStringList l;
+    for (int i = 0; i < SOURCE_NAME_SLOTS; i++)
+        l.append(sourceNamesSupported() ? nameString(state()->source_names[i]) : QString());
+    return l;
+}
+
+QString DSPiBridge::builtInSourceTitle(int source) const
+{
+    switch (source) {
+    case 0: return "USB";
+    case 1: return state()->spdif_rx_count > 1 ? "S/PDIF 1" : "S/PDIF";
+    case 2: return "I2S";
+    case 3: return "ADAT";
+    case 4: case 5: case 6: return QString("S/PDIF %1").arg(source - 2);
+    case 7: return "Bluetooth";
+    default: return QString("Source %1").arg(source);
+    }
+}
+
+QString DSPiBridge::inputSourceTitle(int source) const
+{
+    if (sourceNamesSupported() && source >= 0 && source < SOURCE_NAME_SLOTS) {
+        const QString n = nameString(state()->source_names[source]);
+        if (!n.isEmpty()) return n;
+    }
+    return builtInSourceTitle(source);
+}
+
+// Every source the board has, for the Source Names rows (macOS
+// allInputSources and InputSourceNameRow's detail)
+QVariantList DSPiBridge::allInputSources() const
+{
+    auto *s = state();
+    QVariantList list;
+    auto add = [&](int id, const QString &detail, const QString &icon) {
+        QVariantMap m;
+        m["id"] = id;
+        m["builtIn"] = builtInSourceTitle(id);
+        m["title"] = inputSourceTitle(id);
+        m["detail"] = detail;
+        m["icon"] = icon;
+        list.append(m);
+    };
+    add(0, "Audio from the computer", "plug");
+    const int spdif = qBound(1, int(s->spdif_rx_count), 4);
+    for (int k = 0; k < spdif; k++) {
+        const int pin = s->spdif_rx_pins[k];
+        add(k == 0 ? 1 : 3 + k, pin != 0xFF ? QString("Receiver on GPIO %1").arg(pin) : QStringLiteral("S/PDIF receiver"), "input");
+    }
+    add(2, "External I2S device", "waveform");
+    if (s->platform_id == 1)
+        add(3, s->adat_input_pin == 0xFF ? QStringLiteral("Lightpipe, no pin assigned")
+                                         : QString("Lightpipe on GPIO %1").arg(s->adat_input_pin), "fibre");
+    return list;
+}
+
+QString DSPiBridge::sanitizeName(const QString &name) const
+{
+    QString out;
+    for (QChar c : name) {
+        if (c.unicode() >= 32 && c.unicode() < 127) out.append(c);
+        if (out.length() >= NAME_LEN - 1) break;
+    }
+    return out;
+}
+
+void DSPiBridge::setDeviceName(const QString &name)
+{
+    if (!deviceNameSupported()) return;
+    const QByteArray utf8 = sanitizeName(name).trimmed().toLatin1();
+    dspi_set_device_name(m_core, utf8.constData());
+    rememberDeviceName();
+    emit stateChanged();
+}
+
+void DSPiBridge::setSourceName(int source, const QString &name)
+{
+    if (!sourceNamesSupported() || source < 0 || source >= SOURCE_NAME_SLOTS) return;
+    const QByteArray utf8 = sanitizeName(name).trimmed().toLatin1();
+    dspi_set_source_name(m_core, uint8_t(source), utf8.constData());
+    emit stateChanged();
+}
+
+// ── Output latency ──
+
+QVariantMap DSPiBridge::latency() const
+{
+    auto *s = state();
+    QVariantMap m;
+    m["supported"] = usable() && s->latency_supported;
+    m["requestedId"] = int(s->latency.requested_id);
+    m["effectiveId"] = int(s->latency.effective_id);
+    m["effectiveUs"] = int(s->latency.effective_us);
+    m["targetFrames"] = int(s->latency.target_frames);
+    m["batchFrames"] = int(s->latency.batch_frames);
+    m["pending"] = s->latency.pending;
+    bool pwm = false;
+    for (int i = 0; i < qMin<int>(s->num_pin_outputs, MAX_PHYSICAL_OUTPUTS); i++)
+        pwm |= s->output_types[i] == OUTPUT_TYPE_PWM;
+    m["anySlotPwm"] = pwm;
+    QVariantList options;
+    for (int i = 0; i < qMin<int>(s->latency_option_count, MAX_LATENCY_OPTIONS); i++) {
+        const LatencyOption &o = s->latency_options[i];
+        options.append(QVariantMap{ { "id", int(o.id) }, { "flags", int(o.flags) }, { "latencyUs", int(o.latency_us) },
+                                    { "batchUs", int(o.batch_us) }, { "effectiveUs", int(o.effective_us) } });
+    }
+    m["options"] = options;
+    return m;
+}
+
+// Re-read the latency status and table; a change redraws
+void DSPiBridge::refreshOutputLatency()
+{
+    if (!usable() || m_latencyTimer->isActive()) return;
+    const QVariantMap before = latency();
+    dspi_fetch_output_latency(m_core);
+    if (latency() != before) emit stateChanged();
+}
+
+void DSPiBridge::setOutputLatency(int id)
+{
+    if (!usable() || id < 1 || id > 255) return;
+    // A refusal (an option below 3 ms while a slot is PWM) shows as the
+    // notice; the poll then finds nothing pending and re-reads the table
+    dspi_set_output_latency(m_core, uint8_t(id));
+    m_latencySerial = m_selectedSerial;
+    m_latencyPolls = 0;
+    m_latencyTimer->start();
 }
 
 void DSPiBridge::scheduleNotifications()
@@ -231,7 +435,12 @@ void DSPiBridge::processNotifications()
     if (r.flags & NOTIFY_SIGGEN) emit siggenNotified();
     if (r.flags & (NOTIFY_CS_AUX | NOTIFY_IR_LEARN))
         emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN);
-    if (!(r.flags & NOTIFY_STATE)) return;
+    // A board or source name was stored (by anyone): its labels follow
+    if (r.flags & NOTIFY_NAMES) rememberDeviceName();
+    if (!(r.flags & NOTIFY_STATE)) {
+        if (r.flags & NOTIFY_NAMES) emit stateChanged();
+        return;
+    }
 
     if (r.flags & NOTIFY_REFRESHED) {
         markAllDirty();
@@ -1093,6 +1302,7 @@ void DSPiBridge::selectDevice(const QString &serial) {
         qWarning() << "DSPi:" << compatMessage();
     else
         dspi_capture_baseline(m_core);
+    rememberDeviceName();
     if (usable()) dspi_rta_start(m_core);     // probes for the spectrum analyser
     markAllDirty();
 
@@ -1407,17 +1617,17 @@ QVariantList DSPiBridge::inputSources() const {
     // that the device would accept now (its input block is on, S/PDIF within
     // the count, ADAT with a pin); the live source stays listed.
     auto *s = state();
-    bool extraSpdif = s->spdif_rx_count > 1;
+    // Named with the user's source names where set (macOS inputSourceTitle)
     QVariantList list;
-    auto add = [&](int id, const QString &name) {
+    auto add = [&](int id) {
         if (id != s->input_source && !dspi_input_source_selectable(m_core, id)) return;
-        QVariantMap m; m["id"] = id; m["name"] = name; list.append(m);
+        QVariantMap m; m["id"] = id; m["name"] = inputSourceTitle(id); m["builtIn"] = builtInSourceTitle(id); list.append(m);
     };
-    add(0, "USB");
-    add(1, extraSpdif ? "S/PDIF 1" : "S/PDIF");
-    for (int k = 1; k < 4; k++) add(3 + k, QString("S/PDIF %1").arg(k + 1));
-    add(2, "I2S");
-    if (s->platform_id == 1) add(3, "ADAT");
+    add(0);
+    add(1);
+    for (int k = 1; k < 4; k++) add(3 + k);
+    add(2);
+    if (s->platform_id == 1) add(3);
     return list;
 }
 
@@ -1727,6 +1937,19 @@ void DSPiBridge::setDacMute(bool enabled, bool activeLow, int pin, int holdMs, i
         bool kept = s->dac_mute_enabled == enabled && (!enabled || (s->dac_mute_pin == pin
                     && s->dac_mute_active_low == activeLow && s->dac_mute_hold_ms == holdMs
                     && s->dac_mute_release_ms == releaseMs));
+        // The pin is claimed on the device's main loop, so an enable on a held
+        // pin reads back disabled (or on the old pin): say who holds it
+        // (macOS confirmDacHwMuteConfig)
+        if (enabled && (!s->dac_mute_enabled || s->dac_mute_pin != pin)) {
+            QStringList holders;
+            for (const QVariant &v : pinOwners()) {
+                const QVariantMap o = v.toMap();
+                if (o["pin"].toInt() == pin && o["owner"].toString() != "DAC Mute") holders.append(o["owner"].toString());
+            }
+            showNotice(s->dac_mute_enabled ? "DAC mute kept its old pin" : "DAC mute was not enabled",
+                       holders.isEmpty() ? QString("GPIO %1 could not be claimed").arg(pin)
+                                         : QString("GPIO %1 is held by %2").arg(pin).arg(holders.join(", ")));
+        }
         emit stateChanged();
         emit dacMuteApplied(kept);
     });

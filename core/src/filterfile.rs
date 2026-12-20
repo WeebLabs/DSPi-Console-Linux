@@ -495,6 +495,7 @@ mod tests {
         assert_eq!(win.params.filter_type, crossover_type("BW", 4, true).unwrap());
         assert_eq!(windows_header("SPDIF 2 R"), Some(Chan::Output(3)));
         assert_eq!(windows_header("PWM 3 L"), Some(Chan::Output(4)));
+        assert_eq!(windows_header("I2S 1 R"), Some(Chan::Output(1)));
         assert_eq!(windows_header("PDM"), None);
         assert_eq!(windows_header("Input 5"), Some(Chan::Input(4)));
     }

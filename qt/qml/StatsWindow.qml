@@ -6,8 +6,9 @@ import DSPi 1.0
 import "components"
 
 // System Statistics, after the macOS Console: device and system figures,
-// audio output over/underrun counters, S/PDIF DMA starvation, live
-// buffer fill levels with a 15 s trace, and (when they apply) the S/PDIF
+// audio output over/underrun counters, the output ring health, S/PDIF DMA
+// starvation, live buffer fill levels (against the 512-frame ring) with a
+// 15 s trace, and (when they apply) the S/PDIF
 // input, LG Sound Sync, ADAT output and I2S slave clock. Polled only while
 // the window is open: counters every 2 s, buffers every 60 ms.
 AppWindow {
@@ -15,7 +16,8 @@ AppWindow {
     title: "System Statistics"
     visible: false
     width: 960
-    height: 660 + titlebarHeight
+    // Tall enough for the ring health section under the output counters
+    height: 730 + titlebarHeight
     minimumWidth: 900
     minimumHeight: 480 + titlebarHeight
 
@@ -44,6 +46,23 @@ AppWindow {
         return h > 0 ? h + "h " + two(m) + "m " + two(r) + "s" : m + "m " + two(r) + "s"
     }
     function num(v) { return v === undefined || v === null ? dash : String(v) }
+    // Microseconds below 10 ms, milliseconds above (macOS formatGapUs)
+    function gap(us) { return us < 10000 ? us + " µs" : (us / 1000).toFixed(1) + " ms" }
+    function latencyMs(us) { return us % 1000 === 0 ? (us / 1000) + " ms" : (us / 1000).toFixed(2) + " ms" }
+    readonly property var ring: info.ringHealth
+    // Fill colour (macOS BufferFillThresholds): around the live latency target
+    // on the 512-frame ring, else the fixed bands of older firmware
+    function fillColor(pct) {
+        pct = Math.max(0, Math.min(100, pct))
+        if (ring) {
+            var frames = pct / 100 * 512
+            if (frames < 1 || frames >= 512 - 64) return red
+            if (frames < ring.targetFrames / 4 || frames > ring.targetFrames + 2 * ring.batchFrames) return yellow
+            return green
+        }
+        var v = Math.floor(pct)
+        return v === 0 || v === 100 ? red : v < 25 || v > 75 ? yellow : green
+    }
 
     // Colours: macOS dark system colours
     readonly property color green: isMacOS ? MacColors.green : "#32d74b"
@@ -64,11 +83,17 @@ AppWindow {
 
     // Title left, value right
     component InfoRow: Item {
+        id: infoRow
         property string title: ""
         property string value: ""
+        property string tip: ""
         property color valueColor: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
         width: parent ? parent.width : 0
         height: 22
+        MouseArea { id: infoHover; anchors.fill: parent; enabled: infoRow.tip !== ""; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+        ToolTip.visible: infoRow.tip !== "" && infoHover.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: infoRow.tip
         // macOS: the starvation section's per-output and timer rows have secondary titles
         Text { anchors.verticalCenter: parent.verticalCenter; text: parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? (/^(Out \d|Time )/.test(parent.title) ? MacColors.secondaryLabel : MacColors.label) : Qt.rgba(1, 1, 1, 0.75) }
         Text {
@@ -138,7 +163,7 @@ AppWindow {
             }
         }
     }
-    // A buffer's fill now, its watermarks, and the last 15 s
+    // A buffer's fill now (to frame resolution), its watermarks, and the last 15 s
     component BufferRow: Rectangle {
         id: br
         property string title: ""
@@ -146,11 +171,8 @@ AppWindow {
         property bool hollow: false
         property int series: 0
         property var levels: ({})        // {fill, min, max}
-        property int kind: 0             // 0 S/PDIF, 1 PDM DMA, 2 PDM ring
-        readonly property int fill: levels.fill !== undefined ? levels.fill : 0
-        readonly property color fillColor: kind === 0 ? (fill === 0 || fill === 100 ? win.red : fill < 25 || fill > 75 ? win.yellow : win.green)
-                                         : kind === 1 ? (fill > 50 ? win.red : fill < 5 || fill > 30 ? win.yellow : win.green)
-                                         : (fill > 50 ? win.red : fill > 20 ? win.yellow : win.green)
+        readonly property real fill: levels.fill !== undefined ? levels.fill : 0
+        readonly property color fillColor: win.fillColor(fill)
         width: parent ? parent.width : 0
         height: 48
         radius: 5
@@ -185,7 +207,7 @@ AppWindow {
             y: 2
             width: 36
             horizontalAlignment: Text.AlignRight
-            text: br.fill + "%"
+            text: Math.round(br.fill) + "%"
             font.pixelSize: 11
             font.weight: Font.Bold
             color: br.fillColor
@@ -246,7 +268,6 @@ AppWindow {
                     InfoRow { title: "Temperature"; value: win.live && win.info.tempC !== undefined ? win.info.tempC.toFixed(1) + " °C" : win.dash }
                     InfoRow { title: "Core 0 Load"; value: bridge.connected ? bridge.cpu0 + " %" : win.dash; valueColor: bridge.cpu0 > 80 ? win.orange : Qt.rgba(1, 1, 1, 0.9) }
                     InfoRow { title: "Core 1 Load"; value: bridge.connected ? bridge.cpu1 + " %" : win.dash; valueColor: bridge.cpu1 > 80 ? win.orange : Qt.rgba(1, 1, 1, 0.9) }
-                    InfoRow { title: "Core 1 Mode"; value: !bridge.connected ? win.dash : bridge.core1Mode === 0 ? "Idle" : bridge.core1Mode === 2 ? "EQ Worker" : "Unknown" }
                 }
                 Item { width: 1; height: 8 }
                 SectionLabel { text: "AUDIO OUTPUT" }
@@ -254,6 +275,62 @@ AppWindow {
                     width: parent.inner
                     CounterRow { title: "USB Ring"; subtitle: "ISR → Main Loop"; over: win.info.usbRingOver; hasUnder: false }
                     CounterRow { title: "Buffer Pool"; subtitle: "USB → DMA"; over: win.info.spdifOver; under: win.info.spdifUnder }
+                }
+
+                // Output ring health (firmware with the latency setting)
+                Column {
+                    visible: !!win.ring
+                    width: parent.inner
+                    readonly property var h: win.ring || ({})
+                    readonly property color plain: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
+                    Item { width: 1; height: 8 }
+                    SectionLabel { text: "OUTPUT RING HEALTH" }
+                    Item { width: 1; height: 4 }
+                    InfoRow {
+                        title: "Fill Target"
+                        value: parent.h.targetFrames !== undefined ? parent.h.targetFrames + " frames (" + win.latencyMs(parent.h.targetUs) + ")" : win.dash
+                        tip: "How full the output rings are kept, set by Latency in Settings"
+                    }
+                    InfoRow {
+                        title: "Underrun Episodes"
+                        value: win.num(parent.h.underrunEpisodes)
+                        valueColor: (parent.h.underrunEpisodes || 0) > 0 ? win.red : parent.plain
+                        tip: "Times the outputs ran dry while a source owed audio. A host that pauses its stream does not count."
+                    }
+                    InfoRow {
+                        title: "Refused Blocks"
+                        value: win.num(parent.h.refusedBlocks)
+                        valueColor: (parent.h.refusedBlocks || 0) > 0 ? win.orange : parent.plain
+                        tip: "Audio blocks dropped because the rings had no room for them"
+                    }
+                    InfoRow {
+                        title: "Lowest Fill"
+                        value: parent.h.lowestFill !== undefined && parent.h.lowestFill !== null ? parent.h.lowestFill + " frames" : win.dash
+                        tip: "The emptiest any output ring got just before new audio arrived, since the watermarks were reset. Near zero means the margin is thin."
+                    }
+                    InfoRow {
+                        title: "Worst Input Gap"
+                        value: parent.h.worstInputGapUs !== undefined ? win.gap(parent.h.worstInputGapUs) : win.dash
+                        tip: "Longest wait between input deliveries since the watermarks were reset"
+                    }
+                    InfoRow {
+                        title: "Worst USB Gap"
+                        value: parent.h.worstUsbGapUs !== undefined ? win.gap(parent.h.worstUsbGapUs) : win.dash
+                        tip: "Longest gap between USB audio packets since the watermarks were reset. Long gaps are the host pausing its stream."
+                    }
+                    InfoRow {
+                        title: "Over-Budget Steps"
+                        value: win.num(parent.h.overBudgetSteps)
+                        valueColor: (parent.h.overBudgetSteps || 0) > 0 ? win.orange : parent.plain
+                        tip: "Background tasks that ran past their time slice in the device's main loop"
+                    }
+                    InfoRow {
+                        visible: (parent.h.pwmLateWrites || 0) > 0 || bridge.latency.anySlotPwm === true
+                        title: "PWM Late Writes"
+                        value: win.num(parent.h.pwmLateWrites)
+                        valueColor: (parent.h.pwmLateWrites || 0) > 0 ? win.orange : parent.plain
+                        tip: "Times audio reached a PWM output after it had already played that point, over all slots since boot. Reset Watermarks does not clear it."
+                    }
                 }
             }
 
@@ -348,7 +425,6 @@ AppWindow {
                             tint: bridge.channelColor(2 + index * 2)
                             series: index
                             levels: (win.buf.spdif || [])[index] || ({})
-                            kind: 0
                         }
                     }
                 }
@@ -408,6 +484,7 @@ AppWindow {
                         InfoRow { title: "Word Length"; value: parent.parent.r.wordLength || win.dash }
                         InfoRow { title: "Copy"; value: parent.parent.r.copyPermitted ? "Permitted" : "Prohibited" }
                     }
+                    // (Phase 4: the BITSTREAM subsection goes here, as on macOS)
                     Column {
                         visible: (parent.r.state || 0) !== 0
                         width: parent.width

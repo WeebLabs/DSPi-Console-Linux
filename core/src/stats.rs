@@ -40,6 +40,86 @@ pub struct SpdifBufferStats {
     pub fill_pct: u8,
     pub min_pct: u8,
     pub max_pct: u8,
+    /// Sample-granular fill in 0.01 % of the same scale (may pass 100 %).
+    pub fill_centi: u16,
+}
+
+/// The scale SYS.BUFFER_STATS percentages are measured against, in frames.
+pub const SLOT_FILL_SCALE_FRAMES: u32 = 768;
+/// Output slot ring size on firmware with the output latency setting.
+pub const OUTPUT_RING_FRAMES: u32 = 512;
+/// Frames ahead of each reader kept stamped with silence: a ring filled past
+/// `OUTPUT_RING_FRAMES - OUTPUT_RING_ERASE_AHEAD` cannot take a write.
+pub const OUTPUT_RING_ERASE_AHEAD: u32 = 64;
+
+impl SpdifBufferStats {
+    /// Fill in % to frame resolution (`fill_pct` moves in 6.25 % steps).
+    pub fn precise_fill_pct(&self) -> f64 {
+        if self.fill_centi == 0 && self.fill_pct != 0 {
+            self.fill_pct as f64
+        } else {
+            self.fill_centi as f64 / 100.0
+        }
+    }
+
+    /// Every percentage re-expressed against the 512-frame ring, so 100 % is
+    /// a full ring (the firmware keeps the 768-frame scale on the wire).
+    pub fn rescaled_to_ring(&self) -> Self {
+        let f = SLOT_FILL_SCALE_FRAMES as f64 / OUTPUT_RING_FRAMES as f64;
+        let pct = |v: u8| (v as f64 * f).round().min(100.0) as u8;
+        Self {
+            fill_pct: pct(self.fill_pct),
+            min_pct: pct(self.min_pct),
+            max_pct: pct(self.max_pct),
+            fill_centi: (self.fill_centi as f64 * f).round().min(10_000.0) as u16,
+            ..*self
+        }
+    }
+}
+
+/// The output rings' counters and watermarks (SYS.PIPELINE_STATS and
+/// SYS.USB_AUDIO_STATUS) with the latency target they are judged against.
+/// Underrun episodes and refused blocks are cumulative; the lowest fill and
+/// the two gaps are watermarks STATS_RESET clears; PWM late writes are
+/// cumulative since boot.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RingHealth {
+    pub target_frames: u16,
+    /// Effective latency, µs.
+    pub target_us: u16,
+    /// Frames a stream input delivers per call.
+    pub batch_frames: u16,
+    pub underrun_episodes: u32,
+    pub refused_blocks: u32,
+    /// False before the first write was sampled.
+    pub has_lowest_fill: bool,
+    pub lowest_fill: u32,
+    pub worst_input_gap_us: u32,
+    pub worst_usb_gap_us: u32,
+    pub over_budget_steps: u32,
+    pub pwm_late_writes: u32,
+}
+
+impl RingHealth {
+    fn build(latency: &crate::types::LatencyStatus, pipe: Option<&[u8]>, usb: Option<&[u8]>) -> Self {
+        let pipe = pipe.filter(|d| d.len() >= 20);
+        let at = |off: usize| pipe.map_or(0, |d| read_u32_le(d, off));
+        let lowest = pipe.map(|d| read_u32_le(d, 8)).filter(|&v| v != u32::MAX);
+        Self {
+            target_frames: latency.target_frames,
+            target_us: latency.effective_us,
+            batch_frames: latency.batch_frames,
+            underrun_episodes: at(0),
+            refused_blocks: at(4),
+            has_lowest_fill: lowest.is_some(),
+            lowest_fill: lowest.unwrap_or(0),
+            worst_input_gap_us: at(12),
+            worst_usb_gap_us: usb.filter(|d| d.len() >= 12).map_or(0, |d| read_u32_le(d, 8)),
+            over_budget_steps: at(16),
+            pwm_late_writes: pipe.filter(|d| d.len() >= 24).map_or(0, |d| read_u32_le(d, 20)),
+        }
+    }
 }
 
 #[repr(C)]
@@ -80,7 +160,8 @@ impl BufferStats {
         };
         for (i, o) in s.spdif.iter_mut().enumerate() {
             let r = &b[4 + 8 * i..];
-            *o = SpdifBufferStats { free: r[0], prepared: r[1], playing: r[2], fill_pct: r[3], min_pct: r[4], max_pct: r[5] };
+            *o = SpdifBufferStats { free: r[0], prepared: r[1], playing: r[2], fill_pct: r[3], min_pct: r[4], max_pct: r[5],
+                                    fill_centi: read_u16_le(r, 6) };
         }
         Some(s)
     }
@@ -236,6 +317,27 @@ impl DspiCore {
         BufferStats::parse(&b).ok_or(DeviceError::ShortRead { expected: 44, actual: b.len() })
     }
 
+    /// The output ring health. `Ok(None)` on firmware without the latency
+    /// setting (the status read is the feature gate, as on macOS); `Err`
+    /// when a read timed out, so the window keeps what it showed.
+    pub fn fetch_ring_health(&self) -> Result<Option<RingHealth>> {
+        let dev = self.dev()?;
+        let lost = |r: &Result<Vec<u8>>| matches!(r, Err(DeviceError::Status(crate::transport::VcStatus::Timeout)));
+        let lat = dev.poll(&vc::OUTPUT::LATENCY_STATUS, 0, 12);
+        if lost(&lat) {
+            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
+        }
+        let Some(latency) = lat.ok().as_deref().and_then(crate::types::LatencyStatus::parse) else {
+            return Ok(None);
+        };
+        let pipe = dev.poll(&vc::SYS::PIPELINE_STATS, 0, 24);
+        let usb = dev.poll(&vc::SYS::USB_AUDIO_STATUS, 0, 16);
+        if lost(&pipe) || lost(&usb) {
+            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
+        }
+        Ok(Some(RingHealth::build(&latency, pipe.ok().as_deref(), usb.ok().as_deref())))
+    }
+
     /// Start the buffer watermarks again from now.
     pub fn reset_buffer_stats(&self) -> Result<()> {
         self.send(&vc::SYS::STATS_RESET, 0, &[0x01])
@@ -293,9 +395,37 @@ mod tests {
         b[36..42].copy_from_slice(&[12, 5, 30, 7, 2, 20]);
         let s = BufferStats::parse(&b).unwrap();
         assert_eq!((s.num_spdif, s.pdm_active, s.streaming, s.sequence), (4, false, true, 0x1234));
-        assert_eq!(s.spdif[0], SpdifBufferStats { free: 10, prepared: 4, playing: 1, fill_pct: 37, min_pct: 25, max_pct: 50 });
+        assert_eq!(s.spdif[0], SpdifBufferStats { free: 10, prepared: 4, playing: 1, fill_pct: 37, min_pct: 25, max_pct: 50, fill_centi: 0 });
+        assert_eq!(s.spdif[0].precise_fill_pct(), 37.0);
         assert_eq!(s.pdm, PdmBufferStats::default());
         assert!(BufferStats::parse(&b[..43]).is_none());
+    }
+
+    #[test]
+    fn fill_rescales_to_the_ring() {
+        // 192 frames of 768 = 25 %; of the 512-frame ring 37.5 %
+        let s = SpdifBufferStats { fill_pct: 25, min_pct: 10, max_pct: 80, fill_centi: 2500, ..Default::default() };
+        let r = s.rescaled_to_ring();
+        assert_eq!((r.fill_pct, r.min_pct, r.max_pct, r.fill_centi), (38, 15, 100, 3750));
+        assert_eq!(r.precise_fill_pct(), 37.5);
+    }
+
+    #[test]
+    fn ring_health_decodes() {
+        let lat = crate::types::LatencyStatus { target_frames: 192, effective_us: 4000, batch_frames: 16, ..Default::default() };
+        let mut pipe = [0u8; 24];
+        for (i, v) in [2u32, 3, u32::MAX, 1500, 4, 7].iter().enumerate() {
+            pipe[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut usb = [0u8; 16];
+        usb[8..12].copy_from_slice(&12_500u32.to_le_bytes());
+        let h = RingHealth::build(&lat, Some(&pipe), Some(&usb));
+        assert_eq!((h.target_frames, h.target_us, h.batch_frames), (192, 4000, 16));
+        assert_eq!((h.underrun_episodes, h.refused_blocks, h.has_lowest_fill), (2, 3, false));
+        assert_eq!((h.worst_input_gap_us, h.worst_usb_gap_us, h.over_budget_steps, h.pwm_late_writes), (1500, 12_500, 4, 7));
+        pipe[8..12].copy_from_slice(&40u32.to_le_bytes());
+        let h = RingHealth::build(&lat, Some(&pipe[..20]), None);
+        assert_eq!((h.has_lowest_fill, h.lowest_fill, h.pwm_late_writes, h.worst_usb_gap_us), (true, 40, 0, 0));
     }
 
     #[test]

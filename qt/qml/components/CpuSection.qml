@@ -17,7 +17,10 @@ Item {
     // up width first, then the name drops its "DSPi" prefix.
     readonly property real fixedLeft: 16 + cpuLabel.width + 8 + 6 + cpuValue.width + 12 + 16
     readonly property string serialTail: bridge.selectedSerial.slice(-8)
-    readonly property string fullName: bridge.selectedSerial.length >= 8 ? "DSPi (" + serialTail + ")" : "DSPi"
+    // The board's own name once read (macOS deviceTitle), else "DSPi (serial tail)"
+    readonly property string boardName: bridge.knownDeviceNames[bridge.selectedSerial] || ""
+    readonly property string fullName: boardName !== "" ? boardName
+                                     : bridge.selectedSerial.length >= 8 ? "DSPi (" + serialTail + ")" : "DSPi"
     TextMetrics { id: fullNameMetrics; font.pixelSize: 11; text: cpuRoot.fullName }
 
     Text {
@@ -93,12 +96,16 @@ Item {
 
         Text {
             anchors.verticalCenter: parent.verticalCenter
-            // Short device name, as in the Windows Console: "DSPi (last 8 of the serial)"
+            // The board's name, else the short name of the Windows Console:
+            // "DSPi (last 8 of the serial)"; a long name is cut to fit
+            readonly property real room: cpuRoot.width - cpuRoot.fixedLeft - 28 - 18
+            width: Math.min(implicitWidth, Math.max(40, room))
+            elide: Text.ElideRight
             text: {
                 if (!cpuRoot.connected)
                     return bridge.availableSerials.length > 0 ? "Disconnected"
                          : cpuRoot.noAccess ? "No Permission" : "No Devices"
-                var room = cpuRoot.width - cpuRoot.fixedLeft - 28 - 18
+                if (cpuRoot.boardName !== "") return cpuRoot.boardName
                 return fullNameMetrics.advanceWidth <= room || cpuRoot.serialTail === "" ? cpuRoot.fullName : cpuRoot.serialTail
             }
             font.pixelSize: 11
@@ -109,7 +116,7 @@ Item {
         ToolTip.visible: statusHover.containsMouse
         ToolTip.delay: 500
         ToolTip.text: cpuRoot.connected
-                      ? "Connected · Serial " + bridge.selectedSerial
+                      ? (cpuRoot.boardName !== "" ? cpuRoot.boardName + "\n" : "") + "Connected · Serial " + bridge.selectedSerial
                         + (bridge.availableSerials.length > 1 ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
                       : cpuRoot.noAccess ? "A DSPi is connected, but this app isn't allowed to open it.\nClick to install its udev rule."
                       : (bridge.connectionError || "Not connected. Right-click the device name to retry.")
@@ -135,7 +142,10 @@ Item {
         alignRight: true
         heading: "Devices"
         currentValue: bridge.selectedSerial
-        options: bridge.availableSerials.map(function (s) { return { value: s, text: "DSPi " + s.slice(-8) } })
+        options: {
+            bridge.knownDeviceNames     // re-evaluate when a name is read
+            return bridge.availableSerials.map(function (s) { return { value: s, text: bridge.deviceTitle(s) } })
+        }
         onChosen: if (value !== bridge.selectedSerial) root.switchDevice(value)
     }
 }

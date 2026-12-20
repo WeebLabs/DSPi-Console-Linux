@@ -36,6 +36,7 @@
         <file>qml/SettingsWindow.qml</file>
         <file>qml/Theme.qml</file>
         <file>qml/components/ValueField.qml</file>
+        <file>qml/components/NameField.qml</file>
         <file>qml/components/CustomSlider.qml</file>
         <file>qml/components/MeterBar.qml</file>
         <file>qml/components/GraphLegend.qml</file>

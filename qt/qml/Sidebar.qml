@@ -15,6 +15,15 @@ Rectangle {
         property bool showMaster: false
     }
 
+    // A source renamed from the picker's menu: written at once, replacing
+    // any unsaved Settings edit of that source (macOS commitSourceRename)
+    function commitSourceRename(source, name) {
+        settingsWindow.dropSourceNameEdit(source)
+        var trimmed = name.trim()
+        if (trimmed === (bridge.sourceNames[source] || "")) return
+        bridge.setSourceName(source, trimmed)
+    }
+
     // Right edge separator
     Rectangle {
         width: 1
@@ -312,6 +321,7 @@ Rectangle {
                 PresetMenu { id: presetMenu; anchorItem: presetPicker; width: 0; height: 0 }
 
                 SidebarPicker {
+                    id: sourcePicker
                     width: parent.width
                     label: "Source"
                     enabled: bridge.connected
@@ -321,9 +331,55 @@ Rectangle {
                     valueText: {
                         if (!bridge.connected) return "—"
                         for (var i = 0; i < sources.length; i++) if (sources[i].value === bridge.inputSource) return sources[i].text
-                        return "USB"
+                        return bridge.inputSourceTitle(bridge.inputSource)
                     }
                     onChosen: bridge.setInputSource(value)
+                    // Rename the live source (macOS sourceContextMenu); nothing
+                    // on firmware without source names
+                    onContextMenuRequested: {
+                        if (!bridge.sourceNamesSupported) return
+                        var src = bridge.inputSource
+                        var items = [{ key: "rename", text: "Rename “" + bridge.inputSourceTitle(src) + "”…", icon: "pencil" }]
+                        if ((bridge.sourceNames[src] || "") !== "")
+                            items.push({ key: "builtIn", text: "Use Built-in Name", icon: "revert" })
+                        sourceMenu.source = src
+                        sourceMenu.items = items
+                        sourceMenu.openAt(sourcePicker, x, y)
+                    }
+                }
+                ActionMenu {
+                    id: sourceMenu
+                    property int source: 0
+                    parent: Overlay.overlay
+                    onTriggered: {
+                        if (key === "rename") {
+                            sourceRename.source = source
+                            sourceRename.inputText = bridge.sourceNames[source] || ""
+                            sourceRename.open()
+                        } else if (key === "builtIn") {
+                            sidebarRoot.commitSourceRename(source, "")
+                        }
+                    }
+                }
+                AppDialog {
+                    id: sourceRename
+                    property int source: 0
+                    readonly property string builtIn: bridge.builtInSourceTitle(source)
+                    icon: "pencil"
+                    title: "Rename Source"
+                    message: "Leave empty to use “" + builtIn + "”."
+                    hasInput: true
+                    placeholder: builtIn
+                    // What the device stores: printable ASCII, 31 characters
+                    onInputTextChanged: {
+                        var clean = bridge.sanitizeName(inputText)
+                        if (clean !== inputText) inputText = clean
+                    }
+                    buttons: [
+                        { key: "cancel", text: "Cancel" },
+                        { key: "rename", text: "Rename", role: "primary" }
+                    ]
+                    onChosen: if (key === "rename") sidebarRoot.commitSourceRename(source, inputText)
                 }
 
                 // Volume: the heading picks User or Master volume

@@ -254,7 +254,20 @@ impl DspiCore {
                     }
                 }
                 EVT_SPDIF_FORMAT => r.flags |= NOTIFY_SPDIF_FORMAT,
-                EVT_INPUT_SOURCE_NAME | EVT_DEVICE_NAME if !own => r.flags |= NOTIFY_NAMES,
+                // Whoever set it (macOS applies these regardless of origin:
+                // the stored name is idempotent, and our own echo confirms
+                // the sanitized name the device kept)
+                EVT_INPUT_SOURCE_NAME if p.len() >= 8 + NAME_LEN => {
+                    let src = p[4] as usize;
+                    if src < SOURCE_NAME_SLOTS {
+                        self.state.source_names[src] = decode_name(&p[8..8 + NAME_LEN]);
+                        r.flags |= NOTIFY_NAMES;
+                    }
+                }
+                EVT_DEVICE_NAME if p.len() >= 8 + NAME_LEN => {
+                    self.state.device_name = decode_name(&p[8..8 + NAME_LEN]);
+                    r.flags |= NOTIFY_NAMES;
+                }
                 EVT_PIN_MAP_CHANGED if p.len() >= 8 => {
                     let generation = read_u32_le(p, 4);
                     hub.pin_generation.store(generation, Ordering::SeqCst);
@@ -404,6 +417,27 @@ mod tests {
         c.process_notifications();
         assert!(c.state.spatial_enabled);
         assert_eq!(c.state.output_pins_r[0], 22);
+    }
+
+    #[test]
+    fn name_events_update_the_names() {
+        let mut c = core();
+        let mut p = vec![0x02, EVT_INPUT_SOURCE_NAME, 0, 1, 3, 2, 0, 0];
+        let mut name = [0u8; 32];
+        name[..4].copy_from_slice(b"Deck");
+        p.extend_from_slice(&name);
+        deliver(&c, p);
+        let mut p = vec![0x02, EVT_DEVICE_NAME, 0, 2, 0, 2, 0, 0];
+        name[..6].copy_from_slice(b"Studio");
+        p.extend_from_slice(&name);
+        deliver(&c, p);
+        let r = c.process_notifications();
+        assert_eq!(r.flags & NOTIFY_NAMES, NOTIFY_NAMES);
+        assert_eq!(&c.state.source_names[3][..5], b"Deck\0");
+        assert_eq!(&c.state.device_name[..7], b"Studio\0");
+        // A short packet is ignored
+        deliver(&c, vec![0x02, EVT_DEVICE_NAME, 0, 3, 0, 2, 0, 0]);
+        assert_eq!(c.process_notifications().flags & NOTIFY_NAMES, 0);
     }
 
     #[test]
