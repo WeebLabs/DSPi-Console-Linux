@@ -17,6 +17,16 @@ serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 sha2 = "0.10"
 getrandom = "0.3"
+# DSPi Link server (core/src/link/server): one TCP port for the WebSocket,
+# /dspi/v1/info and the web UI; Avahi over D-Bus, mdns-sd where there is none.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+httparse = "1"
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["logging"] }
 
 [build-dependencies]
 cbindgen = "0.27"

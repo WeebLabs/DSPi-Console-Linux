@@ -154,6 +154,10 @@ struct State {
     inflight: HashMap<SessionId, usize>,
     shut_down: bool,
     writers: Vec<WriterEntry>,
+    /// The writer the last attribution went to: a merged repeat's extra
+    /// notify (the firmware coalesced two writes into two notifies, or one
+    /// write notified twice) still belongs to it within the window.
+    last_consumed: Option<WriterEntry>,
     next_token: u64,
     rta_watchers: HashMap<SessionId, Instant>,
     stats: RouterStats,
@@ -212,6 +216,7 @@ impl CommandRouter {
                 inflight: HashMap::new(),
                 shut_down: false,
                 writers: Vec::new(),
+                last_consumed: None,
                 next_token: 0,
                 rta_watchers: HashMap::new(),
                 stats: RouterStats::default(),
@@ -473,15 +478,23 @@ impl CommandRouter {
     // ── Attribution (spec 8.3) ──
 
     /// The oldest writer within `window`, consumed, for one host-sourced
-    /// notification; 0 when nobody wrote.
+    /// notification. With none left, the writer the previous notification
+    /// went to while its write is still within the window (the Windows
+    /// Console's `_lastConsumed`: a merged repeat can notify once more than
+    /// it was recorded); else 0.
     pub fn consume_attribution(&self, window: Duration) -> SessionId {
         let mut st = self.inner.state.lock().unwrap();
         let now = self.inner.clock.now();
         st.writers.retain(|w| now.saturating_duration_since(w.at) <= window);
         if st.writers.is_empty() {
-            return 0;
+            return match st.last_consumed {
+                Some(last) if now.saturating_duration_since(last.at) <= window => last.session,
+                _ => 0,
+            };
         }
-        st.writers.remove(0).session
+        let first = st.writers.remove(0);
+        st.last_consumed = Some(first);
+        first.session
     }
 
     /// Writers waiting to be consumed (diagnostics and tests).
@@ -802,9 +815,28 @@ mod tests {
         run(&r.router, set(USER_VOLUME, 2, 1), OTHER);
         assert_eq!(r.router.consume_attribution(WINDOW), REMOTE.id);
         assert_eq!(r.router.consume_attribution(WINDOW), OTHER.id);
-        // macOS: an extra notify is nobody's (Windows keeps the last writer's
-        // for the window; see the hand-off notes).
+        // An extra notify goes to the last writer while its write is within
+        // the window (Windows' `_lastConsumed`; macOS answers 0).
+        assert_eq!(r.router.consume_attribution(WINDOW), OTHER.id);
+    }
+
+    #[test]
+    fn an_extra_notify_after_the_window_is_nobodys() {
+        let r = rig();
+        run(&r.router, set(USER_VOLUME, 1, 1), REMOTE);
+        assert_eq!(r.router.consume_attribution(WINDOW), REMOTE.id);
+        r.clock.advance(WINDOW + Duration::from_millis(1));
         assert_eq!(r.router.consume_attribution(WINDOW), 0);
+    }
+
+    #[test]
+    fn a_new_writer_takes_over_from_the_last_consumed() {
+        let r = rig();
+        run(&r.router, set(USER_VOLUME, 1, 1), REMOTE);
+        assert_eq!(r.router.consume_attribution(WINDOW), REMOTE.id);
+        run(&r.router, set(USER_VOLUME, 2, 1), OTHER);
+        assert_eq!(r.router.consume_attribution(WINDOW), OTHER.id);
+        assert_eq!(r.router.consume_attribution(WINDOW), OTHER.id);
     }
 
     #[test]
