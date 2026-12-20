@@ -206,7 +206,7 @@ mod tests {
 
     use crate::registry::vc;
     use crate::transport::mock::MockTransport;
-    use crate::transport::{Dir, LinkStatus};
+    use crate::transport::{Dir, VcStatus};
     use crate::types::*;
     use crate::DspiCore;
 
@@ -218,7 +218,7 @@ mod tests {
         let b = Arc::clone(&busy);
         let t = MockTransport::new(move |r| {
             if r.dir == Dir::Set && r.id() == vc::FILTER::BAND.id && b.fetch_add(1, Ordering::SeqCst) < 4 {
-                Err(LinkStatus::VcBusy)
+                Err(VcStatus::VcBusy)
             } else {
                 Ok(vec![])
             }

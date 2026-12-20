@@ -24,7 +24,7 @@ use log::{debug, warn};
 
 use crate::protocol::*;
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{Device, DeviceError, LinkStatus};
+use crate::transport::{Device, DeviceError, VcStatus};
 
 pub const RTA_VERSION: u8 = 3;
 pub const RTA_MAX_BANDS: usize = 37;
@@ -1009,7 +1009,7 @@ impl Poller {
         }
         if plan.push {
             match self.dev.send(&vc::MEAS::RTA_CONFIG, 0, &own.encode()) {
-                LinkStatus::Ok => {}
+                VcStatus::Ok => {}
                 s if s.is_vendor_result() => {}
                 s => return Err(s.into()),
             }
@@ -1062,7 +1062,7 @@ impl Poller {
                 Err(DeviceError::NotConnected) => return Err(DeviceError::NotConnected),
                 // Lost, not refused: keep the frames held, the next tick reads
                 // again (macOS `isPollLoss`: a timeout only)
-                Err(DeviceError::Status(LinkStatus::Timeout)) => read_all = true,
+                Err(DeviceError::Status(VcStatus::Timeout)) => read_all = true,
                 // Anything else: one channel at a time, for the rest of this
                 // connection
                 Err(e) => {

@@ -80,7 +80,7 @@ impl Default for HubConfig {
 
 pub type PollCallback = Arc<dyn Fn(PollFrame) + Send + Sync>;
 pub type PollErrorCallback = Arc<dyn Fn(PollError) + Send + Sync>;
-pub type DeviceEventCallback = Arc<dyn Fn(&RegistryEvent) + Send + Sync>;
+pub type RegistryEventCallback = Arc<dyn Fn(&RegistryEvent) + Send + Sync>;
 
 /// How the hub reaches a session's owner. Notifications are pulled with
 /// [`HubSession::next_notify`]; `notify_ready` says there is something to
@@ -91,7 +91,7 @@ pub struct SessionCallbacks {
     pub notify_ready: Option<Waker>,
     pub poll: Option<PollCallback>,
     pub poll_error: Option<PollErrorCallback>,
-    pub device_event: Option<DeviceEventCallback>,
+    pub device_event: Option<RegistryEventCallback>,
     /// The hub closed the session (revoked, or pairing turned on): close the
     /// connection with 4002. Runs once, after the session is released.
     pub closed_by_hub: Option<Box<dyn FnOnce() + Send>>,

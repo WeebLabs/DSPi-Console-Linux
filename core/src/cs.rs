@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{LinkStatus, Result};
+use crate::transport::{VcStatus, Result};
 use crate::DspiCore;
 
 pub const CS_MAX_BINDINGS: usize = 16;
@@ -379,7 +379,7 @@ impl DspiCore {
     }
 
     /// A parameterless CS action (zero-length SET); its status, unreported.
-    fn cs_action(&self, cmd: &VendorCommand, value: u16) -> Result<LinkStatus> {
+    fn cs_action(&self, cmd: &VendorCommand, value: u16) -> Result<VcStatus> {
         Ok(self.dev()?.set(cmd, value, &[], true))
     }
 
@@ -687,8 +687,8 @@ impl DspiCore {
                 let cmd = if kind == "save" { vc::CS::SAVE } else { vc::CS::REVERT };
                 // A refusal means busy: the reason is in the status
                 let st = match self.cs_action(&cmd, 0)? {
-                    LinkStatus::Ok => self.cs_wait(TAG_SAVE),
-                    LinkStatus::VcBusy => ST_BUSY,
+                    VcStatus::Ok => self.cs_wait(TAG_SAVE),
+                    VcStatus::VcBusy => ST_BUSY,
                     _ => {
                         self.cs_read_status();
                         self.cs.status.first().copied().unwrap_or(ST_PENDING)
@@ -706,8 +706,8 @@ impl DspiCore {
                 self.cs.learn = None;
                 // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
                 match self.cs_action(&vc::CS::IR_LEARN_ARM, 0)? {
-                    LinkStatus::Ok => json!({ "ok": true }),
-                    LinkStatus::VcBusy => json!({ "ok": false, "status": ST_BUSY }),
+                    VcStatus::Ok => json!({ "ok": true }),
+                    VcStatus::VcBusy => json!({ "ok": false, "status": ST_BUSY }),
                     _ => json!({ "ok": false, "status": ST_NO_IR }),
                 }
             }
@@ -724,15 +724,15 @@ impl DspiCore {
             }
             "macroFire" => {
                 let st = match self.cs_action(&vc::CS::MACRO_FIRE, idx as u16)? {
-                    LinkStatus::Ok => 0,
-                    LinkStatus::VcBusy => ST_BUSY, // a revert is running
+                    VcStatus::Ok => 0,
+                    VcStatus::VcBusy => ST_BUSY, // a revert is running
                     _ => ST_INVALID_MACRO,
                 };
                 self.cs_read_status();
                 json!({ "ok": st == 0, "status": st })
             }
             "macroCancel" => {
-                let ok = self.cs_action(&vc::CS::MACRO_CANCEL, 0)? == LinkStatus::Ok;
+                let ok = self.cs_action(&vc::CS::MACRO_CANCEL, 0)? == VcStatus::Ok;
                 self.cs_read_status();
                 json!({ "ok": ok })
             }

@@ -47,13 +47,13 @@ fn refusal_reason_with(
     req: &CmdRequest,
     state: &ProtocolState,
     read: impl FnOnce(&CmdRequest) -> std::result::Result<Vec<u8>, ()>,
-) -> LinkStatus {
+) -> VcStatus {
     if req.page() == 0 || !state.is_paged() {
-        return LinkStatus::Error;
+        return VcStatus::Error;
     }
     match read(&CmdRequest::get(&vc::SYS::LAST_RESULT, 0, 8)) {
         Ok(reply) => last_result_status(&reply, req),
-        Err(_) => LinkStatus::Error,
+        Err(_) => VcStatus::Error,
     }
 }
 
@@ -80,15 +80,15 @@ pub struct UsbTransport {
     sink: Arc<dyn NotificationSink>,
 }
 
-fn status_for(e: rusb::Error) -> LinkStatus {
+fn status_for(e: rusb::Error) -> VcStatus {
     match e {
         // Only a real STALL is `Error`: the probe takes it to mean "this
         // board refused the request".
-        rusb::Error::Pipe => LinkStatus::Error,
-        rusb::Error::Timeout => LinkStatus::Timeout,
-        rusb::Error::NoDevice | rusb::Error::NotFound => LinkStatus::NoDevice,
+        rusb::Error::Pipe => VcStatus::Error,
+        rusb::Error::Timeout => VcStatus::Timeout,
+        rusb::Error::NoDevice | rusb::Error::NotFound => VcStatus::NoDevice,
         // Unknown failures count as transient (macOS does the same).
-        _ => LinkStatus::Timeout,
+        _ => VcStatus::Timeout,
     }
 }
 
@@ -174,9 +174,9 @@ impl UsbTransport {
     }
 
     /// `exec` with the bus lock already held.
-    fn exec_locked(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> {
+    fn exec_locked(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
         if !self.connected.load(Ordering::SeqCst) {
-            return Err(LinkStatus::NoDevice);
+            return Err(VcStatus::NoDevice);
         }
         let state = self.protocol();
         if !gate_admits(req, &state) {
@@ -188,10 +188,10 @@ impl UsbTransport {
             Ok(d) => Ok(d),
             Err(e) => {
                 let status = status_for(e);
-                if status == LinkStatus::NoDevice {
+                if status == VcStatus::NoDevice {
                     self.connected.store(false, Ordering::SeqCst);
                 }
-                if status != LinkStatus::Error {
+                if status != VcStatus::Error {
                     return Err(status);
                 }
                 Err(self.refusal_reason(req, &state))
@@ -202,12 +202,12 @@ impl UsbTransport {
     /// Why a paged request was STALLed, from SYS.LAST_RESULT read under the
     /// same lock so no other request of ours lands in between. Only paged
     /// requests to a paged board have a record; anything else is `Error`.
-    fn refusal_reason(&self, req: &CmdRequest, state: &ProtocolState) -> LinkStatus {
+    fn refusal_reason(&self, req: &CmdRequest, state: &ProtocolState) -> VcStatus {
         refusal_reason_with(req, state, |lr| self.transfer(lr).map_err(|_| ()))
     }
 
     /// One chunk request of a bulk session, with the offset-0 busy retry.
-    fn chunk(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> {
+    fn chunk(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
         let mut r = self.exec_locked(req);
         if req.w_value == 0 {
             for delay in RETRY_DELAYS_MS {
@@ -237,14 +237,14 @@ impl Transport for UsbTransport {
         self.connected.load(Ordering::SeqCst)
     }
 
-    fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> {
+    fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
         let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
         self.exec_locked(req)
     }
 
     /// STORE.ALL_PARAMS_CHUNK GETs at offsets 0, 2048, ... under one hold of
     /// the device lock. Offset 0 snapshots the parameters on the device.
-    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, LinkStatus> {
+    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
         let cmd = vc::STORE::ALL_PARAMS_CHUNK;
         let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(len);
@@ -253,7 +253,7 @@ impl Transport for UsbTransport {
             let n = BULK_CHUNK_SIZE.min(len - off);
             let chunk = self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16))?;
             if chunk.is_empty() {
-                return Err(LinkStatus::Error);
+                return Err(VcStatus::Error);
             }
             out.extend_from_slice(&chunk);
         }
@@ -263,7 +263,7 @@ impl Transport for UsbTransport {
 
     /// STORE.ALL_PARAMS_CHUNK SETs in order under one hold of the device
     /// lock; the device applies the image once the last chunk lands.
-    fn write_bulk(&self, blob: &[u8]) -> LinkStatus {
+    fn write_bulk(&self, blob: &[u8]) -> VcStatus {
         let cmd = vc::STORE::ALL_PARAMS_CHUNK;
         let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
         for (i, part) in blob.chunks(BULK_CHUNK_SIZE).enumerate() {
@@ -271,7 +271,7 @@ impl Transport for UsbTransport {
                 return s;
             }
         }
-        LinkStatus::Ok
+        VcStatus::Ok
     }
 
     fn protocol(&self) -> ProtocolState {
@@ -284,12 +284,12 @@ impl Transport for UsbTransport {
 
     /// The old ENTER_BOOTLOADER (an IN transfer answering 01, then a reboot
     /// into BOOTSEL), only to a board classified legacy on this connection.
-    fn enter_legacy_bootloader(&self) -> LinkStatus {
+    fn enter_legacy_bootloader(&self) -> VcStatus {
         if !self.protocol().is_legacy() {
-            return LinkStatus::Unsupported;
+            return VcStatus::Unsupported;
         }
         match self.exec(&CmdRequest::legacy_get(legacy_opcode::ENTER_BOOTLOADER, 1)) {
-            Ok(_) => LinkStatus::Ok,
+            Ok(_) => VcStatus::Ok,
             Err(s) => s,
         }
     }
@@ -375,21 +375,21 @@ mod tests {
         let req = CmdRequest::set(&vc::INPUT::SOURCE, 0, &[2]);
         for state in [ProtocolState::Unknown, ProtocolState::Legacy(PlatformInfo::default()), ProtocolState::Unsupported { major: 2 }] {
             let r = refusal_reason_with(&req, &state, |_| panic!("LAST_RESULT sent to {state:?}"));
-            assert_eq!(r, LinkStatus::Error, "{state:?}");
+            assert_eq!(r, VcStatus::Error, "{state:?}");
         }
         let paged = ProtocolState::Paged { major: 1, minor: 0 };
         let old = CmdRequest::legacy_get(0x7F, 7);
-        assert_eq!(refusal_reason_with(&old, &paged, |_| panic!("page 0 has no record")), LinkStatus::Error);
+        assert_eq!(refusal_reason_with(&old, &paged, |_| panic!("page 0 has no record")), VcStatus::Error);
         // The record names the request: its code is the reason
         let id = req.id().to_le_bytes();
         let mut asked = None;
         let r = refusal_reason_with(&req, &paged, |lr| {
             asked = Some(lr.id());
-            Ok(vec![id[0], id[1], 0, LinkStatus::VcState as u8, 0, 0, 0, 0])
+            Ok(vec![id[0], id[1], 0, VcStatus::VcState as u8, 0, 0, 0, 0])
         });
-        assert_eq!((r, asked), (LinkStatus::VcState, Some(vc::SYS::LAST_RESULT.id)));
+        assert_eq!((r, asked), (VcStatus::VcState, Some(vc::SYS::LAST_RESULT.id)));
         // A record of another request, or no answer, is no reason
-        assert_eq!(refusal_reason_with(&req, &paged, |_| Ok(vec![0xFF, 0xFF, 0, 0x14, 0, 0, 0, 0])), LinkStatus::Error);
-        assert_eq!(refusal_reason_with(&req, &paged, |_| Err(())), LinkStatus::Error);
+        assert_eq!(refusal_reason_with(&req, &paged, |_| Ok(vec![0xFF, 0xFF, 0, 0x14, 0, 0, 0, 0])), VcStatus::Error);
+        assert_eq!(refusal_reason_with(&req, &paged, |_| Err(())), VcStatus::Error);
     }
 }

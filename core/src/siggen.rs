@@ -10,7 +10,7 @@
 
 use crate::protocol::*;
 use crate::registry::vc;
-use crate::transport::{DeviceError, LinkStatus, Result};
+use crate::transport::{DeviceError, VcStatus, Result};
 use crate::DspiCore;
 
 pub const SIGGEN_VERSION: u8 = 1;
@@ -234,7 +234,7 @@ impl DspiCore {
             _ => return Err(DeviceError::InvalidArgument),
         };
         match self.dev()?.set(&cmd, 0, &[], true) {
-            LinkStatus::Ok => Ok(()),
+            VcStatus::Ok => Ok(()),
             s => Err(DeviceError::from(s)),
         }
     }

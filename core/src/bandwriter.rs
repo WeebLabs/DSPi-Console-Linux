@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{Device, LinkStatus};
+use crate::transport::{Device, VcStatus};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
@@ -192,8 +192,8 @@ impl Inner {
             let mut current = write;
             loop {
                 let status = Self::send(&dev, address, &current);
-                if status != LinkStatus::VcBusy {
-                    if status != LinkStatus::Ok {
+                if status != VcStatus::VcBusy {
+                    if status != VcStatus::Ok {
                         dev.report(&current.command(), address, status);
                     }
                     break;
@@ -266,7 +266,7 @@ impl Inner {
         }
     }
 
-    fn send(dev: &Device, address: u16, write: &Pending) -> LinkStatus {
+    fn send(dev: &Device, address: u16, write: &Pending) -> VcStatus {
         // retry: false, since drain resends the newest value itself.
         match write {
             Pending::Record(r) => dev.set(&vc::FILTER::BAND, address, r, false),
@@ -303,7 +303,7 @@ mod tests {
         let gate = Arc::new(AtomicUsize::new(0));
         let g = Arc::clone(&gate);
         let t = MockTransport::new(move |_| {
-            if g.fetch_add(1, Ordering::SeqCst) < 3 { Err(LinkStatus::VcBusy) } else { Ok(vec![]) }
+            if g.fetch_add(1, Ordering::SeqCst) < 3 { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
         });
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();
@@ -333,7 +333,7 @@ mod tests {
         let started = Instant::now();
         let t = MockTransport::new(move |_| {
             c.fetch_add(1, Ordering::SeqCst);
-            if started.elapsed() < Duration::from_millis(40) { Err(LinkStatus::VcBusy) } else { Ok(vec![]) }
+            if started.elapsed() < Duration::from_millis(40) { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
         });
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();
@@ -346,13 +346,13 @@ mod tests {
 
     #[test]
     fn refusals_are_reported_against_the_band() {
-        let t = MockTransport::new(|r| if r.b_request == 0x11 { Err(LinkStatus::VcAddress) } else { Ok(vec![]) });
+        let t = MockTransport::new(|r| if r.b_request == 0x11 { Err(VcStatus::VcAddress) } else { Ok(vec![]) });
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();
         w.write_bypass(&dev, 0x0216, true);
         assert!(w.wait_idle(Duration::from_secs(1)));
         let r = q.take().unwrap();
-        assert_eq!((r.command, r.value, r.status), (0x0611, 0x0216, LinkStatus::VcAddress));
+        assert_eq!((r.command, r.value, r.status), (0x0611, 0x0216, VcStatus::VcAddress));
         assert_eq!(t.requests()[0].payload, vec![1]);
     }
 
@@ -362,7 +362,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&calls);
         let t = MockTransport::new(move |_| {
-            if c.fetch_add(1, Ordering::SeqCst) < 4 { Err(LinkStatus::VcBusy) } else { Ok(vec![]) }
+            if c.fetch_add(1, Ordering::SeqCst) < 4 { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
         });
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();

@@ -19,7 +19,7 @@ use crate::rta::{RtaRequest, RTA_TAP_OUTPUT};
 use crate::siggen::*;
 use crate::state::*;
 use crate::stats::*;
-use crate::transport::{DeviceError, LinkStatus, ProtocolState};
+use crate::transport::{DeviceError, VcStatus, ProtocolState};
 use crate::types::*;
 use crate::DspiCore;
 
@@ -268,7 +268,7 @@ fn hw_refusal_reported() {
     let r = dev.send_ok(&vc::ROUTE::OUTPUT_GAIN, 15, &0.0f32.to_le_bytes());
     eprintln!("bad write -> {r:?}");
     let status = r.expect_err("the device accepted an impossible write").status();
-    assert!(status.is_some() && status != Some(LinkStatus::Ok));
+    assert!(status.is_some() && status != Some(VcStatus::Ok));
     let refusal = refusals.take().expect("refusal queued");
     eprintln!("{} / {}", refusal.message(), refusal.detail());
     assert!(refusal.message().starts_with("Device refused a change: "));

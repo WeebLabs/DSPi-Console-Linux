@@ -13,7 +13,7 @@ use crate::dsp_math::{quantize_delay, quantize_gain};
 use crate::protocol::*;
 use crate::registry::{vc, VendorCommand};
 use crate::state::*;
-use crate::transport::{Device, DeviceError, LegacyStatusFamily, LinkStatus, ProtocolState, Result};
+use crate::transport::{Device, DeviceError, LegacyStatusFamily, VcStatus, ProtocolState, Result};
 use crate::types::*;
 use crate::DspiCore;
 
@@ -53,7 +53,7 @@ impl DspiCore {
 
     /// A SET that replaced a 1.1.6 write-as-read: answers the old status byte.
     fn legacy(&self, cmd: &VendorCommand, value: u16, payload: &[u8], family: LegacyStatusFamily,
-              overrides: &[(LinkStatus, u8)]) -> Result<u8> {
+              overrides: &[(VcStatus, u8)]) -> Result<u8> {
         let dev = self.dev()?;
         let r = dev.legacy_action(cmd, value, payload, family, overrides);
         if let Err(e) = &r {
@@ -65,7 +65,7 @@ impl DspiCore {
     }
 
     /// `legacy` with the pin family (PIN_CONFIG_* codes).
-    fn pin_action(&self, cmd: &VendorCommand, value: u16, payload: &[u8], overrides: &[(LinkStatus, u8)]) -> Result<u8> {
+    fn pin_action(&self, cmd: &VendorCommand, value: u16, payload: &[u8], overrides: &[(VcStatus, u8)]) -> Result<u8> {
         self.legacy(cmd, value, payload, LegacyStatusFamily::Pin, overrides)
     }
 
@@ -720,7 +720,7 @@ impl DspiCore {
 
     /// Pulse the mute output for about a second. 0 = started, 3 = disabled.
     pub fn test_dac_mute(&self) -> Result<u8> {
-        self.pin_action(&vc::OUTPUT::DAC_MUTE_TEST, 0, &[], &[(LinkStatus::VcState, 3)])
+        self.pin_action(&vc::OUTPUT::DAC_MUTE_TEST, 0, &[], &[(VcStatus::VcState, 3)])
     }
 
     /// LG Sound Sync on or off (live; saved with the preset).
@@ -1022,7 +1022,7 @@ impl DspiCore {
 
     /// Slot type: 0 = S/PDIF, 1 = I2S, 2 = PWM.
     pub fn set_output_type(&mut self, slot: u8, kind: u8) -> Result<u8> {
-        let st = self.pin_action(&vc::OUTPUT::TYPE, slot as u16, &[kind], &[(LinkStatus::VcValue, 1)])?;
+        let st = self.pin_action(&vc::OUTPUT::TYPE, slot as u16, &[kind], &[(VcStatus::VcValue, 1)])?;
         if st == PIN_CONFIG_SUCCESS {
             if let Some(t) = self.state.output_types.get_mut(slot as usize) {
                 *t = kind;
@@ -1070,7 +1070,7 @@ impl DspiCore {
 
     /// 0 = 128 x fs, 1 = 256 x fs.
     pub fn set_mck_multiplier(&mut self, mult: u8) -> Result<u8> {
-        let st = self.pin_action(&vc::CLOCK::MCK_MULTIPLIER, 0, &[mult.min(1)], &[(LinkStatus::VcValue, 1)])?;
+        let st = self.pin_action(&vc::CLOCK::MCK_MULTIPLIER, 0, &[mult.min(1)], &[(VcStatus::VcValue, 1)])?;
         if st == PIN_CONFIG_SUCCESS {
             self.state.mck_multiplier = mult.min(1);
         }
@@ -1222,7 +1222,7 @@ impl DspiCore {
     /// (OUTPUT_ACTIVE when the source's block is off), 0xFF for none.
     pub fn set_input_source_and_wait(&mut self, source: u8) -> Result<u8> {
         let status = self.dev()?.set(&vc::INPUT::SOURCE, 0, &[source], true);
-        if status == LinkStatus::Ok {
+        if status == VcStatus::Ok {
             self.state.input_source = source;
         }
         Ok(LegacyStatusFamily::Pin.byte(status, &[]).unwrap_or(0xFF))
@@ -1264,7 +1264,7 @@ impl DspiCore {
     /// I2S input channels: 2, 4, 6 or 8.
     pub fn set_i2s_input_channels(&mut self, channels: u8) -> Result<u8> {
         let st = self.pin_action(&vc::INPUT::I2S_RX_CHANNELS, 0, &[channels],
-                                 &[(LinkStatus::VcValue, 1), (LinkStatus::VcUnsupported, 3)])?;
+                                 &[(VcStatus::VcValue, 1), (VcStatus::VcUnsupported, 3)])?;
         if st == PIN_CONFIG_SUCCESS {
             self.state.i2s_input_channels = channels;
         }
@@ -1292,7 +1292,7 @@ impl DspiCore {
 
     /// ADAT input (RP2350): needs a data pin before it can be enabled.
     pub fn set_adat_input_enabled(&mut self, enabled: bool) -> Result<u8> {
-        let st = self.pin_action(&vc::INPUT::ADAT_RX_ENABLE, 0, &[enabled as u8], &[(LinkStatus::VcState, 2)])?;
+        let st = self.pin_action(&vc::INPUT::ADAT_RX_ENABLE, 0, &[enabled as u8], &[(VcStatus::VcState, 2)])?;
         if st == PIN_CONFIG_SUCCESS {
             self.set_block_bit(INPUT_ENABLE_ADAT, enabled);
         }
@@ -1301,7 +1301,7 @@ impl DspiCore {
 
     /// ADAT input data pin; 0xFF clears it (only while disabled).
     pub fn set_adat_input_pin(&mut self, pin: u8) -> Result<u8> {
-        let st = self.pin_action(&vc::INPUT::ADAT_RX_PIN, 0, &[pin], &[(LinkStatus::VcState, 2)])?;
+        let st = self.pin_action(&vc::INPUT::ADAT_RX_PIN, 0, &[pin], &[(VcStatus::VcState, 2)])?;
         if st == PIN_CONFIG_SUCCESS {
             self.state.adat_input_pin = pin;
         }
@@ -1421,7 +1421,7 @@ impl DspiCore {
                 let status = dev.set(&vc::SYS::ENTER_BOOTLOADER, 0, &[], false);
                 log::info!("Bootloader request: {status:?}");
             }
-            _ => return Err(DeviceError::Status(LinkStatus::Unsupported)),
+            _ => return Err(DeviceError::Status(VcStatus::Unsupported)),
         }
         Ok(())
     }
@@ -1453,8 +1453,8 @@ pub(crate) fn round_master_volume(db: f32) -> f32 {
 
 /// The PIN_CONFIG_* byte for a refused control-interface SET, 0xFF for no
 /// verdict, None when the device accepted it (macOS `ctrlIfaceRefusal`).
-fn ctrl_iface_refusal(status: LinkStatus) -> Option<u8> {
-    if status == LinkStatus::Ok {
+fn ctrl_iface_refusal(status: VcStatus) -> Option<u8> {
+    if status == VcStatus::Ok {
         return None;
     }
     Some(LegacyStatusFamily::Pin.byte(status, &[]).unwrap_or(0xFF))

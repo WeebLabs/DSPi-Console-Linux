@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use crate::protocol::*;
 use crate::types::*;
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{LegacyStatusFamily, LinkStatus, PIN_CONFIG_WIRED_ONLY};
+use crate::transport::{LegacyStatusFamily, VcStatus, PIN_CONFIG_WIRED_ONLY};
 use crate::DspiCore;
 
 /// ADAT input pin that is not set (it ships unset).
@@ -1099,7 +1099,7 @@ impl DspiCore {
     pub fn set_i2s_clock_mode_and_wait(&mut self, mode: u8) -> crate::transport::Result<u8> {
         let mode = mode.min(1);
         let status = self.dev()?.set(&vc::CLOCK::I2S_CLOCK_MODE, 0, &[mode], true);
-        if status == LinkStatus::Ok {
+        if status == VcStatus::Ok {
             self.state.i2s_clock_mode = mode;
         }
         Ok(LegacyStatusFamily::Pin.byte(status, &[]).unwrap_or(0xFF))
@@ -1111,7 +1111,7 @@ impl DspiCore {
         let index = if index > 2 { 1 } else { index };
         let hz: u32 = match index { 0 => 44_100, 2 => 96_000, _ => 48_000 };
         let status = self.dev()?.set(&vc::INPUT::I2S_RX_RATE, 0, &hz.to_le_bytes(), true);
-        if status == LinkStatus::Ok {
+        if status == VcStatus::Ok {
             self.state.i2s_input_rate = index;
         }
         Ok(LegacyStatusFamily::Pin.byte(status, &[]).unwrap_or(0xFF))

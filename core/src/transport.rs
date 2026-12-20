@@ -32,7 +32,7 @@ use crate::types::PlatformInfo;
 /// could not be read or named another request).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LinkStatus {
+pub enum VcStatus {
     Ok = 0x00,
     Busy = 0x01,
     Error = 0x02,
@@ -62,10 +62,10 @@ pub enum LinkStatus {
     BadFrame = 0x87,
 }
 
-impl LinkStatus {
+impl VcStatus {
     /// The status for a byte; unknown codes are a final refusal (`Error`).
-    pub fn from_u8(b: u8) -> LinkStatus {
-        use LinkStatus::*;
+    pub fn from_u8(b: u8) -> VcStatus {
+        use VcStatus::*;
         match b {
             0x00 => Ok,
             0x01 => Busy,
@@ -101,8 +101,8 @@ impl LinkStatus {
     /// Resent unchanged after a short wait: the device or hub did not run it.
     /// Not TIMEOUT, as the command may have run.
     pub fn is_retryable(self) -> bool {
-        matches!(self, LinkStatus::Busy | LinkStatus::BulkLocked | LinkStatus::CrcError
-            | LinkStatus::RateLimited | LinkStatus::VcBusy)
+        matches!(self, VcStatus::Busy | VcStatus::BulkLocked | VcStatus::CrcError
+            | VcStatus::RateLimited | VcStatus::VcBusy)
     }
 
     /// A paged-protocol result code from the device.
@@ -112,7 +112,7 @@ impl LinkStatus {
 
     /// Plain words for the reason a write was refused (macOS `VendorRefusal.reason`).
     pub fn reason(self) -> &'static str {
-        use LinkStatus::*;
+        use VcStatus::*;
         match self {
             VcValue => "value out of range",
             VcState => "not allowed in the current state",
@@ -136,7 +136,7 @@ impl LinkStatus {
     }
 }
 
-impl std::fmt::Display for LinkStatus {
+impl std::fmt::Display for VcStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?} (0x{:02X})", self, *self as u8)
     }
@@ -146,7 +146,7 @@ impl std::fmt::Display for LinkStatus {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DeviceError {
     #[error("device answered {0}")]
-    Status(LinkStatus),
+    Status(VcStatus),
     #[error("Device not connected")]
     NotConnected,
     #[error("Short read: expected {expected}, got {actual}")]
@@ -155,18 +155,18 @@ pub enum DeviceError {
     InvalidArgument,
 }
 
-impl From<LinkStatus> for DeviceError {
-    fn from(s: LinkStatus) -> Self {
-        if s == LinkStatus::NoDevice { DeviceError::NotConnected } else { DeviceError::Status(s) }
+impl From<VcStatus> for DeviceError {
+    fn from(s: VcStatus) -> Self {
+        if s == VcStatus::NoDevice { DeviceError::NotConnected } else { DeviceError::Status(s) }
     }
 }
 
 impl DeviceError {
     /// The device's status, when it gave one.
-    pub fn status(&self) -> Option<LinkStatus> {
+    pub fn status(&self) -> Option<VcStatus> {
         match self {
             DeviceError::Status(s) => Some(*s),
-            DeviceError::NotConnected => Some(LinkStatus::NoDevice),
+            DeviceError::NotConnected => Some(VcStatus::NoDevice),
             _ => None,
         }
     }
@@ -279,7 +279,7 @@ pub const OPEN_PROBE_DELAYS_MS: [u64; 5] = [0, 100, 200, 400, 800];
 
 /// Run the probe through `get`, which performs one raw GET. Sends the probe
 /// and, only after a STALL, the old GET_PLATFORM. Never anything else.
-pub fn run_probe(mut get: impl FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus>) -> ProbeOutcome {
+pub fn run_probe(mut get: impl FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, VcStatus>) -> ProbeOutcome {
     let probe = vc::SYS::PROTOCOL_INFO;
     match get(&CmdRequest::get(&probe, 0, 16)) {
         Ok(reply) => {
@@ -295,7 +295,7 @@ pub fn run_probe(mut get: impl FnMut(&CmdRequest) -> std::result::Result<Vec<u8>
         }
         // A STALL alone could be a board still booting; only a valid old
         // platform reply makes it legacy.
-        Err(LinkStatus::Error) => match get(&CmdRequest::legacy_get(legacy_opcode::GET_PLATFORM, 7)) {
+        Err(VcStatus::Error) => match get(&CmdRequest::legacy_get(legacy_opcode::GET_PLATFORM, 7)) {
             Ok(reply) => parse_platform(&reply).map(ProbeOutcome::Legacy).unwrap_or(ProbeOutcome::NotReady),
             Err(_) => ProbeOutcome::NotReady,
         },
@@ -325,11 +325,11 @@ pub fn gate_admits(req: &CmdRequest, state: &ProtocolState) -> bool {
 }
 
 /// The status for a request the gate refused (macOS `ProtocolGate.refusal`).
-pub fn gate_refusal(state: &ProtocolState) -> LinkStatus {
+pub fn gate_refusal(state: &ProtocolState) -> VcStatus {
     match state {
-        ProtocolState::Paged { .. } => LinkStatus::VcUnknown,
-        ProtocolState::Legacy(_) | ProtocolState::Unsupported { .. } => LinkStatus::Unsupported,
-        ProtocolState::Unknown => LinkStatus::NoDevice,
+        ProtocolState::Paged { .. } => VcStatus::VcUnknown,
+        ProtocolState::Legacy(_) | ProtocolState::Unsupported { .. } => VcStatus::Unsupported,
+        ProtocolState::Unknown => VcStatus::NoDevice,
     }
 }
 
@@ -366,13 +366,13 @@ impl CommandSet {
     }
 
     /// Read every page of the registry through `get(page)`.
-    pub fn read(mut get: impl FnMut(u8) -> std::result::Result<Vec<u8>, LinkStatus>) -> CommandSet {
+    pub fn read(mut get: impl FnMut(u8) -> std::result::Result<Vec<u8>, VcStatus>) -> CommandSet {
         let mut set = CommandSet::default();
         for page in vc::PAGES {
             match get(page.number) {
                 Ok(d) => set.record(page.number, &d),
                 // A page this build lacks STALLs with VC_ERR_ADDRESS.
-                Err(LinkStatus::VcAddress) | Err(LinkStatus::VcUnknown) => set.record_absent(page.number),
+                Err(VcStatus::VcAddress) | Err(VcStatus::VcUnknown) => set.record_absent(page.number),
                 Err(_) => {}
             }
         }
@@ -383,16 +383,16 @@ impl CommandSet {
 /// `SYS.LAST_RESULT` (8 bytes: u16 id, u8 dir 1 GET / 0 SET, u8 code, u16
 /// wValue, u16 reserved), read straight after a STALL. Trusted only when it
 /// names the request just sent; otherwise `Error` (refused, reason unknown).
-pub fn last_result_status(reply: &[u8], req: &CmdRequest) -> LinkStatus {
+pub fn last_result_status(reply: &[u8], req: &CmdRequest) -> VcStatus {
     if reply.len() < 6 {
-        return LinkStatus::Error;
+        return VcStatus::Error;
     }
     let id = u16::from_le_bytes([reply[0], reply[1]]);
     let value = u16::from_le_bytes([reply[4], reply[5]]);
     let dir = if req.dir == Dir::Get { 1 } else { 0 };
-    let status = LinkStatus::from_u8(reply[3]);
+    let status = VcStatus::from_u8(reply[3]);
     if id != req.id() || reply[2] != dir || value != req.w_value || !status.is_vendor_result() {
-        return LinkStatus::Error;
+        return VcStatus::Error;
     }
     status
 }
@@ -422,14 +422,14 @@ impl LegacyStatusFamily {
     /// The old byte for `status`, or None when the device gave no verdict or
     /// refused for a reason the old protocol had no code for. `overrides` are
     /// the per-command entries of the legacy map.
-    pub fn byte(self, status: LinkStatus, overrides: &[(LinkStatus, u8)]) -> Option<u8> {
-        if status == LinkStatus::Ok {
+    pub fn byte(self, status: VcStatus, overrides: &[(VcStatus, u8)]) -> Option<u8> {
+        if status == VcStatus::Ok {
             return Some(self.success());
         }
         if let Some(&(_, b)) = overrides.iter().find(|(s, _)| *s == status) {
             return Some(b);
         }
-        use LinkStatus::*;
+        use VcStatus::*;
         match self {
             LegacyStatusFamily::Pin => match status {
                 VcPinInvalid => Some(1),
@@ -534,14 +534,14 @@ pub trait Transport: Send + Sync {
     /// One request, one attempt, through the protocol gate. A refusal comes
     /// back as its result code (the reason read from SYS.LAST_RESULT under the
     /// same device lock on USB).
-    fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus>;
+    fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus>;
 
     /// The whole bulk parameter image (`STORE.ALL_PARAMS`). On USB a chunked
     /// `STORE.ALL_PARAMS_CHUNK` session held under the device lock.
-    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, LinkStatus>;
+    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus>;
 
     /// Write a whole bulk image.
-    fn write_bulk(&self, blob: &[u8]) -> LinkStatus;
+    fn write_bulk(&self, blob: &[u8]) -> VcStatus;
 
     /// The board's protocol generation on this connection.
     fn protocol(&self) -> ProtocolState;
@@ -563,8 +563,8 @@ pub trait Transport: Send + Sync {
 
     /// Send the old 1.1.6 ENTER_BOOTLOADER to a board classified legacy on
     /// this connection (only a local USB board). `Unsupported` otherwise.
-    fn enter_legacy_bootloader(&self) -> LinkStatus {
-        LinkStatus::Unsupported
+    fn enter_legacy_bootloader(&self) -> VcStatus {
+        VcStatus::Unsupported
     }
 
     /// Re-run the probe on a board whose protocol is still unknown (one
@@ -609,14 +609,14 @@ impl WriteSequence {
 pub struct VendorRefusal {
     pub command: u16,
     pub value: u16,
-    pub status: LinkStatus,
+    pub status: VcStatus,
 }
 
 impl VendorRefusal {
     /// Worth telling the user: every final refusal, retryable codes included
     /// once their retries ran out. Not a lost link or a lock.
     pub fn is_reportable(&self) -> bool {
-        !matches!(self.status, LinkStatus::Ok | LinkStatus::NoDevice | LinkStatus::Locked)
+        !matches!(self.status, VcStatus::Ok | VcStatus::NoDevice | VcStatus::Locked)
     }
 
     /// "Device refused a change: <reason>".
@@ -716,32 +716,32 @@ impl Device {
     /// What the registry says the device would refuse, so a mistake never
     /// costs a bus round trip (macOS `localRefusal`). BULK commands take
     /// 1..bulk_cap bytes, which the registry does not express.
-    pub fn local_refusal(cmd: &VendorCommand, dir: Dir, payload_len: usize) -> Option<LinkStatus> {
+    pub fn local_refusal(cmd: &VendorCommand, dir: Dir, payload_len: usize) -> Option<VcStatus> {
         match crate::registry::lookup(cmd.id) {
             Some(c) if c == cmd => {}
-            _ => return Some(LinkStatus::VcUnknown),
+            _ => return Some(VcStatus::VcUnknown),
         }
         match dir {
-            Dir::Get => (!cmd.get).then_some(LinkStatus::VcDirection),
+            Dir::Get => (!cmd.get).then_some(VcStatus::VcDirection),
             Dir::Set => {
                 if !cmd.set {
-                    return Some(LinkStatus::VcDirection);
+                    return Some(VcStatus::VcDirection);
                 }
                 if cmd.is_bulk() {
-                    return (payload_len == 0).then_some(LinkStatus::VcLength);
+                    return (payload_len == 0).then_some(VcStatus::VcLength);
                 }
-                (payload_len < cmd.set_min as usize || payload_len > cmd.set_max as usize).then_some(LinkStatus::VcLength)
+                (payload_len < cmd.set_min as usize || payload_len > cmd.set_max as usize).then_some(VcStatus::VcLength)
             }
         }
     }
 
-    fn read(&self, cmd: &VendorCommand, value: u16, len: u16, poll: bool) -> std::result::Result<Vec<u8>, LinkStatus> {
+    fn read(&self, cmd: &VendorCommand, value: u16, len: u16, poll: bool) -> std::result::Result<Vec<u8>, VcStatus> {
         if let Some(r) = Self::local_refusal(cmd, Dir::Get, 0) {
             return Err(r);
         }
         // A command this build lacks: answer as the board would, without a transfer.
         if self.transport.implements(cmd, false) == Some(false) {
-            return Err(LinkStatus::VcUnknown);
+            return Err(VcStatus::VcUnknown);
         }
         let req = CmdRequest::get(cmd, value, len);
         let mut result = self.transport.exec(&req);
@@ -754,7 +754,7 @@ impl Device {
                 _ => break,
             }
         }
-        if !poll && self.transport.caps().retries_timed_out_reads && result == Err(LinkStatus::Timeout) {
+        if !poll && self.transport.caps().retries_timed_out_reads && result == Err(VcStatus::Timeout) {
             thread::sleep(Duration::from_millis(TIMED_OUT_READ_DELAY_MS));
             result = self.transport.exec(&req);
         }
@@ -799,12 +799,12 @@ impl Device {
     /// command and address has gone out since, which then carries the intent
     /// and this one reports Ok. `retry: false` is for a caller that resends
     /// itself (the band writer).
-    pub fn set(&self, cmd: &VendorCommand, value: u16, data: &[u8], retry: bool) -> LinkStatus {
+    pub fn set(&self, cmd: &VendorCommand, value: u16, data: &[u8], retry: bool) -> VcStatus {
         if let Some(r) = Self::local_refusal(cmd, Dir::Set, data.len()) {
             return r;
         }
         if self.transport.implements(cmd, true) == Some(false) {
-            return LinkStatus::VcUnknown;
+            return VcStatus::VcUnknown;
         }
         let req = CmdRequest::set(cmd, value, data);
         if !retry {
@@ -819,7 +819,7 @@ impl Device {
             }
             thread::sleep(Duration::from_millis(delay));
             if !self.sequence.is_latest(key, seq) {
-                return LinkStatus::Ok;
+                return VcStatus::Ok;
             }
             status = status_of(self.transport.exec(&req));
         }
@@ -828,7 +828,7 @@ impl Device {
 
     /// SET whose refusal is reported to the user (and makes the GUI re-read
     /// the device), for writes the UI has already shown. Returns the status.
-    pub fn send(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> LinkStatus {
+    pub fn send(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> VcStatus {
         let status = self.set(cmd, value, data, true);
         self.report(cmd, value, status);
         status
@@ -837,14 +837,14 @@ impl Device {
     /// `send` as a Result, for setters that return one.
     pub fn send_ok(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> Result<()> {
         match self.send(cmd, value, data) {
-            LinkStatus::Ok => Ok(()),
+            VcStatus::Ok => Ok(()),
             s => Err(s.into()),
         }
     }
 
     /// Post a refusal of `cmd` to the user.
-    pub fn report(&self, cmd: &VendorCommand, value: u16, status: LinkStatus) {
-        if status != LinkStatus::Ok {
+    pub fn report(&self, cmd: &VendorCommand, value: u16, status: VcStatus) {
+        if status != VcStatus::Ok {
             self.refusals.post(VendorRefusal { command: cmd.id, value, status });
         }
     }
@@ -852,7 +852,7 @@ impl Device {
     /// The SET that replaced a 1.1.6 write-as-read, answering the old status
     /// byte (None when the device gave no verdict the old protocol could say).
     pub fn legacy_action(&self, cmd: &VendorCommand, value: u16, payload: &[u8], family: LegacyStatusFamily,
-                         overrides: &[(LinkStatus, u8)]) -> Result<u8> {
+                         overrides: &[(VcStatus, u8)]) -> Result<u8> {
         let status = self.set(cmd, value, payload, true);
         match family.byte(status, overrides) {
             Some(b) => Ok(b),
@@ -866,7 +866,7 @@ impl Device {
 
     pub fn write_bulk(&self, blob: &[u8]) -> Result<()> {
         match self.transport.write_bulk(blob) {
-            LinkStatus::Ok => Ok(()),
+            VcStatus::Ok => Ok(()),
             s => {
                 self.report(&vc::STORE::ALL_PARAMS, 0, s);
                 Err(s.into())
@@ -875,9 +875,9 @@ impl Device {
     }
 }
 
-fn status_of(r: std::result::Result<Vec<u8>, LinkStatus>) -> LinkStatus {
+fn status_of(r: std::result::Result<Vec<u8>, VcStatus>) -> VcStatus {
     match r {
-        Ok(_) => LinkStatus::Ok,
+        Ok(_) => VcStatus::Ok,
         Err(s) => s,
     }
 }
@@ -893,7 +893,7 @@ pub(crate) mod mock {
     /// A scripted transport: answers from a closure, logs every request.
     pub struct MockTransport {
         pub log: Mutex<Vec<CmdRequest>>,
-        pub answer: Mutex<Box<dyn FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> + Send>>,
+        pub answer: Mutex<Box<dyn FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> + Send>>,
         pub state: Mutex<ProtocolState>,
         pub commands: Mutex<Option<CommandSet>>,
         pub generation: u64,
@@ -901,7 +901,7 @@ pub(crate) mod mock {
     }
 
     impl MockTransport {
-        pub fn new(answer: impl FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> + Send + 'static) -> Arc<Self> {
+        pub fn new(answer: impl FnMut(&CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> + Send + 'static) -> Arc<Self> {
             Arc::new(Self {
                 log: Mutex::new(Vec::new()),
                 answer: Mutex::new(Box::new(answer)),
@@ -927,7 +927,7 @@ pub(crate) mod mock {
         fn is_connected(&self) -> bool {
             true
         }
-        fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, LinkStatus> {
+        fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
             self.log.lock().unwrap().push(req.clone());
             let state = *self.state.lock().unwrap();
             if !gate_admits(req, &state) {
@@ -935,12 +935,12 @@ pub(crate) mod mock {
             }
             (self.answer.lock().unwrap())(req)
         }
-        fn read_bulk(&self, _len: usize) -> std::result::Result<Vec<u8>, LinkStatus> {
+        fn read_bulk(&self, _len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
             Ok(self.bulk.lock().unwrap().clone())
         }
-        fn write_bulk(&self, blob: &[u8]) -> LinkStatus {
+        fn write_bulk(&self, blob: &[u8]) -> VcStatus {
             *self.bulk.lock().unwrap() = blob.to_vec();
-            LinkStatus::Ok
+            VcStatus::Ok
         }
         fn protocol(&self) -> ProtocolState {
             *self.state.lock().unwrap()
@@ -984,7 +984,7 @@ mod tests {
         let mut seen = Vec::new();
         let out = run_probe(|r| {
             seen.push((r.dir, r.b_request, r.w_index));
-            if r.b_request == 0x10 { Err(LinkStatus::Error) } else { Ok(platform_reply()) }
+            if r.b_request == 0x10 { Err(VcStatus::Error) } else { Ok(platform_reply()) }
         });
         assert!(matches!(out, ProbeOutcome::Legacy(p) if (p.fw_minor, p.fw_patch, p.fw_beta) == (1, 6, 4)));
         assert_eq!(seen, vec![(Dir::Get, 0x10, 0x0102), (Dir::Get, 0x7F, 0x0002)]);
@@ -992,9 +992,9 @@ mod tests {
 
     #[test]
     fn probe_timeout_or_unbacked_stall_is_not_ready() {
-        assert_eq!(run_probe(|_| Err(LinkStatus::Timeout)), ProbeOutcome::NotReady);
-        assert_eq!(run_probe(|_| Err(LinkStatus::Error)), ProbeOutcome::NotReady);
-        assert_eq!(run_probe(|r| if r.b_request == 0x10 { Err(LinkStatus::Error) } else { Ok(vec![1, 2]) }), ProbeOutcome::NotReady);
+        assert_eq!(run_probe(|_| Err(VcStatus::Timeout)), ProbeOutcome::NotReady);
+        assert_eq!(run_probe(|_| Err(VcStatus::Error)), ProbeOutcome::NotReady);
+        assert_eq!(run_probe(|r| if r.b_request == 0x10 { Err(VcStatus::Error) } else { Ok(vec![1, 2]) }), ProbeOutcome::NotReady);
         assert_eq!(run_probe(|_| Ok(b"XXXX\x01\x00".to_vec())), ProbeOutcome::NotReady);
     }
 
@@ -1020,9 +1020,9 @@ mod tests {
         assert!(!gate_admits(&old_boot, &ProtocolState::Unknown));
         assert!(gate_admits(&old_boot, &legacy));
         assert!(!gate_admits(&old_platform, &paged));
-        assert_eq!(gate_refusal(&legacy), LinkStatus::Unsupported);
-        assert_eq!(gate_refusal(&paged), LinkStatus::VcUnknown);
-        assert_eq!(gate_refusal(&ProtocolState::Unknown), LinkStatus::NoDevice);
+        assert_eq!(gate_refusal(&legacy), VcStatus::Unsupported);
+        assert_eq!(gate_refusal(&paged), VcStatus::VcUnknown);
+        assert_eq!(gate_refusal(&ProtocolState::Unknown), VcStatus::NoDevice);
     }
 
     #[test]
@@ -1035,12 +1035,12 @@ mod tests {
             v.extend([0, 0]);
             v
         };
-        assert_eq!(last_result_status(&rec(0x0521, 0, 0x14, 3), &req), LinkStatus::VcValue);
-        assert_eq!(last_result_status(&rec(0x0521, 1, 0x14, 3), &req), LinkStatus::Error);
-        assert_eq!(last_result_status(&rec(0x0521, 0, 0x14, 4), &req), LinkStatus::Error);
-        assert_eq!(last_result_status(&rec(0x0522, 0, 0x14, 3), &req), LinkStatus::Error);
-        assert_eq!(last_result_status(&rec(0x0521, 0, 0x00, 3), &req), LinkStatus::Error);
-        assert_eq!(last_result_status(&[1, 2, 3], &req), LinkStatus::Error);
+        assert_eq!(last_result_status(&rec(0x0521, 0, 0x14, 3), &req), VcStatus::VcValue);
+        assert_eq!(last_result_status(&rec(0x0521, 1, 0x14, 3), &req), VcStatus::Error);
+        assert_eq!(last_result_status(&rec(0x0521, 0, 0x14, 4), &req), VcStatus::Error);
+        assert_eq!(last_result_status(&rec(0x0522, 0, 0x14, 3), &req), VcStatus::Error);
+        assert_eq!(last_result_status(&rec(0x0521, 0, 0x00, 3), &req), VcStatus::Error);
+        assert_eq!(last_result_status(&[1, 2, 3], &req), VcStatus::Error);
     }
 
     #[test]
@@ -1060,15 +1060,15 @@ mod tests {
 
     #[test]
     fn local_refusals_from_the_registry() {
-        assert_eq!(Device::local_refusal(&vc::SYS::PLATFORM, Dir::Set, 1), Some(LinkStatus::VcDirection));
-        assert_eq!(Device::local_refusal(&vc::SYS::ENTER_BOOTLOADER, Dir::Get, 0), Some(LinkStatus::VcDirection));
-        assert_eq!(Device::local_refusal(&vc::FILTER::BAND, Dir::Set, 18), Some(LinkStatus::VcLength));
+        assert_eq!(Device::local_refusal(&vc::SYS::PLATFORM, Dir::Set, 1), Some(VcStatus::VcDirection));
+        assert_eq!(Device::local_refusal(&vc::SYS::ENTER_BOOTLOADER, Dir::Get, 0), Some(VcStatus::VcDirection));
+        assert_eq!(Device::local_refusal(&vc::FILTER::BAND, Dir::Set, 18), Some(VcStatus::VcLength));
         assert_eq!(Device::local_refusal(&vc::FILTER::BAND, Dir::Set, 16), None);
-        assert_eq!(Device::local_refusal(&vc::SYS::DEVICE_NAME, Dir::Set, 0), Some(LinkStatus::VcLength));
+        assert_eq!(Device::local_refusal(&vc::SYS::DEVICE_NAME, Dir::Set, 0), Some(VcStatus::VcLength));
         assert_eq!(Device::local_refusal(&vc::STORE::ALL_PARAMS_CHUNK, Dir::Set, 2048), None);
         let mut fake = vc::SYS::PLATFORM;
         fake.id = 0x0199;
-        assert_eq!(Device::local_refusal(&fake, Dir::Get, 0), Some(LinkStatus::VcUnknown));
+        assert_eq!(Device::local_refusal(&fake, Dir::Get, 0), Some(VcStatus::VcUnknown));
     }
 
     #[test]
@@ -1076,16 +1076,16 @@ mod tests {
         let mut n = 0;
         let t = MockTransport::new(move |_| {
             n += 1;
-            if n < 3 { Err(LinkStatus::VcBusy) } else { Ok(vec![]) }
+            if n < 3 { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
         });
         let (dev, q) = device(Arc::clone(&t));
-        assert_eq!(dev.send(&vc::ROUTE::USER_MUTE, 0, &[1]), LinkStatus::Ok);
+        assert_eq!(dev.send(&vc::ROUTE::USER_MUTE, 0, &[1]), VcStatus::Ok);
         assert_eq!(t.requests().len(), 3);
         assert!(q.take().is_none());
 
-        let t = MockTransport::new(|_| Err(LinkStatus::VcBusy));
+        let t = MockTransport::new(|_| Err(VcStatus::VcBusy));
         let (dev, q) = device(Arc::clone(&t));
-        assert_eq!(dev.send(&vc::ROUTE::USER_MUTE, 0, &[1]), LinkStatus::VcBusy);
+        assert_eq!(dev.send(&vc::ROUTE::USER_MUTE, 0, &[1]), VcStatus::VcBusy);
         assert_eq!(t.requests().len(), 4); // first try + 3 resends
         let r = q.take().unwrap();
         assert_eq!(r.message(), "Device refused a change: the device stayed busy");
@@ -1094,13 +1094,13 @@ mod tests {
 
     #[test]
     fn refusals_are_reported_with_their_reason_and_not_retried() {
-        let t = MockTransport::new(|_| Err(LinkStatus::VcValue));
+        let t = MockTransport::new(|_| Err(VcStatus::VcValue));
         let (dev, q) = device(Arc::clone(&t));
-        assert_eq!(dev.send(&vc::ROUTE::OUTPUT_GAIN, 2, &1f32.to_le_bytes()), LinkStatus::VcValue);
+        assert_eq!(dev.send(&vc::ROUTE::OUTPUT_GAIN, 2, &1f32.to_le_bytes()), VcStatus::VcValue);
         assert_eq!(t.requests().len(), 1);
         assert_eq!(q.take().unwrap().message(), "Device refused a change: value out of range");
         // A lost link is not a refusal worth showing
-        let t = MockTransport::new(|_| Err(LinkStatus::NoDevice));
+        let t = MockTransport::new(|_| Err(VcStatus::NoDevice));
         let (dev, q) = device(t);
         dev.send(&vc::ROUTE::USER_MUTE, 0, &[0]);
         assert!(q.take().is_none());
@@ -1111,14 +1111,14 @@ mod tests {
         // The first write is busy; while it waits, a newer write to the same
         // control goes out, so the old one must not be resent.
         let seq = Arc::new(WriteSequence::default());
-        let t = MockTransport::new(|r| if r.payload == [1] { Err(LinkStatus::VcBusy) } else { Ok(vec![]) });
+        let t = MockTransport::new(|r| if r.payload == [1] { Err(VcStatus::VcBusy) } else { Ok(vec![]) });
         let q = Arc::new(RefusalQueue::default());
         let dev = Device::new(Arc::clone(&t) as Arc<dyn Transport>, Arc::clone(&q), Arc::clone(&seq));
         let dev2 = dev.clone();
         let h = thread::spawn(move || dev2.set(&vc::ROUTE::USER_MUTE, 0, &[1], true));
         thread::sleep(Duration::from_millis(10));
-        assert_eq!(dev.set(&vc::ROUTE::USER_MUTE, 0, &[0], true), LinkStatus::Ok);
-        assert_eq!(h.join().unwrap(), LinkStatus::Ok);
+        assert_eq!(dev.set(&vc::ROUTE::USER_MUTE, 0, &[0], true), VcStatus::Ok);
+        assert_eq!(h.join().unwrap(), VcStatus::Ok);
         let sent: Vec<_> = t.requests().iter().map(|r| r.payload.clone()).collect();
         assert_eq!(sent, vec![vec![1], vec![0]]);
     }
@@ -1130,7 +1130,7 @@ mod tests {
         set.record_absent(vc::RADIO::PRESENCE.page());
         *t.commands.lock().unwrap() = Some(set);
         let (dev, _) = device(Arc::clone(&t));
-        assert_eq!(dev.get(&vc::RADIO::PRESENCE, 0).unwrap_err().status(), Some(LinkStatus::VcUnknown));
+        assert_eq!(dev.get(&vc::RADIO::PRESENCE, 0).unwrap_err().status(), Some(VcStatus::VcUnknown));
         assert!(t.requests().is_empty());
     }
 
@@ -1139,11 +1139,11 @@ mod tests {
         let mut n = 0;
         let t = MockTransport::new(move |_| {
             n += 1;
-            if n == 1 { Err(LinkStatus::VcBusy) } else { Ok(vec![7]) }
+            if n == 1 { Err(VcStatus::VcBusy) } else { Ok(vec![7]) }
         });
         let (dev, _) = device(Arc::clone(&t));
         assert_eq!(dev.get_u8(&vc::SYS::CORE1_MODE, 0).unwrap(), 7);
-        let t = MockTransport::new(|_| Err(LinkStatus::Timeout));
+        let t = MockTransport::new(|_| Err(VcStatus::Timeout));
         let (dev, _) = device(Arc::clone(&t));
         assert!(dev.poll(&vc::MEAS::LEVELS, 0, 39).is_err());
         assert_eq!(t.requests().len(), 1);
@@ -1151,7 +1151,7 @@ mod tests {
 
     #[test]
     fn legacy_status_families() {
-        use LinkStatus::*;
+        use VcStatus::*;
         let pin = LegacyStatusFamily::Pin;
         assert_eq!(pin.byte(Ok, &[]), Some(0));
         assert_eq!(pin.byte(VcPinInUse, &[]), Some(2));
