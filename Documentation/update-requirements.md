@@ -41,6 +41,24 @@ because a conversation was compacted.
   like) are built and tested as far as possible without them; that verification
   is not done in this run.
 
+## Test hardware (added by the owner, 2026-12-20)
+
+- **An RP2350 DSPi is connected and may be used for testing.**
+- It may be **flashed and re-flashed as many times as desired** (1.1.6 and
+  1.1.7 firmware, in either direction).
+- **No configuration needs to be backed up or restored.** Presets, settings and
+  pin assignments on the board are disposable.
+- This replaces the earlier "do not drive the app against the connected DSPi"
+  rule for this update: agents may run the core's tests, command-line probes
+  and the app itself against the board, and should do so to verify their work
+  against real firmware rather than leaving it untested.
+- One user of the board at a time. An agent must not use the board unless its
+  brief says it holds it for that phase, and must leave it running 1.1.7-beta3
+  firmware and reachable over USB when it finishes.
+- Only this RP2350 is available. RP2040 behaviour, a second Console instance
+  for DSPi Link, and Wi-Fi/Bluetooth radio hardware remain for the owner's
+  final testing unless the board turns out to have a radio.
+
 ## UI
 
 - **UI design must follow the existing conventions within the application.**
@@ -55,8 +73,8 @@ because a conversation was compacted.
 
 ## Standing project rules (from `CLAUDE.md`, still in force)
 
-- Do not drive the running app against the connected DSPi. Build, lint, render
-  offscreen, run unit tests.
+- Build, lint, render offscreen and run unit tests for every change. Hardware
+  use follows "Test hardware" above.
 - Never redraw anything unnecessarily; no `stateChanged` per mouse move or frame.
 - Change only what the phase asks for; no app-wide restyling as a side effect.
 - Never commit `channel_editor.png`. Work on `main`. Do not push.
