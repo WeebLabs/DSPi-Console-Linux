@@ -171,6 +171,15 @@ class DSPiBridge : public QObject
     Q_PROPERTY(QString remoteHubName READ remoteHubName NOTIFY linkSelectionChanged)
     // "via USB (Direct)" / "via Studio (Hub)": the route of the board in use
     Q_PROPERTY(QString routeLabel READ routeLabel NOTIFY linkSelectionChanged)
+    // The board in use is reached over Wi-Fi (its own UDP link, or a
+    // failover from USB): wired-only settings and firmware install are off
+    Q_PROPERTY(bool onWifi READ onWifi NOTIFY linkSelectionChanged)
+    // RADIO.PRESENCE: the board has a radio (Settings > Wireless, Bluetooth)
+    Q_PROPERTY(bool radioPresent READ radioPresent NOTIFY stateChanged)
+    // RADIO.BT_CONFIG answers (the Bluetooth input exists) / its sink is on
+    // (input source 7 is selectable)
+    Q_PROPERTY(bool bluetoothSupported READ bluetoothSupported NOTIFY stateChanged)
+    Q_PROPERTY(bool bluetoothEnabled READ bluetoothEnabled NOTIFY stateChanged)
 
 public:
     explicit DSPiBridge(QObject *parent = nullptr);
@@ -392,6 +401,15 @@ public:
     // from what is loaded. `sel` is dspi_link_selection_json.
     void adoptLinkSelection(const QVariantMap &sel, const QString &routeLabel, bool reattached = false);
     bool isRemote() const { return m_isRemote; }
+    bool onWifi() const { return m_onWifi; }
+    bool radioPresent() const { return usable() && state()->radio_present; }
+    bool bluetoothSupported() const { return usable() && state()->bluetooth_supported; }
+    bool bluetoothEnabled() const { return usable() && state()->bluetooth_enabled; }
+    // The Wi-Fi link's status (dspi_wifi_status_json), from WifiController:
+    // follows the link kind, and ends a failover that found no Wi-Fi route
+    void setWifiStatus(const QVariantMap &status);
+    // Bluetooth's switches were written: the input source list follows
+    Q_INVOKABLE void refreshBluetoothConfig();
     QString remoteHubName() const { return m_remoteHubName; }
     QString routeLabel() const { return m_routeLabel; }
     // --no-usb: this instance never opens a USB board (a second instance
@@ -408,6 +426,9 @@ public:
     // A command or flow refused because another console holds the device
     // lock: shown for a few seconds with a lock (macOS DeviceLock.notice)
     void showLockNotice(const QString &text);
+    // A Wi-Fi link change ("USB disconnected. Continuing over Wi-Fi."):
+    // informational, for 6 s (macOS DeviceLinkStatus notice)
+    void showLinkNotice(const QString &text);
     QString noticeIcon() const { return m_noticeIcon; }
 
     // Names: the user's name when set, else the built-in one
@@ -628,6 +649,9 @@ signals:
     // re-reads what it shares
     void usbChanged();
     void linkSelectionChanged();
+    // A RADIO (0x12) or Bluetooth (0x13 state, 0x14 now playing)
+    // notification arrived: NOTIFY_RADIO / NOTIFY_BT_STATE / NOTIFY_BT_NOW_PLAYING
+    void radioNotified(int flags);
 
 private slots:
     void pollStatus();
@@ -637,6 +661,13 @@ private slots:
 private:
     static bool s_usbDisabled;
     bool m_isRemote = false;
+    bool m_onWifi = false;             // the core's slot holds the Wi-Fi link
+    // The open board left USB and the Wi-Fi link is taking over: the
+    // selection (and its state) stays until the failover ends
+    bool m_failoverPending = false;
+    quint64 m_stateEpoch = 0;          // dspi_state_epoch when the state was loaded
+    void dropSelection();
+    QVariantMap wifiStatus() const;
     QString m_remoteHubName, m_routeLabel;
     QString m_linkKey;                 // what is loaded: "local:<serial>" / "<hub>:<serial>"
     bool m_loadOk = false;             // its state was read

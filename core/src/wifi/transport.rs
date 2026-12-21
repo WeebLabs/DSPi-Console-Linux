@@ -66,7 +66,14 @@ pub struct ConnectOptions {
     pub sink: Option<Arc<dyn NotificationSink>>,
     pub events: Option<EventSink>,
     pub clock: Arc<dyn Clock>,
+    /// The thread that must never wait long (the UI's): a request it makes
+    /// waits [`UI_WAIT`] at most.
+    pub ui_thread: Option<std::thread::ThreadId>,
 }
+
+/// Longest a UI-thread caller waits for a reply (macOS/Windows 1 s, as the
+/// Link network transport).
+pub const UI_WAIT: Duration = Duration::from_secs(1);
 
 impl ConnectOptions {
     pub fn new(host: &str, port: u16) -> ConnectOptions {
@@ -82,6 +89,7 @@ impl ConnectOptions {
             sink: None,
             events: None,
             clock: Arc::new(SystemClock::new()),
+            ui_thread: None,
         }
     }
 }
@@ -137,6 +145,7 @@ pub struct WifiTransport {
     /// Requests out (for the keepalive's quiet check).
     last_traffic: Arc<AtomicU64>,
     ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ui_thread: Option<std::thread::ThreadId>,
 }
 
 fn submit_of(req: &CmdRequest, delivery: Delivery) -> Submit {
@@ -250,6 +259,7 @@ impl WifiTransport {
             stop: Arc::new(AtomicBool::new(false)),
             last_traffic: Arc::new(AtomicU64::new(0)),
             ticker: Mutex::new(None),
+            ui_thread: opts.ui_thread,
         });
         t.start_ticker(opts.tuning.clone(), opts.sink.is_some() || opts.identity.is_some());
         Ok(t)
@@ -355,6 +365,12 @@ impl WifiTransport {
         *self.ticker.lock().unwrap() = Some(h);
     }
 
+    /// How long the calling thread may wait for a reply: the UI thread a
+    /// second at most, any other the whole resend budget.
+    fn wait_limit(&self) -> Option<Duration> {
+        (self.ui_thread.is_some() && self.ui_thread == Some(std::thread::current().id())).then_some(UI_WAIT)
+    }
+
     fn note_traffic(&self) {
         self.last_traffic.store(self.clock.now().as_millis() as u64, Ordering::Relaxed);
     }
@@ -363,7 +379,7 @@ impl WifiTransport {
         let end = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             self.note_traffic();
-            let o = self.link.round_trip(submit_of(req, Delivery::Reliable));
+            let o = self.link.round_trip_within(submit_of(req, Delivery::Reliable), self.wait_limit());
             let sends = o.as_ref().map(|a| a.sends).unwrap_or(0);
             match result_of(o) {
                 Ok(d) => return Ok((d, sends)),
@@ -412,7 +428,7 @@ impl Transport for WifiTransport {
             return Err(VcStatus::VcBlocked);
         }
         self.note_traffic();
-        result_of(self.link.round_trip(submit_of(req, Delivery::Reliable)))
+        result_of(self.link.round_trip_within(submit_of(req, Delivery::Reliable), self.wait_limit()))
     }
 
     fn exec_poll(&self, req: &CmdRequest) -> Result<Vec<u8>, VcStatus> {
@@ -535,6 +551,33 @@ mod tests {
     fn device_of(t: &Arc<WifiTransport>) -> (Device, Arc<RefusalQueue>) {
         let q = Arc::new(RefusalQueue::default());
         (Device::new(Arc::clone(t) as Arc<dyn Transport>, Arc::clone(&q), Arc::new(WriteSequence::default())), q)
+    }
+
+    /// A lost reply holds the UI thread a second at most (as the Link
+    /// transport); any other thread waits out the resend budget.
+    #[test]
+    fn the_ui_thread_waits_a_second_at_most() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let mut o = opts(&dev);
+        o.ui_thread = Some(std::thread::current().id());
+        let t = WifiTransport::connect(o).unwrap();
+        dev.faults().silent = true;
+        let started = std::time::Instant::now();
+        let r = t.exec(&CmdRequest::get(&vc::SYS::DEVICE_NAME, 0, 32));
+        let waited = started.elapsed();
+        assert_eq!(r, Err(VcStatus::Timeout));
+        assert!(waited >= UI_WAIT && waited < UI_WAIT + Duration::from_millis(400), "{waited:?}");
+        // Another thread waits the whole budget (~2.25 s)
+        let t2 = Arc::clone(&t);
+        let waited = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let _ = t2.exec(&CmdRequest::get(&vc::SYS::DEVICE_NAME, 0, 32));
+            started.elapsed()
+        })
+        .join()
+        .unwrap();
+        assert!(waited > Duration::from_millis(2000), "{waited:?}");
+        t.close();
     }
 
     #[test]

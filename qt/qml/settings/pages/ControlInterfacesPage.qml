@@ -133,6 +133,14 @@ SettingsPage {
         }
     }
 
+    // Over Wi-Fi the device refuses these (SET_USB_ONLY): changed over USB only
+    readonly property bool uartWiredOnly: bridge.onWifi && wifi.refusedOverWifi(0x0B10, true)
+    readonly property bool i2cWiredOnly: bridge.onWifi && wifi.refusedOverWifi(0x0B11, true)
+    SettingsSection {
+        visible: page.hw.ctrlSupported === true && (page.uartWiredOnly || page.i2cWiredOnly)
+        WiredOnlyCaption {}
+    }
+
     Text {
         visible: !page.hw.ctrlSupported
         width: parent.width
@@ -146,7 +154,7 @@ SettingsPage {
     SettingsSection {
         visible: page.hw.ctrlSupported === true
         title: "UART"
-        enabled: bridge.connected
+        enabled: bridge.connected && !page.uartWiredOnly
         footnote: page.hw.uartEnabled && !page.hw.uartLive
                   ? "Enabled in flash but not running: its pins likely collide with the current wiring. Reassign the conflicting pin or move this interface, then apply."
                   : ""
@@ -219,7 +227,7 @@ SettingsPage {
     SettingsSection {
         visible: page.hw.ctrlSupported === true
         title: "I2C"
-        enabled: bridge.connected
+        enabled: bridge.connected && !page.i2cWiredOnly
         footnote: page.hw.i2cEnabled && !page.hw.i2cLive
                   ? "Enabled in flash but not running: its pins likely collide with the current wiring. Reassign the conflicting pin or move this interface, then apply."
                   : "The controller is the bus master; fit 2.2k to 4.7k pull-ups on SDA and SCL. External control protocol version " + (page.hw.ctrlProtocol || 1) + "."

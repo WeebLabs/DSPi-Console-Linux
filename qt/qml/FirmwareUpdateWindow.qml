@@ -63,6 +63,10 @@ AppWindow {
             // isRemoteBoard)
             if (bridge.isRemote) return { icon: "network", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
                 text: "This board is connected to " + (bridge.remoteHubName !== "" ? "\"" + bridge.remoteHubName + "\"" : "another computer") + " and can only be updated over USB. Update it with DSPi Console on the computer it is plugged into, or plug it into this computer." }
+            // Over Wi-Fi the bootloader request could only travel the radio
+            // (macOS firmwareInstallAvailable)
+            if (bridge.onWifi) return { icon: "wifi", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
+                text: wifi.strings.firmware_over_wifi_help || "Connect the device over USB to install firmware." }
             if (connected) return { icon: "check-circle", tint: isMacOS ? MacColors.accent : "#3a96ff", title: "Ready when you are",
                 text: "Click " + primaryTitle + " to begin. The device will restart into bootloader mode, and audio will stop until the update finishes. Nothing is written without this click." }
             return { icon: "plug", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Connect a board",
@@ -90,7 +94,9 @@ AppWindow {
     }
     readonly property bool showBootselHint: ((phase === "idle" || phase === "waitingForBoard") && (confirmed || !connected))
                                             || (phase === "failed" && firmware.noBoardFailure)
-    readonly property bool showManualHint: connected && !confirmed && (phase === "idle" || phase === "waitingForBoard")
+    // Not over Wi-Fi: the bootloader request is wired-only (macOS
+    // showManualBootloaderHint, firmwareInstallAvailable)
+    readonly property bool showManualHint: connected && !confirmed && !bridge.onWifi && (phase === "idle" || phase === "waitingForBoard")
 
     component Panel: Rectangle {
         radius: 8
@@ -285,7 +291,8 @@ AppWindow {
                     primary: true
                     // A remote board can't be updated from here: arming would
                     // only wait for a local drive that never appears
-                    enabled: !win.confirmed && !bridge.isRemote
+                    // Over Wi-Fi the status card above says why (macOS .help)
+                    enabled: !win.confirmed && !bridge.isRemote && !bridge.onWifi
                     onClicked: win.start()
                 }
             }

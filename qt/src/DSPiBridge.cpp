@@ -188,26 +188,88 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
             // has to be read again, so (re)select whenever nothing is selected.
             // A board reached through a hub stays in use (the core reopened
             // a returning USB board for sharing only).
-            if (!self->m_isRemote && (self->m_selectedSerial.isEmpty() || !self->deviceOpen()))
+            // Back during a failover to Wi-Fi: the Wi-Fi side reopens it on
+            // USB (dspi_link_usb_changed) with its state kept
+            const bool returning = self->m_failoverPending && ser == self->m_selectedSerial;
+            if (!returning && !self->m_isRemote && !self->m_onWifi
+                && (self->m_selectedSerial.isEmpty() || !self->deviceOpen()))
                 self->selectDevice(ser);
             emit self->usbChanged();
+            if (returning) {
+                if (self->deviceOpen()) {
+                    self->m_failoverPending = false;
+                    emit self->statusChanged();
+                } else {
+                    self->selectDevice(ser);
+                }
+            }
         }, Qt::QueuedConnection);
     } else {
         QMetaObject::invokeMethod(self, [self, ser]() {
-            if (self->m_selectedSerial == ser && !self->m_isRemote) {
-                dspi_disconnect(self->m_core);
-                self->m_selectedSerial.clear();
-                self->m_linkKey.clear();
-                self->loadPinMap();
-                self->markAllDirty();
-                emit self->stateChanged();
-                emit self->statusChanged();
-            }
+            const bool ours = self->m_selectedSerial == ser && !self->m_isRemote && !self->m_onWifi;
+            if (ours) dspi_disconnect(self->m_core);
             self->scanDevices();
             emit self->deviceDeparted(ser);
+            // The Wi-Fi side hears of it here (dspi_link_usb_changed) and
+            // may take over the board within 2 s: its state is kept then
             emit self->usbChanged();
+            if (ours) {
+                const QVariantMap st = self->wifiStatus();
+                if (st.value("failing_over").toString() == ser) {
+                    self->m_failoverPending = true;
+                    emit self->statusChanged();
+                } else {
+                    self->dropSelection();
+                }
+            }
         }, Qt::QueuedConnection);
     }
+}
+
+// The board in use is gone for good: nothing selected
+void DSPiBridge::dropSelection()
+{
+    m_failoverPending = false;
+    m_selectedSerial.clear();
+    m_linkKey.clear();
+    loadPinMap();
+    markAllDirty();
+    emit stateChanged();
+    emit statusChanged();
+}
+
+QVariantMap DSPiBridge::wifiStatus() const
+{
+    QByteArray buf(4096, '\0');
+    const uint32_t need = dspi_wifi_status_json(m_core, buf.data(), uint32_t(buf.size()));
+    if (need == 0 || need > uint32_t(buf.size())) return QVariantMap();
+    return QJsonDocument::fromJson(QByteArray(buf.constData(), int(need) - 1)).toVariant().toMap();
+}
+
+void DSPiBridge::setWifiStatus(const QVariantMap &status)
+{
+    const bool wifi = status.value("link").toString() == QLatin1String("wifi");
+    if (wifi != m_onWifi) {
+        m_onWifi = wifi;
+        m_statusInFlight = false;
+        emit linkSelectionChanged();
+    }
+    if (!m_failoverPending) return;
+    if (wifi) {
+        // Took over: the core kept the state and re-reads it (RESYNC)
+        m_failoverPending = false;
+        emit statusChanged();
+    } else if (status.value("failing_over").isNull() && !m_availableSerials.contains(m_selectedSerial)) {
+        // No Wi-Fi route after all (or the retries ran out)
+        dropSelection();
+    }
+}
+
+void DSPiBridge::refreshBluetoothConfig()
+{
+    if (!usable()) return;
+    dspi_fetch_bluetooth_config(m_core);
+    emit stateChanged();
 }
 
 // ── Device notifications ──
@@ -270,6 +332,14 @@ void DSPiBridge::showNotice(const QString &text, const QString &detail, int seco
 {
     if (!m_noticeIcon.isEmpty()) { m_noticeIcon.clear(); emit noticeChanged(); }
     setNotice(text, detail, qMax(1, seconds) * 1000, qBound(1, lines, 2));
+}
+
+void DSPiBridge::showLinkNotice(const QString &text)
+{
+    if (text.isEmpty()) return;
+    // Informational: secondary, with the swap arrows (macOS link notice .info)
+    if (m_noticeIcon != QLatin1String("swap")) { m_noticeIcon = QStringLiteral("swap"); emit noticeChanged(); }
+    setNotice(text, QString(), 6000, 1);   // DeviceLinkStatus notice: 6 s
 }
 
 void DSPiBridge::showLockNotice(const QString &text)
@@ -363,6 +433,8 @@ QVariantList DSPiBridge::allInputSources() const
     if (s->platform_id == 1)
         add(3, s->adat_input_pin == 0xFF ? QStringLiteral("Lightpipe, no pin assigned")
                                          : QString("Lightpipe on GPIO %1").arg(s->adat_input_pin), "fibre");
+    // A board with the Bluetooth input (macOS allInputSources)
+    if (s->bluetooth_supported) add(7, "From paired devices", "bluetooth");
     return list;
 }
 
@@ -463,6 +535,8 @@ void DSPiBridge::processNotifications()
         bitstreamFetched();
         QTimer::singleShot(50, this, [this]() { refreshBitstreamStatus(); });
     }
+    if (r.flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING))
+        emit radioNotified(int(r.flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING)));
     if (r.flags & (NOTIFY_CS_AUX | NOTIFY_IR_LEARN))
         emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN);
     // A board or source name was stored (by anyone): its labels follow
@@ -504,9 +578,10 @@ void DSPiBridge::pollStatus()
     const bool limiterTick = anyLimiter && (++m_pollTick % 4) == 0;
     if (!anyLimiter) memset(m_limiterGR, 0, sizeof(m_limiterGR));
 
-    if (m_isRemote) {
-        // Over a hub a read can take a while: never on the UI thread, one at
-        // a time, and dropped if the board changed meanwhile (macOS 0adb7f1)
+    if (m_isRemote || m_onWifi) {
+        // Over a hub or Wi-Fi a read can take a while: never on the UI
+        // thread, one at a time, and dropped if the board changed meanwhile
+        // (macOS 0adb7f1)
         if (m_statusInFlight) return;
         m_statusInFlight = true;
         FfiCore *core = m_core;
@@ -1403,9 +1478,12 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
 {
     const bool remote = sel.value("remote").toBool();
     const QString serial = sel.value("serial").toString();
-    const bool connected = sel.value("connected").toBool();
     const QString key = serial.isEmpty() ? QString()
                       : (remote ? sel.value("hub_id").toString() : QStringLiteral("local")) + ':' + serial;
+    // A Wi-Fi route has no session of its own: it is connected once the
+    // core's slot holds it
+    const bool wifiRoute = sel.value("link").toString() == QLatin1String("wifi");
+    const bool connected = wifiRoute ? dspi_is_connected(m_core) : sel.value("connected").toBool();
     const bool changed = remote != m_isRemote || m_remoteHubName != sel.value("hub_name").toString()
                          || m_routeLabel != routeLabel;
     m_isRemote = remote;
@@ -1432,10 +1510,15 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     // read is read again (a USB pick here was loaded by selectDevice). A
     // remote board the core attached again (the same route picked again)
     // starts from an empty state, so it is read again too.
-    if (key == m_linkKey && (m_loadOk || !connected) && !(reattached && remote)) {
+    // The core emptied its state (another board or route was picked, not a
+    // failover between USB and Wi-Fi, which keeps it): read it again
+    const bool stateReset = dspi_state_epoch(m_core) != m_stateEpoch;
+    if (key == m_linkKey && (!stateReset || !connected) && (m_loadOk || !connected) && !(reattached && remote)) {
+        if (connected) m_failoverPending = false;
         emit statusChanged();
         return;
     }
+    m_failoverPending = false;
     m_linkKey = key;
     m_connectionError.clear();
     loadSelectedDevice(serial);
@@ -1458,6 +1541,7 @@ void DSPiBridge::loadSelectedDevice(const QString &serial) {
     memset(m_lastClipMs, 0, sizeof(m_lastClipMs));
     loadLinks();
     m_loadOk = dspi_fetch_all(m_core);
+    m_stateEpoch = dspi_state_epoch(m_core);
     if (!m_loadOk) {
         qWarning() << "DSPi: could not read device state for" << serial;
         if (!m_isRemote)
@@ -1807,6 +1891,7 @@ QVariantList DSPiBridge::inputSources() const {
     for (int k = 1; k < 4; k++) add(3 + k);
     add(2);
     if (s->platform_id == 1) add(3);
+    if (s->bluetooth_supported) add(7);
     return list;
 }
 
@@ -1814,7 +1899,10 @@ bool DSPiBridge::levellerEnabled() const { return state()->leveller_enabled; }
 bool DSPiBridge::psybassEnabled() const { return state()->psybass_enabled; }
 
 void DSPiBridge::setInputSource(int source) {
-    dspi_set_input_source(m_core, source);
+    // Bluetooth is a checked write (macOS): refused while its input is off,
+    // which the core then reads again
+    if (!dspi_set_input_source(m_core, source) && source == 7 && usable() && !state()->bluetooth_enabled)
+        showNotice(QStringLiteral("Bluetooth input is off. Turn it on in Settings > Inputs."), QString(), 8, 2);
     emit stateChanged();
 }
 

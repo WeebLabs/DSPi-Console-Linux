@@ -772,6 +772,8 @@ pub fn copy_json() -> Value {
         ("wired_only_help", json!(WIRED_ONLY_HELP)),
         ("wired_only_section_caption", json!(WIRED_ONLY_SECTION_CAPTION)),
         ("firmware_over_wifi_help", json!(FIRMWARE_OVER_WIFI_HELP)),
+        ("wifi_lost", json!(crate::wifi::controller::WIFI_LOST_MESSAGE)),
+        ("wifi_slow", json!("The device is slow to answer over Wi-Fi")),
         ("not_set", json!(NOT_SET)),
         ("connected_over_wifi", json!(CONNECTED_OVER_WIFI)),
         ("join_switch_title", json!(JOIN_SWITCH_TITLE)),
@@ -975,7 +977,9 @@ pub mod bluetooth {
     pub const FORGET_PAIRINGS: u8 = 2;
 
     pub const INPUT_SOURCE_HOLDS_MESSAGE: &str = "Bluetooth is the input source. Choose another source before turning this input off.";
-    pub const SOURCE_OFF_MESSAGE: &str = "Bluetooth input is off. Turn it on in Settings > Connectivity > Bluetooth.";
+    /// macOS `DSPViewModel.bluetoothSourceOffMessage` (Bluetooth is on the
+    /// Inputs page, as on macOS; Windows has its own page).
+    pub const SOURCE_OFF_MESSAGE: &str = "Bluetooth input is off. Turn it on in Settings > Inputs.";
     pub const ENABLE_CAPTION: &str = "Lets Bluetooth devices play audio to this DSPi. Turn it on, then choose Bluetooth as the input source.";
     pub const AUTO_SWITCH_DETAIL: &str = "Keeps Bluetooth reachable while another input is selected, switches to Bluetooth when a device starts playing, and returns to the previous input when it disconnects. Off, Bluetooth is reachable only while it is the selected input.";
     pub const MEMORY_HELD_TEXT: &str = "Inactive while the current input source or AirPlay needs its memory. Choosing Bluetooth as the source starts it.";
@@ -1013,7 +1017,7 @@ pub mod bluetooth {
         if source != INPUT_SOURCE || selectable {
             None
         } else if supported {
-            Some("Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Connectivity > Bluetooth)")
+            Some("Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Inputs)")
         } else {
             Some("Input source Bluetooth (this device has no Bluetooth input)")
         }

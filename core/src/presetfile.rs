@@ -50,9 +50,6 @@ const I2S_RX_PIN_DEFAULTS: [u8; 4] = [1, 2, 3, 4];
 const ADAT_PIN_DEFAULT: u8 = 12;
 const DAC_HW_MUTE_PIN_NONE: u8 = 0xFF;
 const MASTER_VOLUME_MODE_WITH_PRESET: u8 = 1;
-/// This Console has no Bluetooth (radio) support, so a Bluetooth source is
-/// never selectable here.
-const BLUETOOTH_SKIP: &str = "Input source Bluetooth (this device has no Bluetooth input)";
 
 /// The S/PDIF block count for a 1.1.6 document's optional-input mask (bit 0
 /// = input 2): the highest input it enables, so a sparse mask (only input 3)
@@ -360,6 +357,13 @@ pub struct ImportReport {
 }
 
 impl DspiCore {
+    /// Why a preset's Bluetooth source is not applied, or None to apply it
+    /// (macOS `PresetDocumentTransfer.bluetoothSourceSkip`): the input is
+    /// off, or the board has no Bluetooth input.
+    fn bluetooth_source_skip(&self, source: u8) -> Option<&'static str> {
+        crate::wifi::radio::bluetooth::source_skip(source, self.input_source_selectable(source), self.state.bluetooth_supported)
+    }
+
     /// Apply a document, in the macOS Console's order (`PresetDocumentApply`):
     /// the audio processing, the volumes, then with Hardware I/O the pins
     /// (through `PinIoApply`, which also selects the input source), the
@@ -643,8 +647,8 @@ impl DspiCore {
                     if !matches!(st, Ok(PIN_CONFIG_SUCCESS)) {
                         skip(&mut skipped, format!("Input source {} (refused by the device)", input_source_title(doc_source, multi_spdif)));
                     }
-                } else if doc_source == INPUT_SOURCE_BLUETOOTH {
-                    skip(&mut skipped, BLUETOOTH_SKIP.into());
+                } else if let Some(reason) = self.bluetooth_source_skip(doc_source) {
+                    skip(&mut skipped, reason.into());
                 } else {
                     skip(&mut skipped, format!(
                         "Input source {} (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)",
@@ -695,8 +699,8 @@ impl DspiCore {
                     skip(&mut skipped, format!("S/PDIF inputs above {} (not supported by this firmware)", pins.len()));
                 }
                 // The source goes with the pins: it is a pin-checked start
-                if doc_source == INPUT_SOURCE_BLUETOOTH && !self.input_source_selectable(doc_source) {
-                    skip(&mut skipped, BLUETOOTH_SKIP.into());
+                if let Some(reason) = self.bluetooth_source_skip(doc_source) {
+                    skip(&mut skipped, reason.into());
                 } else {
                     t.input_source = Some(doc_source);
                 }
@@ -961,6 +965,28 @@ mod tests {
 
     fn skipped(r: &ImportReport) -> String {
         r.lines.iter().find(|l| l.starts_with("Skipped: ")).cloned().unwrap_or_default()
+    }
+
+    /// macOS `bluetoothSourceSkip`: a radio board with its Bluetooth input
+    /// off says so; with it on, the source is applied.
+    #[test]
+    fn a_bluetooth_source_follows_the_boards_bluetooth_input() {
+        let (mut c, t) = core();
+        c.state.radio_present = true;
+        c.state.bluetooth_supported = true;
+        let doc = parse(MAC_117).unwrap();
+        let r = c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
+        let sk = skipped(&r);
+        assert!(sk.contains("Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Inputs)"), "{sk}");
+        assert!(sets(&t, &vc::INPUT::SOURCE).is_empty());
+
+        let (mut c, t) = core();
+        c.state.radio_present = true;
+        c.state.bluetooth_supported = true;
+        c.state.bluetooth_enabled = true;
+        let r = c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
+        assert!(!skipped(&r).contains("Bluetooth"), "{}", skipped(&r));
+        assert_eq!(sets(&t, &vc::INPUT::SOURCE), vec![(0, vec![7u8])]);
     }
 
     #[test]

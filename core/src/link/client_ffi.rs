@@ -115,6 +115,7 @@ pub(crate) fn reset_state(c: &mut crate::DspiCore) {
     c.state = crate::state::DspState::default();
     c.cs = crate::cs::CsState::default();
     c.baseline = None;
+    c.state_epoch += 1;
 }
 
 /// Put what the composite chose into the core's device slot. Runs on the

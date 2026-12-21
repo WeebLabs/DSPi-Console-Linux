@@ -485,6 +485,14 @@ SettingsPage {
         }
     }
 
+    // ── Bluetooth input (a board with a radio; macOS after ADAT) ──
+    Loader {
+        width: parent ? parent.width : 400
+        active: bridge.bluetoothSupported && !bridge.isRemote
+        visible: active
+        sourceComponent: BluetoothInputSection { ctx: page.ctx }
+    }
+
     // ── Source names (macOS "Source Names", last on the page) ──
     SettingsSection {
         visible: bridge.sourceNamesSupported

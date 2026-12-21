@@ -19,13 +19,27 @@ Popup {
         for (var i = 0; i < options.length; i++) if (options[i].prefix !== undefined) return true
         return false
     }
-    width: Math.max(140, widest.advanceWidth + 78 + (hasPrefix ? 18 : 0))
+    // The widest title, or detail line ("In use by …") up to 320 px
+    width: Math.max(140, widest.advanceWidth + 78 + (hasPrefix ? 18 : 0),
+                    Math.min(320, widestDetail.advanceWidth + 60 + (hasPrefix ? 18 : 0)))
     padding: MenuStyle.padding
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     property int current: -1
 
+    TextMetrics {
+        id: widestDetail
+        font.pixelSize: 11
+        text: {
+            var t = ""
+            for (var i = 0; i < menu.options.length; i++) {
+                var s = menu.options[i].detail || ""
+                if (s.length > t.length) t = s
+            }
+            return t
+        }
+    }
     TextMetrics {
         id: widest
         font.pixelSize: MenuStyle.fontSize

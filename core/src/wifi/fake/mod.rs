@@ -104,6 +104,10 @@ pub struct Model {
     /// Called on every SET before the default handling; Some(status) answers it.
     #[allow(clippy::type_complexity)]
     pub on_set: Option<Box<dyn FnMut(&mut Model, u16, u16, &[u8]) -> Option<u8> + Send>>,
+    /// A GET of a registry command with no entry in `regs` answers zeros of
+    /// its reply length instead of VC_UNKNOWN (the standalone listener,
+    /// where the Console reads everything a board has).
+    pub fill_unknown: bool,
 }
 
 impl Model {
@@ -128,6 +132,7 @@ impl Model {
             peer_active: false,
             session_resets: 0,
             on_set: None,
+            fill_unknown: false,
         };
         let mut info = b"DSPi".to_vec();
         info.extend_from_slice(&[vc::PROTOCOL_MAJOR, vc::PROTOCOL_MINOR]);
@@ -184,7 +189,13 @@ impl Model {
             }
             return Ok(map);
         }
-        self.regs.get(&(id, w_value)).or_else(|| self.regs.get(&(id, ANY))).cloned().ok_or(st::VC_UNKNOWN)
+        if let Some(d) = self.regs.get(&(id, w_value)).or_else(|| self.regs.get(&(id, ANY))) {
+            return Ok(d.clone());
+        }
+        match crate::registry::lookup(id) {
+            Some(c) if self.fill_unknown && c.get => Ok(vec![0; c.reply_len() as usize]),
+            _ => Err(st::VC_UNKNOWN),
+        }
     }
 }
 
@@ -398,6 +409,9 @@ impl LoopState {
     }
 
     fn discover(&self, out: &mut [u8]) {
+        // The transmit buffer is reused: the last reply's bytes would follow
+        // a short name (the firmware fills every byte)
+        out.fill(0);
         let m = self.shared.model.lock().unwrap();
         out[1] = m.platform;
         out[2] = m.firmware.0;
@@ -520,7 +534,12 @@ impl FakeDevice {
     }
 
     pub fn start_with(model: Model, config: WireConfig, faults: Faults, clock: Arc<dyn Clock>) -> FakeDevice {
-        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind fake device");
+        FakeDevice::start_at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), model, config, faults, clock)
+    }
+
+    /// A device listening at `bind` (the standalone listener's fixed port).
+    pub fn start_at(bind: SocketAddrV4, model: Model, config: WireConfig, faults: Faults, clock: Arc<dyn Clock>) -> FakeDevice {
+        let sock = UdpSocket::bind(bind).expect("bind fake device");
         sock.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
         let addr = match sock.local_addr().unwrap() {
             SocketAddr::V4(a) => a,
@@ -708,6 +727,8 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
 // ═══════════════════════════════════════════════════════════════════
 // The codec against the firmware (byte-exact), and the fake itself
 // ═══════════════════════════════════════════════════════════════════
+
+mod listener;
 
 #[cfg(test)]
 mod tests {

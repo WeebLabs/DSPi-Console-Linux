@@ -121,6 +121,14 @@
         <file>icons/desktop.svg</file>
         <file>icons/bridge.svg</file>
         <file>icons/person.svg</file>
+        <file>icons/wifi.svg</file>
+        <file>icons/wifi-slash.svg</file>
+        <file>icons/wifi-exclamation.svg</file>
+        <file>icons/bluetooth.svg</file>
+        <file>icons/radiowaves.svg</file>
+        <file>icons/swap.svg</file>
+        <file>icons/person-alert.svg</file>
+        <file>icons/cable.svg</file>
         <file>icons/people.svg</file>
         <file>qml/components/ToolHeader.qml</file>
         <file>qml/components/ParamRow.qml</file>
@@ -137,6 +145,11 @@
         <file>qml/settings/SettingsPinRow.qml</file>
         <file>qml/settings/SettingsSegmentedRow.qml</file>
         <file>qml/settings/SettingsStatusLine.qml</file>
+        <file>qml/settings/WiredOnlyCaption.qml</file>
+        <file>qml/settings/RadioPill.qml</file>
+        <file>qml/settings/HelpButton.qml</file>
+        <file>qml/settings/WiFiJoinSheet.qml</file>
+        <file>qml/settings/BluetoothInputSection.qml</file>
         <file>qml/settings/qmldir</file>
         <file>qml/settings/SettingsButtonRow.qml</file>
         <file>qml/settings/SettingsChoiceRow.qml</file>
@@ -153,6 +166,7 @@
         <file>qml/settings/pages/SoftwareUpdatePage.qml</file>
         <file>qml/settings/pages/AdvancedPage.qml</file>
         <file>qml/settings/pages/NetworkingPage.qml</file>
+        <file>qml/settings/pages/WirelessPage.qml</file>
         <file>qml/settings/pages/GlobalParametersPage.qml</file>
         <file>qml/settings/pages/GraphingPage.qml</file>
         <file>qml/settings/pages/SpectrumPage.qml</file>

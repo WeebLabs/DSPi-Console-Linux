@@ -1510,3 +1510,68 @@ fn hw_cs_save_revert() {
     assert_eq!(st, 0);
     assert!(!core.cs.unsaved());
 }
+
+// ── Radio (Wi-Fi / Bluetooth) ──
+
+/// RADIO.PRESENCE and what the board's radio build answers. On a board
+/// without a radio, nothing but the presence check may be sent.
+#[test]
+#[ignore]
+fn hw_radio_presence() {
+    let core = paged();
+    let dev = core.device_manager.device().expect("device");
+    let implements = dev.implements(&vc::RADIO::PRESENCE);
+    let raw = dev.get(&vc::RADIO::PRESENCE, 0);
+    let present = crate::wifi::radio::radio_present(&dev);
+    eprintln!("RADIO.PRESENCE implements {implements:?}, reply {raw:?}, radio present {present}");
+    eprintln!("RADIO.BT_CONFIG implements {:?}", dev.implements(&vc::RADIO::BT_CONFIG));
+    eprintln!("state: radio {} bluetooth supported {} enabled {}", core.state.radio_present, core.state.bluetooth_supported, core.state.bluetooth_enabled);
+    assert_eq!(core.state.radio_present, present);
+    if !present {
+        assert!(!core.state.bluetooth_supported, "no radio: no Bluetooth input");
+        assert!(!core.input_source_selectable(INPUT_SOURCE_BLUETOOTH));
+    }
+}
+
+/// Every GET this board answers, written as JSON to `DSPI_CAPTURE_OUT`
+/// (`{"0xIIII:wValue": "hex"}`), for the fake Wi-Fi device's standalone
+/// listener (`DSPI_WIFI_FAKE_CAPTURE`). Reads only; skipped without the
+/// variable.
+#[test]
+#[ignore]
+fn hw_capture_get_replies() {
+    use crate::registry::{flags, AddrKind};
+    let Ok(out) = std::env::var("DSPI_CAPTURE_OUT") else {
+        eprintln!("set DSPI_CAPTURE_OUT=<file> to capture");
+        return;
+    };
+    let core = paged();
+    let dev = core.device_manager.device().expect("device");
+    let mut map = serde_json::Map::new();
+    for c in vc::ALL.iter().filter(|c| c.get && !c.has_flag(flags::BULK)) {
+        if dev.implements(c) == Some(false) {
+            continue;
+        }
+        let values: Vec<u16> = match c.addr {
+            AddrKind::None => vec![0],
+            AddrKind::Channel => (0..17).collect(),
+            AddrKind::Input | AddrKind::Source | AddrKind::Role => (0..8).collect(),
+            AddrKind::Output | AddrKind::OutputAll | AddrKind::PinOutput => (0..10).collect(),
+            AddrKind::Slot | AddrKind::SpdifRx | AddrKind::I2sPair => (0..4).collect(),
+            AddrKind::Index => (0..16).collect(),
+            AddrKind::Preset => (0..10).collect(),
+            AddrKind::Page => vc::PAGES.iter().map(|p| p.number as u16).collect(),
+            AddrKind::CsSlot | AddrKind::CsPage | AddrKind::CsGroup | AddrKind::CsMacro | AddrKind::CsNoun => (0..4).collect(),
+            AddrKind::Offset => (0..15).collect(),
+            _ => continue,
+        };
+        for w in values {
+            if let Ok(d) = dev.get(c, w) {
+                let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                map.insert(format!("{:#06x}:{w}", c.id), serde_json::Value::String(hex));
+            }
+        }
+    }
+    eprintln!("{} replies captured to {out}", map.len());
+    std::fs::write(&out, serde_json::Value::Object(map).to_string()).expect("write capture");
+}

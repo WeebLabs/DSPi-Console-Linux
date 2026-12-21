@@ -49,6 +49,15 @@ Item {
                                      || (deviceCount > 0 && !connected && linked)
     // A remote board the session is still reaching, or has lost
     readonly property bool remoteWaiting: bridge.isRemote && !connected
+    // Wi-Fi (macOS ConnectionStatusIndicator): the link's liveness and
+    // access problems are this computer's own link to the device
+    readonly property var wifiStatus: wifi.status
+    readonly property bool ownWifi: wifiStatus.link === "wifi"
+    readonly property bool wifiLost: ownWifi && ((wifiStatus.access_problem || "") !== "" || wifiStatus.liveness === "offline")
+    readonly property bool wifiSlow: ownWifi && wifiStatus.liveness === "degraded"
+    // Reaching a board over Wi-Fi (a pick, or USB just left)
+    readonly property bool wifiWaiting: !connected && ((wifiStatus.connecting || "") !== "" || (wifiStatus.failing_over || "") !== "")
+    readonly property string wifiHost: (wifiStatus.wifi_host || "").split(":")[0]
 
     // macOS deviceTitle: a board's own name once read, unless it is reached
     // only through a hub (the hub's inventory name, "… via Hub", then)
@@ -117,17 +126,21 @@ Item {
         Item {
             width: 12; height: 12
             anchors.verticalCenter: parent.verticalCenter
+            readonly property color dotColor: cpuRoot.wifiLost ? (isMacOS ? MacColors.red : "#ff453a")
+                                            : cpuRoot.wifiSlow ? (isMacOS ? MacColors.orange : "#ff9f0a")
+                                            : isMacOS ? (cpuRoot.connected ? MacColors.green : MacColors.red) : cpuRoot.connected ? "#32d74b" : "#ff453a"
             Rectangle {
                 anchors.centerIn: parent
                 width: 12; height: 12; radius: 6
-                color: "#32d74b"
+                color: parent.dotColor
                 opacity: 0.18
                 visible: cpuRoot.connected
             }
             Rectangle {
                 anchors.centerIn: parent
                 width: 6; height: 6; radius: 3
-                color: isMacOS ? (cpuRoot.connected ? MacColors.green : MacColors.red) : cpuRoot.connected ? "#32d74b" : "#ff453a"
+                color: parent.dotColor
+                Behavior on color { ColorAnimation { duration: 200 } }
             }
         }
 
@@ -135,13 +148,14 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             // The board's name, else the short name of the Windows Console:
             // "DSPi (last 8 of the serial)"; a long name is cut to fit
-            readonly property real room: cpuRoot.width - cpuRoot.fixedLeft - 28 - 18
+            readonly property real room: cpuRoot.width - cpuRoot.fixedLeft - 28 - 18 - (cpuRoot.ownWifi ? 18 : 0)
             width: Math.min(implicitWidth, Math.max(40, room))
             elide: Text.ElideRight
             text: {
                 if (cpuRoot.placeholder) return "Select Device"
                 if (cpuRoot.remoteWaiting)
                     return (cpuRoot.linkSelection.error || "") !== "" ? "Offline" : "Connecting…"
+                if (cpuRoot.wifiWaiting) return "Connecting…"
                 if (!cpuRoot.connected)
                     return cpuRoot.deviceCount > 0 ? "Disconnected"
                          : cpuRoot.noAccess ? "No Permission" : "No Devices"
@@ -153,9 +167,27 @@ Item {
                  : cpuRoot.deviceCount === 0 ? "#ff453a" : Qt.rgba(1, 1, 1, 0.45)
         }
 
+        // The board is reached over Wi-Fi (macOS linkGlyph): slashed when the
+        // link is lost, with a mark when it is slow
+        Icon {
+            visible: cpuRoot.ownWifi
+            anchors.verticalCenter: parent.verticalCenter
+            name: cpuRoot.wifiLost ? "wifi-slash" : cpuRoot.wifiSlow ? "wifi-exclamation" : "wifi"
+            size: 12
+            color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+        }
+
         ToolTip.visible: statusHover.containsMouse
         ToolTip.delay: 500
-        ToolTip.text: cpuRoot.remoteWaiting
+        ToolTip.text: cpuRoot.ownWifi
+                      ? ((wifiStatus.access_message || "") !== "" ? wifiStatus.access_message
+                         : wifiStatus.liveness === "offline" ? (wifi.strings.wifi_lost || "")
+                         : wifiStatus.liveness === "degraded" ? (wifi.strings.wifi_slow || "")
+                         : (cpuRoot.boardName !== "" ? cpuRoot.boardName + "\n" : "") + "Connected over Wi-Fi · Serial " + bridge.selectedSerial)
+                        + (cpuRoot.wifiHost !== "" ? "\nReached over Wi-Fi (" + cpuRoot.wifiHost + ")" : "\nReached over Wi-Fi")
+                        + (cpuRoot.pickable ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
+                      : cpuRoot.wifiWaiting ? "Connecting over Wi-Fi…"
+                      : cpuRoot.remoteWaiting
                       ? ((cpuRoot.linkSelection.error || "") !== "" ? cpuRoot.linkSelection.error
                          : "Connecting to " + (bridge.remoteHubName || "the hub") + "…")
                         + "\nRight-click to reconnect."
@@ -166,7 +198,7 @@ Item {
                            : bridge.isRemote ? "\nReached " + bridge.routeLabel : "")
                         + (cpuRoot.pickable ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
                       : cpuRoot.noAccess ? "A DSPi is connected, but this app isn't allowed to open it.\nClick to install its udev rule."
-                      : (bridge.connectionError || "Not connected. Right-click the device name to retry.")
+                      : (bridge.connectionError || wifiStatus.error || "Not connected. Right-click the device name to retry.")
     }
 
     // Several DSPis: click to choose one. Right-click rescans and reconnects.
@@ -179,7 +211,12 @@ Item {
         cursorShape: cpuRoot.pickable || cpuRoot.noAccess ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: {
             // Right-click reconnects: the hub session for a remote board
-            if (mouse.button === Qt.RightButton) { if (bridge.isRemote) dspiLink.reconnect(); else bridge.rescan(); return }
+            if (mouse.button === Qt.RightButton) {
+                if (bridge.isRemote) dspiLink.reconnect()
+                else if (cpuRoot.ownWifi) wifi.reconnect()
+                else bridge.rescan()
+                return
+            }
             if (cpuRoot.noAccess) { root.showUdevHelp(); return }
             if (cpuRoot.pickable) deviceMenu.toggleAt(status)
         }

@@ -79,6 +79,8 @@ AppWindow {
               source: "settings/pages/ControlSurfacesPage.qml", keywords: "buttons switches knobs potentiometer fader encoder led ir remote receiver learn display oled lcd gpio bindings" },
             { id: "control", title: "Control Interfaces", icon: "chip", tint: "#8f60ad", needsDevice: true,
               source: "settings/pages/ControlInterfacesPage.qml", keywords: "uart serial i2c target microcontroller baud address" },
+            { id: "wireless", title: "Wireless", icon: "wifi", tint: "#7e62a8", needsDevice: true, needs: "wireless",
+              source: "settings/pages/WirelessPage.qml", keywords: "wifi wi-fi wlan network ssid password join radio udp control token open mode port reset bluetooth" },
             { id: "groups", title: "Channel Groups", icon: "group", tint: "#6c64b7", needsDevice: true, needs: "groups",
               source: "settings/pages/ChannelGroupsPage.qml", keywords: "group zone stereo pair members control surfaces" },
             { id: "macros", title: "Macros", icon: "list-number", tint: "#9e528d", needsDevice: true, needs: "macros",
@@ -101,6 +103,8 @@ AppWindow {
         case "groups": return controlSurfaces.hasGroups
         case "macros": return controlSurfaces.hasMacros
         case "aux": return controlSurfaces.hasAux
+        // A board with a radio, over USB or Wi-Fi (not through a hub)
+        case "wireless": return bridge.radioPresent && !bridge.isRemote
         default: return true
         }
     }
@@ -158,8 +162,8 @@ AppWindow {
     }
 
     // Pending changes for the current device (asked about before a device switch)
-    readonly property bool hasPendingChanges: ctx.dirty
-    function discardPending() { ctx.load(); ctx.clearNames() }
+    readonly property bool hasPendingChanges: ctx.dirty || ctx.bluetoothDirty
+    function discardPending() { ctx.load(); ctx.clearNames(); ctx.btDraft = -1 }
     // A rename from the sidebar supersedes any unsaved edit of that source
     function dropSourceNameEdit(source) { ctx.dropSourceNameEdit(source) }
 

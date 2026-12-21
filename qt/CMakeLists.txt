@@ -26,6 +26,7 @@ add_executable(DSPiConsole
     src/AutoEqLibrary.cpp
     src/StatsController.cpp
     src/LinkController.cpp
+    src/WifiController.cpp
     src/MonitorModel.cpp
     src/ConfigFiles.cpp
     src/MeterItem.cpp

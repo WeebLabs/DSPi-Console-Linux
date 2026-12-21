@@ -92,6 +92,13 @@ QtObject {
     readonly property bool csDirty: bridge.connected && controlSurfaces.unsaved
     readonly property bool dirty: draftDirty || hardwareDirty || csDirty
 
+    // ── Bluetooth input draft (Inputs page; written with its own Apply) ──
+    // The switches as edited (RADIO.BT_CONFIG bits), -1 for none, and what
+    // the device held when they were edited
+    property int btDraft: -1
+    property int btStored: -1
+    readonly property bool bluetoothDirty: btDraft >= 0 && btDraft !== btStored
+
     function load() {
         startupMode = bridge.presetStartupMode
         defaultSlot = bridge.presetDefaultSlot

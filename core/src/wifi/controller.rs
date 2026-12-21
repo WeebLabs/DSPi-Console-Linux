@@ -75,6 +75,8 @@ pub struct ControllerTuning {
     pub retry_for: Duration,
     pub notice_for: Duration,
     pub tick: Duration,
+    /// The UI thread: its requests over Wi-Fi wait a second at most.
+    pub ui_thread: Option<std::thread::ThreadId>,
 }
 
 impl Default for ControllerTuning {
@@ -86,6 +88,7 @@ impl Default for ControllerTuning {
             retry_for: Duration::from_secs(60),
             notice_for: Duration::from_secs(6),
             tick: Duration::from_millis(500),
+            ui_thread: None,
         }
     }
 }
@@ -118,6 +121,8 @@ struct St {
     /// Open-mode devices a person picked (zero-token paths).
     open_chosen: HashSet<String>,
     access: Option<AccessProblem>,
+    /// The device `access` is about (Take Control's target).
+    access_serial: Option<String>,
     notice: Option<(String, Instant)>,
     error: Option<String>,
     /// The USB board open last, and its connection generation.
@@ -356,6 +361,7 @@ impl Controller {
             if !self.state.lock().unwrap().take_next.contains(serial) {
                 let mut s = self.state.lock().unwrap();
                 s.access = Some(AccessProblem::in_use(holder));
+                s.access_serial = Some(serial.to_string());
                 s.error = s.access.as_ref().map(|a| a.user_message());
                 drop(s);
                 self.host.emit(EVENT_STATUS);
@@ -415,6 +421,7 @@ impl Controller {
         o.take = take;
         o.tuning = self.tuning.link.clone();
         o.generation = generation;
+        o.ui_thread = self.tuning.ui_thread;
         o.sink = self.host.sink();
         let weak = self.weak.clone();
         o.events = Some(Arc::new(move |serial: &str, ev: WifiEvent| {
@@ -471,6 +478,7 @@ impl Controller {
                         s.held.insert(serial.to_string(), p.holder.clone());
                     }
                     s.access = Some(p.clone());
+                    s.access_serial = Some(serial.to_string());
                 }
                 s.error = Some(match e {
                     ConnectError::NoAnswer => WIFI_UNREACHABLE_MESSAGE.into(),
@@ -550,6 +558,7 @@ impl Controller {
                     s.error = None;
                 }
                 s.access = p;
+                s.access_serial = Some(serial.to_string());
             }
         }
         drop(s);
@@ -662,6 +671,7 @@ impl Controller {
                     s.failover = None;
                     s.error = Some(p.user_message());
                     s.access = Some(p);
+                    s.access_serial = Some(serial.to_string());
                     drop(s);
                     self.host.emit(EVENT_STATUS | EVENT_DEVICES);
                     return;
@@ -727,6 +737,7 @@ impl Controller {
             "access_problem": s.access.as_ref().map(|p| p.code()),
             "access_message": s.access.as_ref().map(|p| p.user_message()),
             "conflict": conflict.map(|p| json!({
+                "serial": s.access_serial,
                 "holder": p.holder_name(),
                 "take_control_help": wire::take_control_help(p.holder_name()),
             })),
@@ -960,6 +971,7 @@ mod tests {
             retry_for: ms(3000),
             notice_for: ms(1500),
             tick: ms(20),
+            ui_thread: None,
         }
     }
 

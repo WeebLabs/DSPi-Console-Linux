@@ -17,6 +17,7 @@ Item {
     // another function holds, so switching this on would be refused)
     property string warning: ""
     property color titleColor: isMacOS ? MacColors.label : "white"
+    property color detailColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
     property real trailingWidth: trailing.childrenRect.width
     property bool clickable: false     // whole row acts as a button
     signal activated()
@@ -95,7 +96,7 @@ Item {
             text: row.detail
             font.pixelSize: isMacOS ? 10 : 11
             font.letterSpacing: row.detailTracking
-            color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+            color: row.detailColor
         }
         Row {
             visible: row.warning !== ""

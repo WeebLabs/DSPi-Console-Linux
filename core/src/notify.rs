@@ -82,7 +82,8 @@ pub const NOTIFY_SPDIF_FORMAT: u32 = 1 << 10;
 pub const NOTIFY_NAMES: u32 = 1 << 11;
 /// The pin map generation moved (`NotifyResult.pin_generation`).
 pub const NOTIFY_PIN_MAP: u32 = 1 << 12;
-/// Radio, Bluetooth or now-playing state changed.
+/// The radio's Wi-Fi state changed (RADIO, 0x12): re-read Settings >
+/// Wireless if it is showing.
 pub const NOTIFY_RADIO: u32 = 1 << 13;
 /// The device declared its whole state stale (BULK_INVALIDATED): re-read the
 /// pin map whatever its generation says (a board that rebooted behind a hub
@@ -93,6 +94,12 @@ pub const NOTIFY_PIN_RESYNC: u32 = 1 << 14;
 /// substitutions (`dspi_pin_substitutions`). Not for the synthetic RESYNC
 /// (source 0).
 pub const NOTIFY_PIN_RESTORED: u32 = 1 << 15;
+/// The Bluetooth link or playback state changed (BT_STATE, 0x13): re-read
+/// the Bluetooth status the Inputs page shows.
+pub const NOTIFY_BT_STATE: u32 = 1 << 16;
+/// The Bluetooth now-playing text changed (BT_NOW_PLAYING, 0x14). Only the
+/// device's own display shows it, so nothing in the Console re-reads it.
+pub const NOTIFY_BT_NOW_PLAYING: u32 = 1 << 17;
 
 /// What a batch of notifications changed.
 #[repr(C)]
@@ -308,7 +315,9 @@ impl DspiCore {
                     r.pin_generation = generation;
                     r.flags |= NOTIFY_PIN_MAP;
                 }
-                EVT_RADIO | EVT_BT_STATE | EVT_BT_NOW_PLAYING => r.flags |= NOTIFY_RADIO,
+                EVT_RADIO => r.flags |= NOTIFY_RADIO,
+                EVT_BT_STATE => r.flags |= NOTIFY_BT_STATE,
+                EVT_BT_NOW_PLAYING => r.flags |= NOTIFY_BT_NOW_PLAYING,
                 _ => {}
             }
         }
@@ -490,6 +499,17 @@ mod tests {
         deliver(&c, vec![0x02, EVT_BULK_INVALIDATED, 0, 4, 0, 0, 0, 0]);
         let r = c.process_notifications();
         assert_eq!(r.flags & (NOTIFY_PIN_RESYNC | NOTIFY_PIN_RESTORED), NOTIFY_PIN_RESYNC);
+    }
+
+    #[test]
+    fn radio_events_each_have_their_flag() {
+        let mut c = core();
+        deliver(&c, vec![0x02, EVT_RADIO, 0, 1, 0, 3, 0, 0]);
+        assert_eq!(c.process_notifications().flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING), NOTIFY_RADIO);
+        deliver(&c, vec![0x02, EVT_BT_STATE, 0, 2, 0x03, 1, 0, 0xFF]);
+        assert_eq!(c.process_notifications().flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING), NOTIFY_BT_STATE);
+        deliver(&c, vec![0x02, EVT_BT_NOW_PLAYING, 0, 3, 4, 0, 0, 0]);
+        assert_eq!(c.process_notifications().flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING), NOTIFY_BT_NOW_PLAYING);
     }
 
     #[test]

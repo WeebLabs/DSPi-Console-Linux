@@ -39,6 +39,7 @@
 #include "TextFocusReleaser.h"
 #include "AppUpdater.h"
 #include "LinkController.h"
+#include "WifiController.h"
 #include <QStandardPaths>
 
 static void setPlatformDarkMode()
@@ -417,6 +418,17 @@ int main(int argc, char *argv[])
     // DSPi Link: started after the bridge has opened its USB board, stopped
     // (clients get 4003) before the bridge frees the core
     LinkController link(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation), linkPort);
+    // Wi-Fi devices: after the Link client (its device list merges the
+    // Wi-Fi routes); discovery also runs while the Link side looks for hubs
+    WifiController wifi(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
+    auto followHubSearch = [&link, &wifi]() { wifi.setLookForHubs(link.hubs().value("look_for_hubs").toBool()); };
+    QObject::connect(&link, &LinkController::hubsChanged, &wifi, followHubSearch);
+    followHubSearch();
+    // The Control Surfaces Bluetooth family: offered unless the board says it
+    // has no Bluetooth input (RADIO.PRESENCE / BT_CONFIG)
+    QObject::connect(&bridge, &DSPiBridge::stateChanged, &controlSurfaces, [&bridge, &controlSurfaces]() {
+        controlSurfaces.setBluetoothAvailable(!bridge.connected() || bridge.bluetoothSupported());
+    });
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("bridge", &bridge);
@@ -437,6 +449,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("configFiles", &configFiles);
     engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("dspiLink", &link);
+    engine.rootContext()->setContextProperty("wifi", &wifi);
     engine.rootContext()->setContextProperty("isMacOS", isMacOS);
 #ifdef Q_OS_MACOS
     // The native Console's colours, read by the MacColors singleton
@@ -470,6 +483,7 @@ int main(int argc, char *argv[])
 #endif
 
     const int code = app.exec();
+    wifi.shutdown();
     link.shutdown();
     return code;
 }

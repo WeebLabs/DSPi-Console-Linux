@@ -183,6 +183,18 @@ pub struct DspState {
     pub bitstream_supported: bool,
     pub bitstream: SpdifBitstreamStatus,
 
+    // ── Radio (Wi-Fi / Bluetooth builds) ────────────────────────────
+    /// RADIO.PRESENCE says a radio is fitted (every 1.1.7 build has the
+    /// RADIO page, a plain Pico included). Nothing else on the page is read
+    /// without it.
+    pub radio_present: bool,
+    /// RADIO.BT_CONFIG answered on a board with a radio: Bluetooth is an
+    /// input source (7) (macOS `bluetoothInputSupported`).
+    pub bluetooth_supported: bool,
+    /// The stored Bluetooth sink switch, the Bluetooth source's "block"
+    /// (macOS `bluetoothInputEnabled`).
+    pub bluetooth_enabled: bool,
+
     // ── Subharmonic synthesizer ─────────────────────────────────────
     /// By `SUBHARM_PARAM_*` id; flags, mask and mode as whole numbers.
     pub subharm: [f32; SUBHARM_PARAM_COUNT],
@@ -347,6 +359,9 @@ impl Default for DspState {
             decode_supported: false,
             bitstream_supported: false,
             bitstream: SpdifBitstreamStatus::default(),
+            radio_present: false,
+            bluetooth_supported: false,
+            bluetooth_enabled: false,
             subharm: SUBHARM_DEFAULTS,
             subharm_solo: false,
             tube: TUBE_DEFAULTS,

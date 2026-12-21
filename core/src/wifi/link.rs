@@ -120,12 +120,22 @@ impl UdpLink {
     /// One round trip, waiting at most the resend budget (plus slack). A
     /// request given up on is abandoned, so it is never sent late.
     pub fn round_trip(&self, s: Submit) -> Outcome {
+        self.round_trip_within(s, None)
+    }
+
+    /// A round trip the caller waits on for at most `limit` (the UI thread's
+    /// one second, as the Link transport): past it the request is abandoned
+    /// and answers TIMEOUT, so it is never sent late either.
+    pub fn round_trip_within(&self, s: Submit, limit: Option<Duration>) -> Outcome {
         let disposable = s.delivery == Delivery::Disposable;
         let (tx, rx) = mpsc::sync_channel(1);
         let id = self.submit(s, Box::new(move |o| {
             let _ = tx.send(o);
         }));
-        let bound = if disposable { Duration::from_secs(2) } else { self.budget } + Duration::from_secs(5);
+        let mut bound = if disposable { Duration::from_secs(2) } else { self.budget } + Duration::from_secs(5);
+        if let Some(l) = limit {
+            bound = bound.min(l);
+        }
         match rx.recv_timeout(bound) {
             Ok(o) => o,
             Err(RecvTimeoutError::Timeout) => {

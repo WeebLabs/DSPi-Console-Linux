@@ -104,6 +104,9 @@ impl DspiCore {
         s.decode_supported = false;
         s.bitstream_supported = false;
         s.bitstream = SpdifBitstreamStatus::default();
+        s.radio_present = false;
+        s.bluetooth_supported = false;
+        s.bluetooth_enabled = false;
         let mut protocol = self.device_manager.protocol();
         if protocol == ProtocolState::Unknown {
             if let Some(t) = self.device_manager.transport() {
@@ -187,6 +190,8 @@ impl DspiCore {
         let _ = self.fetch_dac_mute();
         let _ = self.fetch_ctrl_ifaces();
         let _ = self.fetch_output_latency();
+        // Before the names: Bluetooth's slot is read only on a radio build
+        self.fetch_bluetooth_config();
         let _ = self.fetch_source_names();
         let _ = self.fetch_device_name();
         let _ = self.fetch_decode_config();
@@ -552,9 +557,46 @@ impl DspiCore {
 
     /// 0 = USB, 1 = S/PDIF, 2 = I2S, ... (firmware InputSource).
     pub fn set_input_source(&mut self, source: u8) -> Result<()> {
-        self.send(&vc::INPUT::SOURCE, 0, &[source])?;
-        self.state.input_source = source;
-        Ok(())
+        if source != INPUT_SOURCE_BLUETOOTH {
+            self.send(&vc::INPUT::SOURCE, 0, &[source])?;
+            self.state.input_source = source;
+            return Ok(());
+        }
+        // Bluetooth is a checked SET (macOS Commands.setInputSource): the
+        // device refuses it with VC_ERR_STATE while the Bluetooth input is
+        // off (another console or a reset switched it off since the picker
+        // offered it), and the switch is read again.
+        let status = self.dev()?.set(&vc::INPUT::SOURCE, 0, &[source], true);
+        match status {
+            VcStatus::Ok => {
+                self.state.input_source = source;
+                Ok(())
+            }
+            VcStatus::VcState => {
+                self.fetch_bluetooth_config();
+                Err(DeviceError::from(status))
+            }
+            s => Err(DeviceError::from(s)),
+        }
+    }
+
+    /// RADIO.PRESENCE, then RADIO.BT_CONFIG on a board with a radio (macOS
+    /// `fetchBluetoothInputConfig`, gated on presence as on Windows: every
+    /// 1.1.7 build carries the RADIO page, so a plain Pico on a radio build
+    /// must not offer Bluetooth). Nothing else on the page is read without a
+    /// radio.
+    pub fn fetch_bluetooth_config(&mut self) {
+        let Ok(dev) = self.dev() else { return };
+        let present = crate::wifi::radio::radio_present(&dev);
+        let raw = if present && dev.implements(&vc::RADIO::BT_CONFIG) != Some(false) {
+            dev.get_len(&vc::RADIO::BT_CONFIG, 0, 4).ok().and_then(|d| d.first().copied())
+        } else {
+            None
+        };
+        let s = &mut self.state;
+        s.radio_present = present;
+        s.bluetooth_supported = raw.is_some();
+        s.bluetooth_enabled = raw.unwrap_or(0) & 0x01 != 0;
     }
 
     pub fn set_psybass_enabled(&mut self, enabled: bool) -> Result<()> {
@@ -991,6 +1033,8 @@ impl DspiCore {
     /// The sources that can carry a name: 0..=6, plus Bluetooth (7) on a
     /// build with the radio.
     fn named_sources(&self) -> Result<Vec<u8>> {
+        // Bluetooth's slot exists only on radio builds; a build without it
+        // skips the read (macOS fetchInputSourceNames)
         let bluetooth = self.dev()?.implements(&vc::RADIO::BT_CONFIG) != Some(false);
         let mut v: Vec<u8> = (0..INPUT_SOURCE_BLUETOOTH).collect();
         if bluetooth {
@@ -1523,8 +1567,9 @@ impl DspiCore {
             INPUT_SOURCE_ADAT => {
                 s.platform_id == 1 && s.input_enable_mask & INPUT_ENABLE_ADAT != 0 && s.adat_input_pin != 0xFF
             }
-            // Bluetooth needs a radio build; this console has no radio support.
-            INPUT_SOURCE_BLUETOOTH => false,
+            // A radio build with the Bluetooth sink switched on (macOS
+            // inputSourceSelectable).
+            INPUT_SOURCE_BLUETOOTH => s.bluetooth_supported && s.bluetooth_enabled,
             _ => match spdif_index(source) {
                 Some(i) => s.input_enable_mask & INPUT_ENABLE_SPDIF != 0 && i < s.spdif_rx_count.clamp(1, 4),
                 None => false,
@@ -1919,6 +1964,40 @@ mod tests {
         let mut c = DspiCore::new();
         c.device_manager.attach_for_test(t.clone());
         (c, t)
+    }
+
+    /// A board without a radio is asked RADIO.PRESENCE and nothing else on
+    /// the RADIO page; with one, BT_CONFIG decides the Bluetooth input.
+    #[test]
+    fn bluetooth_follows_the_radio() {
+        use crate::transport::Dir;
+        for (fitted, bt) in [(false, 0x07u8), (true, 0x00), (true, 0x07)] {
+            let (mut c, t) = mock_core(move |r| {
+                if r.dir == Dir::Set {
+                    return Ok(vec![]);
+                }
+                if r.id() == vc::RADIO::PRESENCE.id {
+                    return Ok(vec![if fitted { 0 } else { 1 }, 1, 0, 0, 0, 0, 0, 0]);
+                }
+                if r.id() == vc::RADIO::BT_CONFIG.id {
+                    return Ok(vec![bt, 0, bt, 0]);
+                }
+                Ok(vec![0; r.w_length as usize])
+            });
+            c.fetch_bluetooth_config();
+            let radio: Vec<u16> = t.requests().iter().map(|r| r.id()).filter(|id| id >> 8 == vc::RADIO::PRESENCE.id >> 8).collect();
+            assert_eq!(c.state.radio_present, fitted);
+            if fitted {
+                assert_eq!(radio, vec![vc::RADIO::PRESENCE.id, vc::RADIO::BT_CONFIG.id]);
+                assert!(c.state.bluetooth_supported);
+                assert_eq!(c.state.bluetooth_enabled, bt & 1 != 0);
+                assert_eq!(c.input_source_selectable(INPUT_SOURCE_BLUETOOTH), bt & 1 != 0);
+            } else {
+                assert_eq!(radio, vec![vc::RADIO::PRESENCE.id]);
+                assert!(!c.state.bluetooth_supported && !c.state.bluetooth_enabled);
+                assert!(!c.input_source_selectable(INPUT_SOURCE_BLUETOOTH));
+            }
+        }
     }
 
     #[test]

@@ -189,7 +189,7 @@ fn write_json(v: Option<Value>, out_buf: *mut c_char, buf_len: u32) -> u32 {
 /// (null: `$XDG_CONFIG_HOME/DSPi/DSPi Console`). Discovery stays off until
 /// `dspi_wifi_set_discovery`. False if already set up.
 #[no_mangle]
-pub extern "C" fn dspi_wifi_init(core: *mut FfiCore, data_dir: *const c_char, callback: Option<DspiWifiEventCallback>, user_data: *mut c_void) -> bool {
+pub extern "C" fn dspi_wifi_init(core: *mut FfiCore, data_dir: *const c_char, callback: Option<extern "C" fn(events: u32, user_data: *mut c_void)>, user_data: *mut c_void) -> bool {
     if core.is_null() || find(core).is_some() {
         return false;
     }
@@ -197,7 +197,10 @@ pub extern "C" fn dspi_wifi_init(core: *mut FfiCore, data_dir: *const c_char, ca
         return false;
     };
     let tokens: Arc<dyn TokenBackend> = Arc::new(CachedTokens::new(default_tokens(&dir)));
-    init_with(core, RecordStore::in_dir(&dir), tokens, ControllerTuning::default(), callback, user_data)
+    // Called on the UI thread: a command it sends over Wi-Fi then never
+    // waits more than a second (as dspi_link_remote_init).
+    let tuning = ControllerTuning { ui_thread: Some(std::thread::current().id()), ..ControllerTuning::default() };
+    init_with(core, RecordStore::in_dir(&dir), tokens, tuning, callback, user_data)
 }
 
 pub(crate) fn init_with(
@@ -205,7 +208,7 @@ pub(crate) fn init_with(
     records: RecordStore,
     tokens: Arc<dyn TokenBackend>,
     tuning: ControllerTuning,
-    callback: Option<DspiWifiEventCallback>,
+    callback: Option<extern "C" fn(events: u32, user_data: *mut c_void)>,
     user_data: *mut c_void,
 ) -> bool {
     let host = Arc::new(Host { core: core as usize, callback: Mutex::new(callback.map(|f| (f, UserData(user_data)))), slot: Mutex::new(None) });
@@ -243,7 +246,7 @@ pub extern "C" fn dspi_wifi_shutdown(core: *mut FfiCore) {
 
 /// Replace the event callback (null: none).
 #[no_mangle]
-pub extern "C" fn dspi_wifi_set_event_callback(core: *mut FfiCore, callback: Option<DspiWifiEventCallback>, user_data: *mut c_void) {
+pub extern "C" fn dspi_wifi_set_event_callback(core: *mut FfiCore, callback: Option<extern "C" fn(events: u32, user_data: *mut c_void)>, user_data: *mut c_void) {
     if let Some((_, host, _)) = find(core) {
         *host.callback.lock().unwrap() = callback.map(|f| (f, UserData(user_data)));
     }
@@ -268,6 +271,13 @@ pub extern "C" fn dspi_wifi_set_discovery(core: *mut FfiCore, flags: u32) {
 #[no_mangle]
 pub extern "C" fn dspi_wifi_devices_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
     write_json(find(core).map(|(c, _, _)| c.routes_json()), out_buf, buf_len)
+}
+
+/// How many Wi-Fi devices this computer keeps a record of (adopted here, or
+/// remembered): discovery runs while there is one (macOS).
+#[no_mangle]
+pub extern "C" fn dspi_wifi_record_count(core: *mut FfiCore) -> u32 {
+    find(core).map(|(c, _, _)| c.records().all().map(|r| r.len() as u32).unwrap_or(0)).unwrap_or(0)
 }
 
 /// Every device discovery has seen, adopted or not (Settings > Wireless):
@@ -346,7 +356,7 @@ pub extern "C" fn dspi_radio_strings_json(out_buf: *mut c_char, buf_len: u32) ->
     write_json(Some(json!({"wireless": radio::copy_json(), "bluetooth": bluetooth::copy_json()})), out_buf, buf_len)
 }
 
-// ── RADIO over USB ──
+// ── RADIO: reads over USB or Wi-Fi, changes over USB only ──
 
 /// The USB board the core has open (never a Wi-Fi or hub one).
 fn usb_device(core: *mut FfiCore) -> Option<Device> {
@@ -359,10 +369,29 @@ fn usb_device(core: *mut FfiCore) -> Option<Device> {
     })
 }
 
-/// Whether the open USB board has a radio (RADIO.PRESENCE).
+/// The board the core is on over USB or over Wi-Fi (never one reached
+/// through a hub), for reads: the Wireless page and the Bluetooth section
+/// show over Wi-Fi too, read-only (macOS).
+fn readable_device(core: *mut FfiCore) -> Option<Device> {
+    usb_device(core).or_else(|| {
+        let (_, host, _) = find(core)?;
+        let ours = host.slot.lock().unwrap().clone()?;
+        with_core(core, |c| {
+            let dm = &c.device_manager;
+            if dm.transport().is_some_and(|a| same(&a, &ours)) {
+                dm.device()
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Whether the board the core is on (over USB or Wi-Fi) has a radio
+/// (RADIO.PRESENCE); UNKNOWN for none or one reached through a hub.
 #[no_mangle]
 pub extern "C" fn dspi_radio_presence(core: *mut FfiCore) -> i32 {
-    match usb_device(core) {
+    match readable_device(core) {
         Some(d) if d.implements(&crate::registry::vc::RADIO::PRESENCE) == Some(false) => DSPI_RADIO_ABSENT,
         Some(d) => {
             if radio::radio_present(&d) {
@@ -377,12 +406,12 @@ pub extern "C" fn dspi_radio_presence(core: *mut FfiCore) -> i32 {
 
 fn with_radio<R>(core: *mut FfiCore, f: impl FnOnce(&Radio) -> R) -> Option<R> {
     let (c, _, _) = find(core)?;
-    let dev = usb_device(core)?;
+    let dev = readable_device(core)?;
     let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), timing: Timing::default() };
     Some(f(&r))
 }
 
-/// The Wireless page's state over USB: `{ok: true, snapshot: {...}}` or
+/// The Wireless page's state (read over USB or Wi-Fi): `{ok: true, snapshot: {...}}` or
 /// `{ok: false, error: {...}}`. A few GETs; call off the GUI thread if it
 /// must never wait.
 #[no_mangle]
@@ -394,7 +423,7 @@ pub extern "C" fn dspi_radio_snapshot_json(core: *mut FfiCore, out_buf: *mut c_c
     write_json(v, out_buf, buf_len)
 }
 
-/// Bluetooth over USB: `{ok, config: {sink, discoverable, connectable,
+/// Bluetooth (read over USB or Wi-Fi): `{ok, config: {sink, discoverable, connectable,
 /// auto_switch, raw}, live: {...}}`.
 #[no_mangle]
 pub extern "C" fn dspi_radio_bt_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {

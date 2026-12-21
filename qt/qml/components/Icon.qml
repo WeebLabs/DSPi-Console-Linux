@@ -108,7 +108,15 @@ Item {
         "bridge": '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18.5" r="2"/><circle cx="19" cy="18.5" r="2"/><path d="M11 6.8l-5 9.9" stroke-dasharray="1.6 2.4"/><path d="M13 6.8l5 9.9" stroke-dasharray="1.6 2.4"/><path d="M7.2 18.5h9.6" stroke-dasharray="1.6 2.4"/>',
         "people": '<circle cx="9" cy="8.5" r="3.2"/><path d="M3 19.5a6 6 0 0 1 12 0"/><circle cx="16.5" cy="9" r="2.6"/><path d="M16.5 14a5 5 0 0 1 4.8 5.5"/>',
         "person": '<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="10" r="3.2"/><path d="M6.4 18.6a7 7 0 0 1 11.2 0"/>',
-        "arrow-down-circle": '<circle cx="12" cy="12" r="9"/><line x1="12" y1="7.5" x2="12" y2="16"/><polyline points="8.2,12.5 12,16.3 15.8,12.5"/>'
+        "arrow-down-circle": '<circle cx="12" cy="12" r="9"/><line x1="12" y1="7.5" x2="12" y2="16"/><polyline points="8.2,12.5 12,16.3 15.8,12.5"/>',
+        "wifi": '<path d="M2.5 9.2a13.5 13.5 0 0 1 19 0"/><path d="M5.6 12.6a9 9 0 0 1 12.8 0"/><path d="M8.7 16a4.6 4.6 0 0 1 6.6 0"/><circle cx="12" cy="19.2" r="1.1" fill="COLOR" stroke="none"/>',
+        "wifi-slash": '<path d="M2.5 9.2a13.5 13.5 0 0 1 19 0"/><path d="M5.6 12.6a9 9 0 0 1 12.8 0"/><path d="M8.7 16a4.6 4.6 0 0 1 6.6 0"/><circle cx="12" cy="19.2" r="1.1" fill="COLOR" stroke="none"/><line x1="4" y1="3.5" x2="20" y2="21"/>',
+        "wifi-exclamation": '<path d="M2.5 9.2a13.5 13.5 0 0 1 16.5-2"/><path d="M5.6 12.6a9 9 0 0 1 10.2-1.8"/><path d="M8.7 16a4.6 4.6 0 0 1 5.2-1"/><circle cx="11.3" cy="19.2" r="1.1" fill="COLOR" stroke="none"/><line x1="20" y1="10.5" x2="20" y2="16"/><circle cx="20" cy="19.2" r="0.6" fill="COLOR"/>',
+        "bluetooth": '<polyline points="6.5,7.5 17,16.5 12,21 12,3 17,7.5 6.5,16.5"/>',
+        "radiowaves": '<circle cx="12" cy="12" r="1.4" fill="COLOR" stroke="none"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8"/><path d="M15.4 8.6a4.8 4.8 0 0 1 0 6.8"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/>',
+        "swap": '<polyline points="16,3.5 20,7.5 16,11.5"/><line x1="4" y1="7.5" x2="20" y2="7.5"/><polyline points="8,12.5 4,16.5 8,20.5"/><line x1="20" y1="16.5" x2="4" y2="16.5"/>',
+        "person-alert": '<circle cx="11" cy="12" r="8.5"/><circle cx="11" cy="10" r="2.8"/><path d="M6 17.6a6.2 6.2 0 0 1 10 0"/><line x1="21" y1="2.5" x2="21" y2="7"/><circle cx="21" cy="9.8" r="0.6" fill="COLOR"/>',
+        "cable": '<path d="M7 21v-5"/><rect x="4" y="9" width="6" height="7" rx="1.2"/><path d="M5.6 9V5.5M8.4 9V5.5"/><path d="M17 3v5"/><rect x="14" y="8" width="6" height="7" rx="1.2"/><path d="M15.6 15v3.5M18.4 15v3.5"/>'
     })
 
     function svgColor(c) {

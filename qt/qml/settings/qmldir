@@ -12,3 +12,8 @@ SettingsContext 1.0 SettingsContext.qml
 SettingsPinRow 1.0 SettingsPinRow.qml
 SettingsSegmentedRow 1.0 SettingsSegmentedRow.qml
 SettingsStatusLine 1.0 SettingsStatusLine.qml
+WiredOnlyCaption 1.0 WiredOnlyCaption.qml
+RadioPill 1.0 RadioPill.qml
+WiFiJoinSheet 1.0 WiFiJoinSheet.qml
+BluetoothInputSection 1.0 BluetoothInputSection.qml
+HelpButton 1.0 HelpButton.qml

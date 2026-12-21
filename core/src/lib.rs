@@ -59,6 +59,10 @@ pub struct DspiCore {
     pub(crate) baseline: Option<Box<DspState>>,
     /// The board's pin map, per connection
     pub(crate) pin_map: pinmap::PinMapStore,
+    /// Moves on whenever `state` is reset for another device or route, so
+    /// the GUI can tell a new connection (read everything) from the same one
+    /// continuing on another link (a Wi-Fi failover keeps the state).
+    pub(crate) state_epoch: u64,
     hotplug_callback: Option<(DeviceEventCallback, *mut c_void)>,
 }
 
@@ -74,6 +78,7 @@ impl DspiCore {
             cs: cs::CsState::default(),
             baseline: None,
             pin_map: pinmap::PinMapStore::default(),
+            state_epoch: 0,
             hotplug_callback: None,
         }
     }
@@ -298,9 +303,19 @@ pub extern "C" fn dspi_select_device(core: *mut FfiCore, serial: *const c_char) 
             c.cs = cs::CsState::default();
             c.baseline = None;
             c.pin_map.reset();
+            c.state_epoch += 1;
         }
         ok
     })
+}
+
+/// Moves on each time the core forgets its device state (a device or route
+/// picked), never when one connection continues on another link (USB to
+/// Wi-Fi failover, back on USB): those keep the state and re-read it through
+/// a BULK_INVALIDATED.
+#[no_mangle]
+pub extern "C" fn dspi_state_epoch(core: *const FfiCore) -> u64 {
+    with_core_const(core, |c| c.state_epoch)
 }
 
 #[no_mangle]
@@ -550,7 +565,9 @@ pub extern "C" fn dspi_set_leveller_masks(core: *mut FfiCore, detector: u8, appl
     with_core(core, |c| c.set_leveller_masks(detector, apply).is_ok())
 }
 
-/// Select the audio input source (firmware InputSource enum).
+/// Select the audio input source (firmware InputSource enum). Bluetooth (7)
+/// is a checked write: false when the device refused it (its input is off;
+/// `bluetooth_enabled` is read again).
 #[no_mangle]
 pub extern "C" fn dspi_set_input_source(core: *mut FfiCore, source: u8) -> bool {
     with_core(core, |c| c.set_input_source(source).is_ok())
@@ -1137,6 +1154,17 @@ pub extern "C" fn dspi_set_i2s_input_enable(core: *mut FfiCore, enabled: bool) -
 
 /// Whether the device would accept `source` as the input source now: its
 /// input block is on (and, for S/PDIF, within the count; ADAT needs a pin).
+/// Read RADIO.PRESENCE and, on a board with a radio, RADIO.BT_CONFIG into
+/// `radio_present`, `bluetooth_supported` and `bluetooth_enabled` (after the
+/// Bluetooth switches were written, or a Bluetooth source was refused).
+#[no_mangle]
+pub extern "C" fn dspi_fetch_bluetooth_config(core: *mut FfiCore) -> bool {
+    with_core(core, |c| {
+        c.fetch_bluetooth_config();
+        c.state.bluetooth_supported
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn dspi_input_source_selectable(core: *mut FfiCore, source: u8) -> bool {
     with_core(core, |c| c.input_source_selectable(source))

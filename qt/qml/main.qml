@@ -623,14 +623,89 @@ ApplicationWindow {
     // Transient notice at the top right of the content (macOS shows it beside
     // the connection status over the graph): a refused write for 5 s, other
     // outcomes for 8 s. Hover shows the detail; clicks pass to the titlebar.
+    // The Wi-Fi link's standing problems outrank the short notices: being
+    // shut out (with Take Control), an access problem, a lost link. They stay
+    // until the user acts (macOS ConnectionStatusIndicator).
+    Item {
+        id: wifiLine
+        z: 902
+        readonly property var st: wifi.status
+        readonly property bool ownWifi: st.link === "wifi"
+        readonly property var conflict: st.conflict || null
+        readonly property string text: conflict ? (st.access_message || "")
+                                     : ownWifi && (st.access_message || "") !== "" ? st.access_message
+                                     : ownWifi && st.liveness === "offline" ? (wifi.strings.wifi_lost || "") : ""
+        readonly property bool active: text !== ""
+        readonly property color tint: isMacOS ? MacColors.orange : "#ff9f0a"
+        visible: opacity > 0
+        opacity: active ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.InOutQuad } }
+        anchors.right: parent.right
+        anchors.rightMargin: isMacOS ? 16 : 104
+        y: Math.round((root.titlebarHeight - height) / 2)
+        width: wifiRow.width
+        height: Math.max(wifiRow.height, 1)
+        Row {
+            id: wifiRow
+            spacing: 8
+            Row {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 5
+                Icon {
+                    anchors.verticalCenter: parent.verticalCenter
+                    name: wifiLine.conflict ? "person-alert" : "warning"
+                    size: 12
+                    color: wifiLine.tint
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    readonly property real room: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24
+                                                           - (takeButton.visible ? takeButton.width + 8 : 0) - 17)
+                    width: Math.min(implicitWidth, Math.min(wifiLine.conflict ? 400 : 300, room))
+                    text: wifiLine.text
+                    font.pixelSize: 11
+                    color: wifiLine.tint
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+            }
+            // Take Control: only from here, after the unsaved prompts
+            AppButton {
+                id: takeButton
+                visible: !!wifiLine.conflict
+                anchors.verticalCenter: parent.verticalCenter
+                height: 22
+                text: "Take Control"
+                onClicked: root.takeWifiControl((wifiLine.conflict && wifiLine.conflict.serial) || wifiLine.st.serial || bridge.selectedSerial)
+                HoverHandler { id: takeHover }
+                ToolTip.visible: takeHover.hovered
+                ToolTip.delay: 400
+                ToolTip.text: wifiLine.conflict ? (wifiLine.conflict.take_control_help || "") : ""
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.NoButton
+            z: -1
+            id: wifiLineHover
+        }
+        ToolTip.visible: wifiLineHover.containsMouse && wifiLine.active && !takeHover.hovered
+        ToolTip.delay: 400
+        ToolTip.text: wifiLine.text
+    }
+
     Item {
         id: notice
         z: 901
         property string shownText: ""
         property string shownDetail: ""
-        readonly property bool active: bridge.noticeText !== ""
+        readonly property bool active: bridge.noticeText !== "" && !wifiLine.active
         readonly property real maxWidth: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24)
-        readonly property color tint: isMacOS ? MacColors.orange : "#ff9f0a"
+        // A link change is informational (secondary, swap arrows); the rest warn
+        readonly property bool info: bridge.noticeIcon === "swap"
+        readonly property color tint: info ? (isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)) : isMacOS ? MacColors.orange : "#ff9f0a"
         Connections {
             target: bridge
             function onNoticeChanged() {
@@ -954,7 +1029,7 @@ ApplicationWindow {
     function switchDevice(serial, routeId) {
         routeId = routeId || ""
         var sameBoard = serial === bridge.selectedSerial
-        var currentRoute = bridge.isRemote ? (dspiLink.selection.hub_id || "") : "local"
+        var currentRoute = bridge.isRemote ? (dspiLink.selection.hub_id || "") : bridge.onWifi ? "wifi" : "local"
         if (sameBoard && routeId !== "" && routeId !== currentRoute) { openRoute(serial, routeId); return }
         if (sameBoard && bridge.connected) return
         if (sameBoard) { openRoute(serial, routeId); return }
@@ -965,6 +1040,21 @@ ApplicationWindow {
             return
         }
         withUnsaved(function (choice) { root.openRoute(serial, routeId) })
+    }
+    // Take Control of a Wi-Fi device another Console holds: the board is
+    // read again from the device afterwards, so the staged Settings edits and
+    // an unsaved preset are asked about first (Windows bug 8). Never automatic.
+    function takeWifiControl(serial) {
+        if (serial === "") return
+        var go = function () { wifi.takeControl(serial) }
+        if (bridge.connected && settingsWindow.hasPendingChanges) {
+            settingsDiscard.serial = serial
+            settingsDiscard.routeId = "wifi"
+            settingsDiscard.then = go
+            settingsDiscard.open()
+            return
+        }
+        withUnsaved(function (choice) { go() })
     }
     // Through DSPi Link when it is up (it also knows the boards on other
     // hubs), else straight to the USB board
@@ -983,15 +1073,20 @@ ApplicationWindow {
         id: settingsDiscard
         property string serial: ""
         property string routeId: ""
+        // What follows instead of opening the route (Take Control)
+        property var then: null
         icon: "warning"
         iconTint: "#ff9f0a"
         title: "Unsaved Settings Changes"
         message: "Settings has pending changes for the current device that have not been saved. Switching devices will discard them."
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "switch", text: "Discard and Switch", role: "destructive" }]
-        onChosen: if (key === "switch") {
+        onChosen: {
+            var go = then
+            then = null
+            if (key !== "switch") return
             settingsWindow.discardPending()
             var s = serial, r = routeId
-            root.withUnsaved(function (choice) { root.openRoute(s, r) })
+            root.withUnsaved(function (choice) { if (go) go(); else root.openRoute(s, r) })
         }
     }
     AppDialog {
