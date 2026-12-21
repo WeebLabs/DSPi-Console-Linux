@@ -1,6 +1,8 @@
 //! Opt-in tests against a real DSPi on the USB bus (after the macOS
 //! Console's live sweep tests). They change the board's settings and leave it
-//! with them; they never touch the preset slots other than the last one.
+//! with them; they never touch the preset slots other than the last one,
+//! except `hw_device_backup_restore_round_trip` (DSPI_HW_BACKUP=restore),
+//! which rewrites every slot from a backup it takes first.
 //!
 //! ```text
 //! cargo test --release hwtest -- --ignored --test-threads=1 --nocapture
@@ -1337,4 +1339,86 @@ fn hw_bulk_round_trip_new_sections() {
     let diff: Vec<usize> = (0..BULK_PARAMS_SIZE).filter(|&i| back.bulk_raw[i] != original.bulk_raw[i]).collect();
     eprintln!("bytes differing after the round trip: {diff:?}");
     assert!(diff.is_empty(), "bulk image not byte-identical at {diff:?}");
+}
+
+// ── Device backup (.dspibackup) ─────────────────────────────────────
+
+/// A backup of the board, as the File menu's Export > Device Backup makes
+/// it: every stored preset is loaded in turn, then the board is put back on
+/// the preset it was on, with any unsaved changes. Written to
+/// `target/hw-device-backup.dspibackup`. Only with DSPI_HW_BACKUP=1 (or
+/// `restore`): the sound changes while it runs.
+#[test]
+#[ignore]
+fn hw_device_backup() {
+    use crate::backup::{capture, document, Cancel, CaptureInput, Progress};
+    if !matches!(std::env::var("DSPI_HW_BACKUP").as_deref(), Ok("1") | Ok("restore")) {
+        eprintln!("skipped: set DSPI_HW_BACKUP=1");
+        return;
+    }
+    let core = paged();
+    let before_slot = core.state.active_preset_slot;
+    let before = core.state.clone();
+    let c = std::sync::Mutex::new(core);
+    let started = Instant::now();
+    let doc = capture(&c, &CaptureInput { app_version: "hwtest".into(), links: 0 }, &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("backup failed: {}", e.message));
+    eprintln!("backup took {:.1} s", started.elapsed().as_secs_f64());
+    let text = document::serialize(&doc);
+    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/hw-device-backup.dspibackup"), &text).unwrap();
+    eprintln!(
+        "{} presets, live section {}, warnings {:?}, CS {}, interfaces {}, wireless {}",
+        doc.presets.as_ref().map_or(0, Vec::len),
+        doc.live.is_some(),
+        doc.meta.warnings,
+        doc.control_surfaces.is_some(),
+        doc.control_interfaces.is_some(),
+        doc.wireless.is_some()
+    );
+    assert_eq!(document::deserialize(&text).unwrap(), doc);
+    // Back on the same preset, with the same live state.
+    let mut core = c.into_inner().unwrap();
+    let after = reread(&mut core);
+    assert_eq!(core.get_preset_active().unwrap(), before_slot);
+    assert!(close(after.master_volume_db, before.master_volume_db, 0.06));
+    let differ: Vec<usize> =
+        (0..BULK_PARAMS_SIZE).filter(|&i| after.bulk_raw[i] != before.bulk_raw[i]).collect();
+    eprintln!("bulk bytes differing after the backup: {differ:?}");
+}
+
+/// Back up, restore that backup onto the same board, back up again: the two
+/// files must hold the same (apart from their times). This rewrites every
+/// stored preset (from the backup just taken, written first to
+/// `target/hw-device-backup-before-restore.dspibackup`). Only with
+/// DSPI_HW_BACKUP=restore.
+#[test]
+#[ignore]
+fn hw_device_backup_restore_round_trip() {
+    use crate::backup::tests_engine::{differences, without_times};
+    use crate::backup::{capture, document, restore, Cancel, CaptureInput, Progress, RestoreOptions};
+    if std::env::var("DSPI_HW_BACKUP").as_deref() != Ok("restore") {
+        eprintln!("skipped: set DSPI_HW_BACKUP=restore (rewrites every stored preset from a fresh backup)");
+        return;
+    }
+    let c = std::sync::Mutex::new(paged());
+    let input = CaptureInput { app_version: "hwtest".into(), links: 0 };
+    let first = capture(&c, &input, &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("backup failed: {}", e.message));
+    std::fs::write(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../target/hw-device-backup-before-restore.dspibackup"),
+        document::serialize(&first),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let report = restore(&c, &first, RestoreOptions::default(), &Cancel::default(), &Progress::default());
+    eprintln!("restore took {:.1} s: {:#}", started.elapsed().as_secs_f64(), report.to_json());
+    assert!(report.completed, "{:?}", report.abort_reason);
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+
+    let second = capture(&c, &input, &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("second backup failed: {}", e.message));
+    let mut out = Vec::new();
+    differences(&without_times(&first), &without_times(&second), "", &mut out);
+    assert!(out.is_empty(), "the backups differ:\n{}", out.join("\n"));
 }

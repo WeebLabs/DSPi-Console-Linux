@@ -345,6 +345,11 @@ pub fn provenance(v: &Value) -> (String, String, String, String) {
 
 pub const IMPORT_VOLUMES: u32 = 1;
 pub const IMPORT_HARDWARE: u32 = 2;
+/// With `IMPORT_HARDWARE`: only the hardware part (pins, input source,
+/// limiters, decode); the audio bulk write is left out and the live audio
+/// settings stay as they are (the Windows Console's IO-only apply, used by
+/// the device backup).
+pub const IMPORT_IO_ONLY: u32 = 4;
 
 /// What an import did, as lines for the user, and the input-pair links to
 /// restore (app state, not the device's).
@@ -354,6 +359,10 @@ pub struct ImportReport {
     pub links: Option<u8>,
     /// Hardware I/O was written outside a preset (save it as the output config).
     pub hardware_written: bool,
+    /// The document's channels this device lacks, by name.
+    pub missing: Vec<String>,
+    /// What was left out or refused, one line each (as in `lines`).
+    pub skipped: Vec<String>,
 }
 
 impl DspiCore {
@@ -600,21 +609,24 @@ impl DspiCore {
 
         // The audio in one bulk write; the I/O, source, limiters and decode in
         // it are the device's own (cloned from `old`), so it changes none of them
-        self.state = ns;
-        if let Err(e) = self.apply_all_params() {
-            self.state = old;
-            return Err(e);
-        }
-        // The device applies the bulk from its main loop and answers
-        // BULK_LOCKED until then: re-read once it has, so the pin steps start
-        // from what the device holds
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while self.refresh_params().is_err() {
-            if std::time::Instant::now() >= deadline {
-                skip(&mut skipped, "Hardware IO, input source, limiters and decode settings (the device did not finish applying the audio settings in time)".into());
-                return Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, false));
+        let io_only = hardware && options & IMPORT_IO_ONLY != 0;
+        if !io_only {
+            self.state = ns;
+            if let Err(e) = self.apply_all_params() {
+                self.state = old;
+                return Err(e);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // The device applies the bulk from its main loop and answers
+            // BULK_LOCKED until then: re-read once it has, so the pin steps start
+            // from what the device holds
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self.refresh_params().is_err() {
+                if std::time::Instant::now() >= deadline {
+                    skip(&mut skipped, "Hardware IO, input source, limiters and decode settings (the device did not finish applying the audio settings in time)".into());
+                    return Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, false));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
 
         let multi_spdif = self.state.spdif_rx_count > 1;
@@ -803,7 +815,7 @@ impl DspiCore {
         }
         let clean = missing.is_empty() && skipped.is_empty();
         lines.push("These changes are live but not yet stored on the device. Save them to a preset slot to keep them.".into());
-        ImportReport { lines, clean, links, hardware_written }
+        ImportReport { lines, clean, links, hardware_written, missing, skipped }
     }
 }
 

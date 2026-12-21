@@ -9,6 +9,10 @@
 
 #![allow(private_interfaces)] // FfiCore is intentionally opaque via raw pointers
 
+// The C ABI is `backup_ffi`; keep the internals out of the header.
+/// cbindgen:ignore
+pub mod backup;
+pub mod backup_ffi;
 pub mod bandwriter;
 pub mod pinio;
 pub mod pinmap;
