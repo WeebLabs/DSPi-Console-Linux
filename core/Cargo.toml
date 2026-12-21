@@ -31,3 +31,5 @@ mdns-sd = { version = "0.23", default-features = false, features = ["logging"] }
 [build-dependencies]
 cbindgen = "0.27"
 serde_json = "1"
+# The firmware's ctrl_wire.c, compiled for the Wi-Fi fake device (tests only).
+cc = "1.2"

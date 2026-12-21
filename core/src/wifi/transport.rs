@@ -1,0 +1,746 @@
+//! A Wi-Fi device as a [`Transport`] (macOS `WiFiDeviceLink.swift`, Windows
+//! `WifiDeviceLink.cs`): the UDP link plus what the command layer expects of
+//! any connection.
+//!
+//! - **Identity**: PROTOCOL_INFO (magic and major), SERIAL (must be the
+//!   device asked for), PLATFORM, DEVICE_NAME.
+//! - **Capabilities** from SYS.PAGE_COMMANDS, read once per connection.
+//! - **Local refusal**: a command the device would refuse from the network
+//!   answers VC_BLOCKED without a datagram.
+//! - **Writes queue** (`exec_queued`): the caller never waits out the
+//!   ~2.25 s resend budget of a lost write.
+//! - **Display reads** are disposable and answered from telemetry while a
+//!   subscription is live.
+//! - **Bulk** goes as STORE.ALL_PARAMS_CHUNK pieces of 512 bytes.
+//! - **Keepalive** every 3 s keeps control (the device lets the holder lapse
+//!   after 10 s) and notifications coming.
+//! - Notifications are delivered with the origin of our own writes (UDP 10,
+//!   BULK_SET 2) so the echo of an edit is dropped.
+//! - Each connection is a new generation, unless it continues a USB one
+//!   (failover) and adopts that generation.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::clock::{Clock, SystemClock};
+use super::engine::{Answer, Delivery, Identity, LinkEvent, Submit, Tuning};
+use super::link::{LinkSnapshot, Listener, UdpLink};
+use super::telemetry::{Step, Telemetry};
+use super::wire::{self, AccessProblem, Liveness, PacketType};
+use crate::protocol::parse_platform;
+use crate::registry::vc;
+use crate::transport::{
+    attributed_origin, next_generation, CmdRequest, CommandSet, Dir, NotificationSink, ProtocolState, SessionId, Transport,
+    TransportCaps, VcStatus, PARAM_SRC_BULK_SET, PARAM_SRC_UDP, PROTOCOL_MAGIC, USB_SESSION,
+};
+use crate::types::PlatformInfo;
+
+/// Our own writes over Wi-Fi, for echo suppression.
+pub(crate) const OWN_SOURCES: [u8; 2] = [PARAM_SRC_UDP, PARAM_SRC_BULK_SET];
+
+/// What the transport tells its owner (on the link's event queue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WifiEvent {
+    Liveness(Liveness),
+    Access(Option<AccessProblem>),
+}
+
+pub type EventSink = Arc<dyn Fn(&str, WifiEvent) + Send + Sync>;
+
+/// How to reach a device.
+#[derive(Clone)]
+pub struct ConnectOptions {
+    pub host: String,
+    pub port: u16,
+    /// The serial the device must report; None accepts any.
+    pub serial: Option<String>,
+    /// Empty for open mode.
+    pub token: Vec<u8>,
+    pub identity: Option<Identity>,
+    /// A person pressed Take Control for this connection.
+    pub take: bool,
+    pub tuning: Tuning,
+    /// Continue this connection generation (USB→Wi-Fi failover).
+    pub generation: Option<u64>,
+    pub sink: Option<Arc<dyn NotificationSink>>,
+    pub events: Option<EventSink>,
+    pub clock: Arc<dyn Clock>,
+}
+
+impl ConnectOptions {
+    pub fn new(host: &str, port: u16) -> ConnectOptions {
+        ConnectOptions {
+            host: host.into(),
+            port,
+            serial: None,
+            token: Vec::new(),
+            identity: None,
+            take: false,
+            tuning: Tuning::default(),
+            generation: None,
+            sink: None,
+            events: None,
+            clock: Arc::new(SystemClock::new()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectError {
+    /// Not an IPv4 address, or no socket.
+    Address(String),
+    /// Nothing answered.
+    NoAnswer,
+    /// The device refused this computer.
+    Access(AccessProblem),
+    /// Another device answers at that address.
+    WrongDevice { found: String },
+    /// A paged major this Console does not speak, or not a paged board.
+    Unsupported,
+}
+
+impl ConnectError {
+    pub fn message(&self) -> String {
+        match self {
+            ConnectError::Address(e) => e.clone(),
+            ConnectError::NoAnswer => "Could not reach the device over Wi-Fi.".into(),
+            ConnectError::Access(p) => p.user_message(),
+            ConnectError::WrongDevice { .. } => "Another DSPi now answers at this address.".into(),
+            ConnectError::Unsupported => "This DSPi's firmware is not supported by this Console.".into(),
+        }
+    }
+}
+
+/// Identity read at connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiDeviceInfo {
+    pub serial: String,
+    pub name: String,
+    pub platform: Option<PlatformInfo>,
+    pub host: String,
+    pub port: u16,
+}
+
+type SinkCell = Arc<Mutex<Option<Arc<dyn NotificationSink>>>>;
+
+pub struct WifiTransport {
+    link: Arc<UdpLink>,
+    sink: SinkCell,
+    info: WifiDeviceInfo,
+    generation: u64,
+    protocol: ProtocolState,
+    commands: CommandSet,
+    telemetry: Arc<Mutex<Telemetry>>,
+    clock: Arc<dyn Clock>,
+    stop: Arc<AtomicBool>,
+    /// Requests out (for the keepalive's quiet check).
+    last_traffic: Arc<AtomicU64>,
+    ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+fn submit_of(req: &CmdRequest, delivery: Delivery) -> Submit {
+    Submit {
+        kind: if req.dir == Dir::Get { PacketType::Get } else { PacketType::Set },
+        b_request: req.b_request,
+        w_value: req.w_value,
+        w_index: req.w_index & 0xFF00,
+        w_length: if req.dir == Dir::Get { req.w_length } else { req.payload.len() as u16 },
+        payload: req.payload.clone(),
+        delivery,
+    }
+}
+
+fn result_of(o: Result<Answer, VcStatus>) -> Result<Vec<u8>, VcStatus> {
+    match o {
+        Ok(a) => match wire::status_of(a.status) {
+            VcStatus::Ok => Ok(a.payload),
+            s => Err(s),
+        },
+        Err(s) => Err(s),
+    }
+}
+
+/// Refused from the network: answered here as VC_BLOCKED.
+pub fn refused_over_wifi(req: &CmdRequest) -> bool {
+    crate::registry::lookup(req.id()).is_some_and(|c| wire::is_refused_over_wifi(c, req.dir == Dir::Set))
+}
+
+const TRANSIENT: [VcStatus; 3] = [VcStatus::Busy, VcStatus::BulkLocked, VcStatus::VcBusy];
+
+impl WifiTransport {
+    /// Open the link, claim control (taking it only when `take`), read the
+    /// identity and the command set.
+    pub fn connect(opts: ConnectOptions) -> Result<Arc<WifiTransport>, ConnectError> {
+        let telemetry = Arc::new(Mutex::new(Telemetry::new(opts.tuning.clone())));
+        let serial_cell: Arc<Mutex<String>> = Arc::new(Mutex::new(opts.serial.clone().unwrap_or_default()));
+        let sink_cell: SinkCell = Arc::new(Mutex::new(opts.sink.clone()));
+        let listener: Listener = {
+            let (tel, sink, events, clock, serial) =
+                (Arc::clone(&telemetry), Arc::clone(&sink_cell), opts.events.clone(), Arc::clone(&opts.clock), Arc::clone(&serial_cell));
+            Arc::new(move |ev: LinkEvent| match ev {
+                LinkEvent::Notification(p) => {
+                    let sink = sink.lock().unwrap().clone();
+                    if let Some(s) = &sink {
+                        s.record(&p);
+                        s.deliver(&p, attributed_origin(&p, USB_SESSION, &OWN_SOURCES));
+                    }
+                }
+                LinkEvent::Telemetry(t) => tel.lock().unwrap().on_push(clock.now(), &t),
+                LinkEvent::Claim => tel.lock().unwrap().on_claim(),
+                LinkEvent::Liveness(l) => {
+                    if let Some(e) = &events {
+                        e(&serial.lock().unwrap(), WifiEvent::Liveness(l));
+                    }
+                }
+                LinkEvent::Access(a) => {
+                    if let Some(e) = &events {
+                        e(&serial.lock().unwrap(), WifiEvent::Access(a));
+                    }
+                }
+            })
+        };
+        let link = UdpLink::open_with(&opts.host, opts.port, &opts.token, opts.identity.clone(), opts.tuning.clone(), listener,
+                                      Arc::clone(&opts.clock))
+            .map_err(ConnectError::Address)?;
+        if opts.take {
+            link.take_control();
+        }
+        let fail = |link: &UdpLink, s: VcStatus| -> ConnectError {
+            match link.snapshot().access {
+                Some(p) => ConnectError::Access(p),
+                None if s == VcStatus::Timeout || s == VcStatus::NoDevice => ConnectError::NoAnswer,
+                None => ConnectError::Unsupported,
+            }
+        };
+        let get = |cmd: &crate::registry::VendorCommand, value: u16, len: u16| {
+            result_of(link.round_trip(Submit::get(cmd.id, value, len, Delivery::Reliable)))
+        };
+        // Identity.
+        let info = get(&vc::SYS::PROTOCOL_INFO, 0, 16).map_err(|s| fail(&link, s))?;
+        if info.len() < 6 || info[..4] != PROTOCOL_MAGIC || info[4] != vc::PROTOCOL_MAJOR {
+            link.stop();
+            return Err(ConnectError::Unsupported);
+        }
+        let protocol = ProtocolState::Paged { major: info[4], minor: info[5] };
+        let serial_raw = get(&vc::SYS::SERIAL, 0, 16).map_err(|s| fail(&link, s))?;
+        let serial = String::from_utf8_lossy(&serial_raw).trim_end_matches('\0').trim().to_string();
+        if let Some(want) = &opts.serial {
+            if !want.eq_ignore_ascii_case(&serial) {
+                link.stop();
+                return Err(ConnectError::WrongDevice { found: serial });
+            }
+        }
+        *serial_cell.lock().unwrap() = serial.clone();
+        let platform = get(&vc::SYS::PLATFORM, 0, 7).ok().and_then(|p| parse_platform(&p));
+        let name = (0..2)
+            .find_map(|_| get(&vc::SYS::DEVICE_NAME, 0, 32).ok())
+            .map(|n| wire::holder_name(&n))
+            .unwrap_or_default();
+        let commands = CommandSet::read(|page| get(&vc::SYS::PAGE_COMMANDS, page as u16, 64));
+        let t = Arc::new(WifiTransport {
+            info: WifiDeviceInfo { serial, name, platform, host: opts.host.clone(), port: link.peer().port() },
+            link,
+            sink: sink_cell,
+            generation: opts.generation.unwrap_or_else(next_generation),
+            protocol,
+            commands,
+            telemetry,
+            clock: Arc::clone(&opts.clock),
+            stop: Arc::new(AtomicBool::new(false)),
+            last_traffic: Arc::new(AtomicU64::new(0)),
+            ticker: Mutex::new(None),
+        });
+        t.start_ticker(opts.tuning.clone(), opts.sink.is_some() || opts.identity.is_some());
+        Ok(t)
+    }
+
+    pub fn info(&self) -> &WifiDeviceInfo {
+        &self.info
+    }
+
+    pub fn snapshot(&self) -> LinkSnapshot {
+        self.link.snapshot()
+    }
+
+    pub fn link(&self) -> &Arc<UdpLink> {
+        &self.link
+    }
+
+    pub fn telemetry_live(&self) -> bool {
+        self.telemetry.lock().unwrap().is_live(self.clock.now())
+    }
+
+    pub fn telemetry_stats(&self) -> super::telemetry::TelemetryStats {
+        self.telemetry.lock().unwrap().stats
+    }
+
+    /// Where notifications go (None: dropped), e.g. once another device
+    /// takes the core's slot.
+    pub fn set_sink(&self, sink: Option<Arc<dyn NotificationSink>>) {
+        *self.sink.lock().unwrap() = sink;
+    }
+
+    /// A person pressed Take Control.
+    pub fn take_control(&self) {
+        self.link.take_control();
+    }
+
+    /// Say BYE (when holding) and stop. Idempotent.
+    pub fn close(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.ticker.lock().unwrap().take() {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+        self.link.stop();
+    }
+
+    /// The 250 ms telemetry tick and the 3 s keepalive, on one thread.
+    fn start_ticker(self: &Arc<Self>, tuning: Tuning, hello_keepalive: bool) {
+        let weak = Arc::downgrade(self);
+        let stop = Arc::clone(&self.stop);
+        let link = Arc::clone(&self.link);
+        let tel = Arc::clone(&self.telemetry);
+        let clock = Arc::clone(&self.clock);
+        let generation = self.generation;
+        let keepalive_out = Arc::new(AtomicBool::new(false));
+        let last_traffic = Arc::clone(&self.last_traffic);
+        let h = std::thread::Builder::new()
+            .name(format!("wifi tick {}", self.info.serial))
+            .spawn(move || {
+                let mut next_keepalive = clock.now() + tuning.hello_interval;
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(tuning.telemetry_evaluate.min(Duration::from_millis(250)));
+                    if stop.load(Ordering::SeqCst) || weak.upgrade().is_none() {
+                        return;
+                    }
+                    let now = clock.now();
+                    let snap = link.snapshot();
+                    if !snap.running {
+                        return;
+                    }
+                    // Telemetry: at most one request per tick.
+                    let holding = snap.holding && snap.access.is_none();
+                    let step = tel.lock().unwrap().evaluate(now, holding, generation);
+                    if let Some(step) = step {
+                        let outcome = run_step(&link, &step);
+                        tel.lock().unwrap().on_result(clock.now(), &step, outcome);
+                    }
+                    // Keepalive: one outstanding; nothing while refused.
+                    if now >= next_keepalive && snap.access.as_ref().is_none_or(|a| !a.is_terminal()) {
+                        next_keepalive = now + tuning.hello_interval;
+                        let quiet = now.as_millis() as u64 >= last_traffic.load(Ordering::Relaxed) + tuning.hello_interval.as_millis() as u64;
+                        if !keepalive_out.swap(true, Ordering::SeqCst) {
+                            let k = Arc::clone(&keepalive_out);
+                            let s = if hello_keepalive {
+                                Some(Submit::hello())
+                            } else if quiet {
+                                Some(Submit::get(vc::SYS::PROTOCOL_INFO.id, 0, 16, Delivery::Reliable))
+                            } else {
+                                None
+                            };
+                            match s {
+                                Some(s) => {
+                                    link.submit(s, Box::new(move |_| k.store(false, Ordering::SeqCst)));
+                                }
+                                None => keepalive_out.store(false, Ordering::SeqCst),
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn wifi tick");
+        *self.ticker.lock().unwrap() = Some(h);
+    }
+
+    fn note_traffic(&self) {
+        self.last_traffic.store(self.clock.now().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn chunk(&self, req: &CmdRequest) -> Result<(Vec<u8>, u32), VcStatus> {
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            self.note_traffic();
+            let o = self.link.round_trip(submit_of(req, Delivery::Reliable));
+            let sends = o.as_ref().map(|a| a.sends).unwrap_or(0);
+            match result_of(o) {
+                Ok(d) => return Ok((d, sends)),
+                Err(VcStatus::VcState) if sends > 1 => return Err(VcStatus::VcState),
+                Err(s) if TRANSIENT.contains(&s) && std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                Err(s) => return Err(s),
+            }
+        }
+    }
+}
+
+fn run_step(link: &UdpLink, step: &Step) -> Result<(VcStatus, Vec<u8>), VcStatus> {
+    let (id, w_value, payload, len) = step.request();
+    let s = match payload {
+        Some(p) => Submit::set(id, w_value, &p),
+        None => Submit::get(id, w_value, len, Delivery::Reliable),
+    };
+    link.round_trip(s).map(|a| (wire::status_of(a.status), a.payload))
+}
+
+impl Drop for WifiTransport {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.link.stop();
+    }
+}
+
+impl Transport for WifiTransport {
+    /// A direct link to this computer, like USB: the device attributes our
+    /// writes to the UDP source, matched in `OWN_SOURCES`.
+    fn session(&self) -> SessionId {
+        USB_SESSION
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn is_connected(&self) -> bool {
+        let s = self.link.snapshot();
+        s.running && s.access.as_ref().is_none_or(|a| !a.is_terminal())
+    }
+
+    fn exec(&self, req: &CmdRequest) -> Result<Vec<u8>, VcStatus> {
+        if refused_over_wifi(req) {
+            return Err(VcStatus::VcBlocked);
+        }
+        self.note_traffic();
+        result_of(self.link.round_trip(submit_of(req, Delivery::Reliable)))
+    }
+
+    fn exec_poll(&self, req: &CmdRequest) -> Result<Vec<u8>, VcStatus> {
+        if req.dir != Dir::Get {
+            return self.exec(req);
+        }
+        if refused_over_wifi(req) {
+            return Err(VcStatus::VcBlocked);
+        }
+        let now = self.clock.now();
+        {
+            let mut t = self.telemetry.lock().unwrap();
+            if t.note_demand(now, req.id(), req.w_value) {
+                let holding = self.link.snapshot().holding;
+                if let Some(d) = t.cached(now, holding, req.id(), req.w_value) {
+                    let mut d = d;
+                    d.truncate(req.w_length as usize);
+                    return Ok(d);
+                }
+            }
+        }
+        result_of(self.link.round_trip(submit_of(req, Delivery::Disposable)))
+    }
+
+    fn queues_writes(&self) -> bool {
+        true
+    }
+
+    fn exec_queued(&self, req: &CmdRequest, done: Box<dyn FnOnce(VcStatus) + Send>) {
+        if refused_over_wifi(req) {
+            done(VcStatus::VcBlocked);
+            return;
+        }
+        self.note_traffic();
+        self.link.submit(submit_of(req, Delivery::Reliable), Box::new(move |o| {
+            done(match result_of(o) {
+                Ok(_) => VcStatus::Ok,
+                Err(s) => s,
+            })
+        }));
+    }
+
+    /// STORE.ALL_PARAMS_CHUNK reads at increasing offsets. A chunk answered
+    /// VC_STATE after a resend means the session was reset under it (the
+    /// resend reopened it): the read starts over, twice at most.
+    fn read_bulk(&self, len: usize) -> Result<Vec<u8>, VcStatus> {
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        let mut restarts = 0;
+        'again: loop {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let off = out.len();
+                let n = wire::CHUNK_MAX.min(len - off);
+                match self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16)) {
+                    Ok((d, _)) if d.is_empty() => return Err(VcStatus::Error),
+                    Ok((d, _)) => out.extend_from_slice(&d),
+                    Err(VcStatus::VcState) if restarts < 2 => {
+                        restarts += 1;
+                        continue 'again;
+                    }
+                    Err(s) => return Err(s),
+                }
+            }
+            out.truncate(len);
+            return Ok(out);
+        }
+    }
+
+    fn write_bulk(&self, blob: &[u8]) -> VcStatus {
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        for (i, part) in blob.chunks(wire::CHUNK_MAX).enumerate() {
+            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * wire::CHUNK_MAX) as u16, part)) {
+                return s;
+            }
+        }
+        VcStatus::Ok
+    }
+
+    fn protocol(&self) -> ProtocolState {
+        self.protocol
+    }
+
+    fn implements(&self, cmd: &crate::registry::VendorCommand, set: bool) -> Option<bool> {
+        self.commands.implements(cmd, set)
+    }
+
+    fn caps(&self) -> TransportCaps {
+        TransportCaps { is_remote: true, retries_timed_out_reads: true }
+    }
+}
+
+#[cfg(all(test, not(dspi_no_fake_wire)))]
+mod tests {
+    use super::*;
+    use crate::transport::{Device, RefusalQueue, WriteSequence};
+    use crate::wifi::fake::{self, FakeDevice, Faults, Model, WireConfig, ANY};
+
+    const TOKEN: [u8; 8] = [8, 6, 7, 5, 3, 0, 9, 1];
+    const SERIAL: &str = "E66138935F2A1B2C";
+
+    #[derive(Default)]
+    struct Sink {
+        got: Mutex<Vec<(Vec<u8>, SessionId)>>,
+    }
+    impl NotificationSink for Sink {
+        fn deliver(&self, p: &[u8], origin: SessionId) {
+            self.got.lock().unwrap().push((p.to_vec(), origin));
+        }
+        fn record(&self, _p: &[u8]) {}
+    }
+
+    fn opts(dev: &FakeDevice) -> ConnectOptions {
+        let mut o = ConnectOptions::new(&dev.host(), dev.port());
+        o.serial = Some(SERIAL.into());
+        o.token = TOKEN.to_vec();
+        o.identity = Some(Identity { client_id: [5; 8], name: "Linux PC".into() });
+        o
+    }
+
+    fn device_of(t: &Arc<WifiTransport>) -> (Device, Arc<RefusalQueue>) {
+        let q = Arc::new(RefusalQueue::default());
+        (Device::new(Arc::clone(t) as Arc<dyn Transport>, Arc::clone(&q), Arc::new(WriteSequence::default())), q)
+    }
+
+    #[test]
+    fn connects_identifies_and_reads_capabilities() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        dev.model().unsupported.insert(vc::RADIO::AIRPLAY_STATUS.id);
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        assert_eq!(t.info().serial, SERIAL);
+        assert_eq!(t.info().name, "Fake DSPi");
+        let p = t.info().platform.unwrap();
+        assert_eq!((p.fw_major, p.fw_minor, p.fw_patch), (1, 1, 7));
+        assert!(t.protocol().is_paged());
+        assert_eq!(t.implements(&vc::RADIO::WIFI_STATUS, false), Some(true));
+        assert_eq!(t.implements(&vc::RADIO::AIRPLAY_STATUS, false), Some(false));
+        assert!(t.is_connected());
+        assert_eq!(dev.holder().unwrap().2, "Linux PC");
+    }
+
+    #[test]
+    fn wrong_device_and_wrong_token_are_told_apart() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let mut o = opts(&dev);
+        o.serial = Some("0000000000000000".into());
+        assert_eq!(WifiTransport::connect(o).err(), Some(ConnectError::WrongDevice { found: SERIAL.into() }));
+        let mut o = opts(&dev);
+        o.token = vec![1; 8];
+        assert_eq!(WifiTransport::connect(o).err(), Some(ConnectError::Access(AccessProblem::TOKEN_REJECTED)));
+    }
+
+    #[test]
+    fn usb_only_commands_are_refused_locally_without_a_datagram() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        dev.clear_received();
+        let req = CmdRequest::set(&vc::RADIO::CTRL_TOKEN, 0, &[0; 8]);
+        assert_eq!(t.exec(&req), Err(VcStatus::VcBlocked));
+        let req = CmdRequest::set(&vc::RADIO::WIFI_SSID, 0, b"net");
+        assert_eq!(t.exec(&req), Err(VcStatus::VcBlocked));
+        // A GET of a SET_USB_ONLY command is fine.
+        dev.model().regs.insert((vc::RADIO::WIFI_SSID.id, ANY), vec![3, b'n', b'e', b't']);
+        assert!(t.exec(&CmdRequest::get(&vc::RADIO::WIFI_SSID, 0, 33)).is_ok());
+        assert!(dev.received().iter().all(|r| r.command_id() != vc::RADIO::CTRL_TOKEN.id));
+    }
+
+    #[test]
+    fn writes_queue_and_report_refusals_later() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let (d, refusals) = device_of(&t);
+        dev.faults().silent = true;
+        let start = std::time::Instant::now();
+        assert_eq!(d.send(&vc::SYS::DEVICE_NAME, 0, b"Kitchen"), VcStatus::Ok);
+        assert!(start.elapsed() < Duration::from_millis(100), "send never waits for the device");
+        dev.faults().silent = false;
+        // A refusal arrives as a reported refusal.
+        dev.model().script.insert(vc::SYS::DEVICE_NAME.id, [fake::st::VC_VALUE].into());
+        d.send(&vc::SYS::DEVICE_NAME, 0, b"x");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while got.is_none() && std::time::Instant::now() < end {
+            got = refusals.take().filter(|r| r.status == VcStatus::VcValue);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.is_some());
+    }
+
+    #[test]
+    fn queued_writes_keep_their_order() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let (d, _) = device_of(&t);
+        for i in 0..30u8 {
+            d.send(&vc::SYS::DEVICE_NAME, 0, &[b'a' + (i % 26)]);
+        }
+        dev.wait_for("all writes", |dv| dv.model().sets.iter().filter(|s| s.0 == vc::SYS::DEVICE_NAME.id).count() >= 30);
+        let seen: Vec<u8> = dev.model().sets.iter().filter(|s| s.0 == vc::SYS::DEVICE_NAME.id).map(|s| s.2[0]).collect();
+        let want: Vec<u8> = (0..30u8).map(|i| b'a' + (i % 26)).collect();
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn bulk_round_trips_in_512_byte_chunks() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        dev.model().image = fake::image(1500);
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let img = t.read_bulk(1500).unwrap();
+        assert_eq!(img, fake::image(1500));
+        let gets: Vec<u16> = dev.model().gets.iter().filter(|g| g.0 == vc::STORE::ALL_PARAMS_CHUNK.id).map(|g| g.1).collect();
+        assert_eq!(gets, vec![0, 512, 1024]);
+        let mut new = img.clone();
+        new[100] ^= 0xFF;
+        assert_eq!(t.write_bulk(&new), VcStatus::Ok);
+        assert_eq!(dev.model().image, new);
+    }
+
+    #[test]
+    fn busy_chunks_are_retried() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        dev.model().image = fake::image(600);
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        dev.model().script.insert(vc::STORE::ALL_PARAMS_CHUNK.id, [fake::st::BUSY, fake::st::VC_BUSY].into());
+        assert_eq!(t.read_bulk(600).unwrap(), fake::image(600));
+    }
+
+    #[test]
+    fn notifications_arrive_with_our_echo_attributed() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let sink = Arc::new(Sink::default());
+        let mut o = opts(&dev);
+        o.sink = Some(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let _t = WifiTransport::connect(o).unwrap();
+        // PARAM_CHANGED from UDP (ours) and from GPIO (someone else's).
+        let mut ours = vec![2, 2, 0, 0, 0, 0, 0, 0, PARAM_SRC_UDP, 0];
+        ours[4] = 1;
+        let theirs = vec![2, 2, 0, 0, 1, 0, 0, 0, 5, 0];
+        dev.push_notification(ours.clone());
+        dev.push_notification(theirs.clone());
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while sink.got.lock().unwrap().len() < 2 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = sink.got.lock().unwrap().clone();
+        assert_eq!(got, vec![(ours, USB_SESSION), (theirs, 0)]);
+    }
+
+    #[test]
+    fn display_reads_are_served_by_telemetry_once_live() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let (d, _) = device_of(&t);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !t.telemetry_live() {
+            assert!(std::time::Instant::now() < end, "telemetry never went live");
+            let _ = d.poll(&vc::MEAS::LEVELS, 0, 41);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let before = dev.model().gets.iter().filter(|g| g.0 == vc::MEAS::LEVELS.id).count();
+        for _ in 0..10 {
+            assert_eq!(d.poll(&vc::MEAS::LEVELS, 0, 41).unwrap(), vec![0x11; 41]);
+        }
+        let after = dev.model().gets.iter().filter(|g| g.0 == vc::MEAS::LEVELS.id).count();
+        assert_eq!(before, after, "served from pushes, no GETs");
+        assert!(t.telemetry_stats().served >= 10);
+    }
+
+    #[test]
+    fn display_reads_without_telemetry_go_disposable() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        dev.model().unsupported.insert(vc::RADIO::TELEMETRY.id);
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let (d, _) = device_of(&t);
+        dev.faults().drop_next_out = 1;
+        let start = std::time::Instant::now();
+        // Lost: one attempt, given up at 200 ms, no resend.
+        let r = d.poll(&vc::MEAS::LEVELS, 0, 41);
+        assert_eq!(r.unwrap_err().status(), Some(VcStatus::Timeout));
+        assert!(start.elapsed() < Duration::from_millis(800));
+        assert_eq!(d.poll(&vc::MEAS::LEVELS, 0, 41).unwrap(), vec![0x11; 41]);
+    }
+
+    #[test]
+    fn keepalive_holds_control_past_the_lapse() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let mut o = opts(&dev);
+        o.tuning.hello_interval = Duration::from_millis(200);
+        let t = WifiTransport::connect(o).unwrap();
+        dev.clear_received();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(dev.received().iter().filter(|r| r.kind == PacketType::Hello).count() >= 2);
+        assert!(t.snapshot().holding);
+    }
+
+    #[test]
+    fn close_says_bye() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        assert!(dev.holder().is_some());
+        t.close();
+        dev.wait_for("bye", |d| d.holder().is_none());
+        assert!(!t.is_connected() || !t.snapshot().running);
+    }
+
+    #[test]
+    fn generation_is_new_per_connection_unless_continued() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let a = WifiTransport::connect(opts(&dev)).unwrap();
+        let ga = a.generation();
+        a.close();
+        let b = WifiTransport::connect(opts(&dev)).unwrap();
+        assert_ne!(b.generation(), ga);
+        b.close();
+        let mut o = opts(&dev);
+        o.generation = Some(ga);
+        let c = WifiTransport::connect(o).unwrap();
+        assert_eq!(c.generation(), ga);
+    }
+
+    #[test]
+    fn lossy_link_connects_and_works() {
+        let dev = FakeDevice::start_with(
+            Model::new(SERIAL),
+            WireConfig { enabled: true, open: false, token: Some(TOKEN) },
+            Faults { seed: 7, drop_in: 0.1, drop_out: 0.1, delay_max: Duration::from_millis(20), ..Faults::default() },
+            Arc::new(SystemClock::new()),
+        );
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        assert!(t.exec(&CmdRequest::get(&vc::SYS::SERIAL, 0, 16)).is_ok());
+    }
+}

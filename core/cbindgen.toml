@@ -28,3 +28,32 @@ include = [
     "SpdifRxStatus",
     "DspiProtocolInfo",
 ]
+# The test-only Wi-Fi fake device (core/src/wifi/fake, cfg(test)): its
+# C glue is not part of the API.
+exclude = [
+    "CtrlAddr",
+    "FakeCw",
+    "fake_cw_config",
+    "fake_cw_drop_peer",
+    "fake_cw_free",
+    "fake_cw_holder",
+    "fake_cw_new",
+    "fake_cw_poll",
+    "fake_cw_rx",
+    "fake_cw_stats",
+    "fake_cw_telem_get",
+    "fake_cw_telem_set",
+    "rs_cw_discover",
+    "rs_cw_get",
+    "rs_cw_get_done",
+    "rs_cw_notify_commit",
+    "rs_cw_notify_peek",
+    "rs_cw_now_us",
+    "rs_cw_peek",
+    "rs_cw_peer_active",
+    "rs_cw_session_reset",
+    "rs_cw_set",
+    "rs_cw_telem_live",
+    "rs_cw_tx_buf",
+    "rs_cw_tx_send",
+]
