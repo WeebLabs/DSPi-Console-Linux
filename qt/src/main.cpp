@@ -271,6 +271,13 @@ int main(int argc, char *argv[])
     // X11 WM_CLASS instance, matched to the desktop entry's StartupWMClass
     // (otherwise the binary's name, which an AppImage changes)
     if (!qEnvironmentVariableIsSet("RESOURCE_NAME")) qputenv("RESOURCE_NAME", "dspi-console");
+    // Qt 5 on Wayland falls back to the basic render loop with some drivers
+    // (NVIDIA), which caps drawing near 60 fps whatever the display's rate:
+    // the threaded loop paces frames on the compositor, so scrolling and
+    // animations run at the monitor's refresh rate. X11 keeps Qt's own pick.
+    const QByteArray qpa = qgetenv("QT_QPA_PLATFORM");
+    const bool wayland = qpa.isEmpty() ? qEnvironmentVariableIsSet("WAYLAND_DISPLAY") : qpa.startsWith("wayland");
+    if (wayland && !qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) qputenv("QSG_RENDER_LOOP", "threaded");
 #endif
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
 #ifdef HAS_KDE_BLUR
