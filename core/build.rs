@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     generate_vendor_commands(&crate_dir);
+    build_fake_ctrl_wire(&crate_dir);
 
     let output_dir = PathBuf::from(&crate_dir).join("..").join("include");
     std::fs::create_dir_all(&output_dir).expect("failed to create include/");
@@ -136,5 +137,30 @@ fn addr_kind(s: &str) -> &'static str {
         "OFFSET" => "AddrKind::Offset",
         "INDEX" => "AddrKind::Index",
         other => panic!("unknown address kind {other} in the vendor command registry"),
+    }
+}
+
+/// Compiles the firmware's UDP control framing (`ctrl_wire.c`, vendored
+/// unchanged) and the test shim around it into a static library that only the
+/// test binary links (`core/src/wifi/fake`). Nothing is linked into the
+/// shipped library. Without a C compiler the fake-device tests are left out
+/// (cfg `dspi_no_fake_wire`) rather than failing the build.
+fn build_fake_ctrl_wire(crate_dir: &str) {
+    println!("cargo:rustc-check-cfg=cfg(dspi_no_fake_wire)");
+    let dir = PathBuf::from(crate_dir).join("src/wifi/fake/firmware");
+    let built = cc::Build::new()
+        .file(dir.join("ctrl_wire.c"))
+        .file(dir.join("shim.c"))
+        .include(&dir)
+        .flag_if_supported("-std=c11")
+        .warnings(false)
+        .cargo_metadata(false)
+        .try_compile("dspi_fake_ctrl_wire");
+    match built {
+        Ok(()) => println!("cargo:rustc-link-search=native={}", env::var("OUT_DIR").unwrap()),
+        Err(e) => {
+            println!("cargo:warning=Wi-Fi fake device not built ({e}); its tests are skipped");
+            println!("cargo:rustc-cfg=dspi_no_fake_wire");
+        }
     }
 }

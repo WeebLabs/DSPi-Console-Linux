@@ -627,6 +627,26 @@ pub trait Transport: Send + Sync {
     fn reprobe(&self) -> ProtocolState {
         self.protocol()
     }
+
+    /// A periodic display read: one attempt the transport may drop rather
+    /// than delay. The Wi-Fi link sends it once and gives up after 200 ms,
+    /// beside any write it is resending; elsewhere it is `exec`.
+    fn exec_poll(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
+        self.exec(req)
+    }
+
+    /// Whether `exec_queued` takes writes without blocking the caller (the
+    /// Wi-Fi link, whose resends of a lost write take up to ~2.25 s).
+    fn queues_writes(&self) -> bool {
+        false
+    }
+
+    /// Queue a SET and return at once; `done` gets its status later, on
+    /// another thread. Writes keep their order. Used only when
+    /// `queues_writes` is true.
+    fn exec_queued(&self, req: &CmdRequest, done: Box<dyn FnOnce(VcStatus) + Send>) {
+        done(status_of(self.exec(req)))
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -799,12 +819,13 @@ impl Device {
             return Err(VcStatus::VcUnknown);
         }
         let req = CmdRequest::get(cmd, value, len);
-        let mut result = self.transport.exec(&req);
+        let exec = |r: &CmdRequest| if poll { self.transport.exec_poll(r) } else { self.transport.exec(r) };
+        let mut result = exec(&req);
         for delay in RETRY_DELAYS_MS {
             match result {
                 Err(s) if s.is_retryable() => {
                     thread::sleep(Duration::from_millis(delay));
-                    result = self.transport.exec(&req);
+                    result = exec(&req);
                 }
                 _ => break,
             }
@@ -884,9 +905,28 @@ impl Device {
     /// SET whose refusal is reported to the user (and makes the GUI re-read
     /// the device), for writes the UI has already shown. Returns the status.
     pub fn send(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> VcStatus {
+        if self.transport.queues_writes() {
+            return self.send_queued(cmd, value, data);
+        }
         let status = self.set(cmd, value, data, true);
         self.report(cmd, value, status);
         status
+    }
+
+    /// `send` on a transport that queues writes: Ok once queued; a refusal
+    /// is reported when it arrives, and busy answers are resent like `set`
+    /// does, unless a newer write to the same control went out meanwhile.
+    fn send_queued(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> VcStatus {
+        let refused = Self::local_refusal(cmd, Dir::Set, data.len())
+            .or((self.transport.implements(cmd, true) == Some(false)).then_some(VcStatus::VcUnknown));
+        if let Some(r) = refused {
+            self.report(cmd, value, r);
+            return r;
+        }
+        let key = (self.transport.generation(), cmd.id, value);
+        let seq = self.sequence.begin(key);
+        queue_write(self.clone(), *cmd, CmdRequest::set(cmd, value, data), key, seq, 0);
+        VcStatus::Ok
     }
 
     /// `send` as a Result, for setters that return one.
@@ -928,6 +968,22 @@ impl Device {
             }
         }
     }
+}
+
+fn queue_write(dev: Device, cmd: VendorCommand, req: CmdRequest, key: (u64, u16, u16), seq: u64, attempt: usize) {
+    let transport = Arc::clone(&dev.transport);
+    transport.exec_queued(&req.clone(), Box::new(move |status| {
+        if status.is_retryable() && attempt < RETRY_DELAYS_MS.len() {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                if dev.sequence.is_latest(key, seq) {
+                    queue_write(dev, cmd, req, key, seq, attempt + 1);
+                }
+            });
+            return;
+        }
+        dev.report(&cmd, req.w_value, status);
+    }));
 }
 
 fn status_of(r: std::result::Result<Vec<u8>, VcStatus>) -> VcStatus {

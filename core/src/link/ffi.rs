@@ -225,6 +225,9 @@ pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
     if core.is_null() {
         return;
     }
+    // Wi-Fi first: a failover must own the slot before the device list
+    // could pick a hub for it.
+    crate::wifi::ffi::usb_changed(core);
     // The client side's device list follows the local boards too.
     super::client_ffi::local_changed(core);
     let Some(s) = service(core) else { return };

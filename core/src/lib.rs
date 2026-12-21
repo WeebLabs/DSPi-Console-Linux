@@ -36,6 +36,7 @@ pub mod state;
 pub mod transport;
 pub mod types;
 pub mod usb;
+pub mod wifi;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;

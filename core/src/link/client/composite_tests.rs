@@ -759,3 +759,75 @@ fn pins_keep_digits_only() {
     assert_eq!(sanitize_pin(" 12 34-56 7"), "123456");
     assert!(pairing_instructions("Kitchen", true).contains("chosen when the hub was set up"));
 }
+
+/// This computer's Wi-Fi routes, scripted.
+#[derive(Default)]
+struct FakeWifi {
+    entries: Mutex<Vec<DeviceEntry>>,
+    busy: std::sync::atomic::AtomicBool,
+    active: Mutex<Option<String>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl WifiRoutes for FakeWifi {
+    fn entries(&self) -> Vec<DeviceEntry> {
+        self.entries.lock().unwrap().clone()
+    }
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+    fn active_serial(&self) -> Option<String> {
+        self.active.lock().unwrap().clone()
+    }
+    fn select(&self, serial: &str) -> bool {
+        self.calls.lock().unwrap().push(format!("select {serial}"));
+        *self.active.lock().unwrap() = Some(serial.into());
+        true
+    }
+    fn release(&self) {
+        self.calls.lock().unwrap().push("release".into());
+        *self.active.lock().unwrap() = None;
+    }
+}
+
+fn wifi_entry(serial: &str) -> DeviceEntry {
+    DeviceEntry { serial: serial.into(), hub: None, remote_name: None, link: Some(crate::link::messages::LinkKind::Wifi), reason: None, online: true, routes: vec![] }
+}
+
+/// Windows bug 5: a hub was auto-selected during a USB→Wi-Fi failover.
+#[test]
+fn regression_bug05_no_hub_auto_select_during_a_wifi_failover() {
+    let r = rig();
+    let wifi = Arc::new(FakeWifi::default());
+    r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
+    r.local(&["LOCAL0000LOCAL00"], Some("LOCAL0000LOCAL00"));
+    r.update(vec![open_bridge()]);
+    wifi.busy.store(true, Ordering::SeqCst);
+    r.local(&[], None);
+    assert!(!r.is_remote_active(), "the failover owns the slot");
+    *wifi.active.lock().unwrap() = Some("LOCAL0000LOCAL00".into());
+    wifi.busy.store(false, Ordering::SeqCst);
+    r.update(vec![open_bridge()]);
+    assert!(!r.is_remote_active(), "nor while the core is on Wi-Fi");
+}
+
+#[test]
+fn wifi_routes_merge_and_select_through_the_wifi_side() {
+    let r = rig();
+    let wifi = Arc::new(FakeWifi::default());
+    *wifi.entries.lock().unwrap() = vec![wifi_entry("LOCAL0000LOCAL00"), wifi_entry("WIFI00000000WIFI")];
+    r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
+    r.local(&["LOCAL0000LOCAL00"], Some("LOCAL0000LOCAL00"));
+    let d = r.composite.devices();
+    assert_eq!(d.len(), 2);
+    assert_eq!(labels(&d[0]), ["via USB (Direct)", "via Wi-Fi"], "USB first");
+    assert_eq!(d[1].route_id(), WIFI_ROUTE);
+    assert!(r.on(|c| c.select("WIFI00000000WIFI", Some(WIFI_ROUTE))));
+    assert_eq!(*wifi.calls.lock().unwrap(), ["select WIFI00000000WIFI"]);
+    assert_eq!(r.composite.selection_json()["route_id"], WIFI_ROUTE);
+    assert_eq!(r.composite.devices_json()[1]["selected_route"], WIFI_ROUTE);
+    assert_eq!(r.composite.devices_json()[1]["kind"], "wifi");
+    assert!(r.on(|c| c.select("LOCAL0000LOCAL00", Some(LOCAL_ROUTE))));
+    assert_eq!(wifi.calls.lock().unwrap().last().unwrap(), "release");
+    assert_eq!(r.attached().last().unwrap(), "local:LOCAL0000LOCAL00");
+}

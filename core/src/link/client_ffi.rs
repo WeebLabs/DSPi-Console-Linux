@@ -77,7 +77,7 @@ struct Entry {
 
 static CLIENTS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
-fn client(core: *const FfiCore) -> Option<Arc<ClientService>> {
+pub(crate) fn client(core: *const FfiCore) -> Option<Arc<ClientService>> {
     CLIENTS.lock().unwrap().iter().find(|e| e.core == core as usize).map(|e| Arc::clone(&e.service))
 }
 
@@ -102,8 +102,16 @@ fn write_json(s: Option<String>, out_buf: *mut c_char, buf_len: u32) -> u32 {
     (s.len() + 1) as u32
 }
 
+/// Another link (Wi-Fi) takes the core's slot: the hub transport there
+/// stops feeding the core's notifications.
+pub(crate) fn release_attached(core: *const FfiCore) {
+    if let Some(t) = with_entry(core as usize, |e| e.attached.take()).flatten() {
+        t.set_sink(None);
+    }
+}
+
 /// Forget the state of the previous device, as `dspi_select_device` does.
-fn reset_state(c: &mut crate::DspiCore) {
+pub(crate) fn reset_state(c: &mut crate::DspiCore) {
     c.state = crate::state::DspState::default();
     c.cs = crate::cs::CsState::default();
     c.baseline = None;

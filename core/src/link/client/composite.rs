@@ -25,6 +25,24 @@ use crate::link::messages::LinkKind;
 /// The route id of a board plugged in here.
 pub const LOCAL_ROUTE: &str = "local";
 
+/// The route id of a board this computer controls over Wi-Fi.
+pub const WIFI_ROUTE: &str = "wifi";
+
+/// This computer's own Wi-Fi routes (`crate::wifi`), merged into the list
+/// as local entries with `link` Wi-Fi. The Wi-Fi side puts its transport in
+/// the core's slot itself.
+pub trait WifiRoutes: Send + Sync {
+    /// One entry per device, `reason` set when another controller holds it.
+    fn entries(&self) -> Vec<DeviceEntry>;
+    /// Connecting or failing over: no automatic pick meanwhile.
+    fn busy(&self) -> bool;
+    /// The device the core is on over Wi-Fi.
+    fn active_serial(&self) -> Option<String>;
+    fn select(&self, serial: &str) -> bool;
+    /// Another device or route takes the core's slot.
+    fn release(&self);
+}
+
 /// The hub a remote entry goes through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubRef {
@@ -83,7 +101,11 @@ impl DeviceEntry {
 
     /// "local" or the hub id.
     pub fn route_id(&self) -> &str {
-        self.hub.as_ref().map(|h| h.hub_id.as_str()).unwrap_or(LOCAL_ROUTE)
+        match &self.hub {
+            Some(h) => h.hub_id.as_str(),
+            None if self.link == Some(LinkKind::Wifi) => WIFI_ROUTE,
+            None => LOCAL_ROUTE,
+        }
     }
 
     /// The board's name without any route.
@@ -122,7 +144,7 @@ impl DeviceEntry {
         json!({
             "route_id": self.route_id(),
             "label": self.route_label(),
-            "kind": match &self.hub { None => "usb", Some(h) if h.kind.as_deref() == Some("bridge") => "bridge", Some(_) => "hub" },
+            "kind": match &self.hub { None if self.link == Some(LinkKind::Wifi) => "wifi", None => "usb", Some(h) if h.kind.as_deref() == Some("bridge") => "bridge", Some(_) => "hub" },
             "hub_id": self.hub.as_ref().map(|h| h.hub_id.clone()),
             "hub_name": self.hub.as_ref().map(|h| h.hub_name.clone()),
             "handle": self.hub.as_ref().map(|h| h.handle),
@@ -317,6 +339,7 @@ pub struct Composite {
     config: CompositeConfig,
     attach: Mutex<Option<AttachHook>>,
     events: Mutex<Option<Arc<dyn CompositeEvents>>>,
+    wifi: Mutex<Option<Arc<dyn WifiRoutes>>>,
     state: Mutex<State>,
     weak: Weak<Composite>,
 }
@@ -331,6 +354,7 @@ impl Composite {
             config,
             attach: Mutex::new(None),
             events: Mutex::new(None),
+            wifi: Mutex::new(None),
             state: Mutex::new(State {
                 remotes: HashMap::new(),
                 known_hubs: Vec::new(),
@@ -362,6 +386,23 @@ impl Composite {
 
     fn events(&self) -> Option<Arc<dyn CompositeEvents>> {
         self.events.lock().unwrap().clone()
+    }
+
+    pub fn set_wifi_routes(&self, wifi: Option<Arc<dyn WifiRoutes>>) {
+        *self.wifi.lock().unwrap() = wifi;
+    }
+
+    fn wifi(&self) -> Option<Arc<dyn WifiRoutes>> {
+        self.wifi.lock().unwrap().clone()
+    }
+
+    fn wifi_active(&self) -> Option<String> {
+        self.wifi().and_then(|w| w.active_serial())
+    }
+
+    /// The Wi-Fi routes or their state changed.
+    pub fn wifi_changed(&self) {
+        self.recompute();
     }
 
     fn do_attach(&self, a: Attach) {
@@ -431,6 +472,14 @@ impl Composite {
                     "link": sel.as_ref().and_then(|d| d.link.as_ref().map(|l| l.as_str().to_string())),
                 })
             }
+            None if self.wifi_active().is_some() => json!({
+                "remote": false,
+                "serial": self.wifi_active(),
+                "route_id": WIFI_ROUTE,
+                "link": "wifi",
+                "can_update_firmware": false,
+                "error": self.state.lock().unwrap().error,
+            }),
             None => {
                 let s = self.state.lock().unwrap();
                 json!({
@@ -447,7 +496,10 @@ impl Composite {
     pub fn devices_json(&self) -> Value {
         let selected = match self.active_remote() {
             Some(t) => t.selected().map(|d| (d.serial, t.hub_id().to_string())),
-            None => self.state.lock().unwrap().local_selected.clone().map(|s| (s, LOCAL_ROUTE.to_string())),
+            None => match self.wifi_active() {
+                Some(w) => Some((w, WIFI_ROUTE.to_string())),
+                None => self.state.lock().unwrap().local_selected.clone().map(|s| (s, LOCAL_ROUTE.to_string())),
+            },
         };
         let sel = selected.as_ref().map(|(s, r)| (s.as_str(), r.as_str()));
         Value::Array(self.devices().iter().map(|d| d.to_json(sel)).collect())
@@ -665,7 +717,10 @@ impl Composite {
     fn recompute(&self) {
         let (local, hubs, connected, pinned) = {
             let s = self.state.lock().unwrap();
-            let local: Vec<DeviceEntry> = s.local_devices.iter().map(|d| DeviceEntry::local(d)).collect();
+            let mut local: Vec<DeviceEntry> = s.local_devices.iter().map(|d| DeviceEntry::local(d)).collect();
+            if let Some(w) = self.wifi() {
+                local.extend(w.entries());
+            }
             let connected: HashMap<String, Vec<RemoteDevice>> = s.remotes.iter().map(|(id, r)| (id.clone(), r.remote_devices())).collect();
             let pinned = match &s.active {
                 Active::Remote(id) => s.remotes.get(id).and_then(|r| r.selected()),
@@ -689,6 +744,10 @@ impl Composite {
         let declined = {
             let s = self.state.lock().unwrap();
             if s.autoselecting || s.active != Active::Local || !s.local_devices.is_empty() || s.local_selected.is_some() {
+                return;
+            }
+            // Never during a Wi-Fi connect or failover, nor over a Wi-Fi device.
+            if self.wifi().is_some_and(|w| w.busy() || w.active_serial().is_some()) {
                 return;
             }
             s.declined_auto_select.clone()
@@ -744,6 +803,23 @@ impl Composite {
     }
 
     fn select_entry(&self, device: &DeviceEntry, previous_auto_selected: bool) {
+        let wifi = self.wifi();
+        if device.hub.is_none() && device.link == Some(LinkKind::Wifi) {
+            {
+                let mut s = self.state.lock().unwrap();
+                s.pending_switch = None;
+                s.error = None;
+                s.active = Active::Local;
+            }
+            if let Some(w) = wifi {
+                w.select(&device.serial);
+            }
+            return;
+        }
+        // Any other pick ends the Wi-Fi link (and a failover in progress).
+        if let Some(w) = wifi {
+            w.release();
+        }
         let Some(r) = &device.hub else {
             {
                 let mut s = self.state.lock().unwrap();
