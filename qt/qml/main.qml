@@ -643,6 +643,17 @@ ApplicationWindow {
         }
     }
 
+    // While the setup wizard covers the window, the strip under the titlebar
+    // is the wizard's colour too: otherwise the sidebar's translucent tint
+    // shows through above it, at the titlebar's left end only
+    Rectangle {
+        visible: !isMacOS && root.showWizard
+        z: 899
+        width: parent.width
+        height: root.titlebarHeight
+        color: nativeWindowColor
+    }
+
     WindowTitleBar {
         visible: !isMacOS
         z: 900
