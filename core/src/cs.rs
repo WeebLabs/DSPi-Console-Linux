@@ -22,6 +22,8 @@ use crate::registry::{vc, VendorCommand};
 use crate::transport::{VcStatus, Result};
 use crate::DspiCore;
 
+pub mod catalog;
+
 pub const CS_MAX_BINDINGS: usize = 16;
 pub const CS_MAX_IR: usize = 16;
 pub const CS_MAX_GROUPS: usize = 8;
@@ -276,10 +278,10 @@ impl DisplayConfig {
     fn json(&self) -> Value {
         json!({ "mode": self.mode, "homePage": self.home_page, "dwell": self.dwell, "overlayHold": self.overlay_hold,
                 "brightness": self.brightness, "flags": self.flags, "editTimeout": self.edit_timeout,
-                "scrollStep": self.scroll_step })
+                "scrollStep": self.scroll_step, "scrollLabel": catalog::scroll_step_label(self.scroll_step) })
     }
-    /// A config from the UI. A field it leaves out keeps `current`'s value for
-    /// `scrollStep` (the UI has no control for it yet), so an edit never wipes
+    /// A config from the UI. Left out, `scrollStep` keeps `current`'s value,
+    /// so an edit from a page without the Text Scroll Speed row never wipes
     /// a scroll speed set from another console.
     fn from_json(v: &Value, current: &DisplayConfig) -> Self {
         let scroll_step = v.get("scrollStep").and_then(Value::as_u64).map(|n| n as u8).unwrap_or(current.scroll_step);
@@ -551,14 +553,23 @@ impl DspiCore {
         let eb = |o: usize| e.get(o).copied().unwrap_or(0);
         let ds = &c.display_status;
         let db = |o: usize| ds.get(o).copied().unwrap_or(0);
+        let bar_supported = c.types.len() > 8 && c.caps_version >= 13;
         json!({
             "supported": true,
             "capsVersion": c.caps_version,
             "maxBindings": c.max_bindings,
             "types": c.types.iter().map(|t| json!({ "actions": t.0, "pins": t.1, "pinClass": t.2 })).collect::<Vec<_>>(),
-            "nouns": c.nouns.iter().map(|n| json!({ "kind": n.kind, "enumCount": n.enum_count, "actions": n.actions,
-                "min": n.min, "max": n.max, "unit": n.unit, "targetKind": n.target_kind, "targetCount": n.target_count,
-                "deferred": n.dflags & 1 != 0 })).collect::<Vec<_>>(),
+            // The catalogue's rules ride with each descriptor: which pickers
+            // offer the noun, and what a display page's bar plots
+            "nouns": c.nouns.iter().enumerate().map(|(i, n)| json!({ "kind": n.kind, "enumCount": n.enum_count,
+                "actions": n.actions, "min": n.min, "max": n.max, "unit": n.unit, "targetKind": n.target_kind,
+                "targetCount": n.target_count, "deferred": n.dflags & 1 != 0,
+                "bindable": n.is_bindable(), "displayable": n.is_displayable(),
+                "pageNoun": catalog::is_page_noun(i, &c.nouns),
+                "barAllowed": catalog::bar_allowed(i, &c.nouns, bar_supported) })).collect::<Vec<_>>(),
+            // A page may carry a level bar (caps v13); text pages scroll (caps v24)
+            "displayBar": bar_supported,
+            "displayScroll": c.types.len() > 8 && catalog::scroll_supported(c.caps_version, &c.nouns),
             "maxIr": c.max_ir, "maxGroups": c.max_groups, "maxMacros": c.max_macros, "maxSteps": c.max_steps,
             "status": status,
             "bindings": c.bindings[..c.max_bindings as usize].iter().map(Binding::json).collect::<Vec<_>>(),
@@ -586,6 +597,8 @@ impl DspiCore {
         let idx = jn(op, "index").clamp(0, 255) as usize;
         let done = |st: u8| json!({ "ok": st == 0, "status": st });
         Ok(match kind {
+            // The static noun catalogue (names, families, fixed labels); no device needed
+            "catalog" => catalog::catalog_json(),
             "refresh" => {
                 self.cs_fetch_all()?;
                 json!({ "ok": true })

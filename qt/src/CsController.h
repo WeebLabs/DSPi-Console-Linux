@@ -36,6 +36,16 @@ class CsController : public QObject
     Q_PROPERTY(QVariantMap auxLive READ auxLive NOTIFY auxLiveChanged)
     // A display card is open: poll the panel's state once a second
     Q_PROPERTY(bool watchDisplay READ watchDisplay WRITE setWatchDisplay NOTIFY watchDisplayChanged)
+    // The noun catalogue (core/src/cs/catalog.rs): names, picker families,
+    // fixed enum labels, the Bluetooth nouns and the text scroll choices.
+    // Static, read once.
+    Q_PROPERTY(QVariantMap catalog READ catalog CONSTANT)
+    // Whether the Bluetooth nouns may be offered. True follows the device's
+    // noun descriptors alone, as macOS does: a build without the radio
+    // describes them with no actions, so the pickers leave them out. The
+    // radio presence check (RADIO.PRESENCE) sets it false on a radio build
+    // whose board has no radio.
+    Q_PROPERTY(bool bluetoothAvailable READ bluetoothAvailable WRITE setBluetoothAvailable NOTIFY bluetoothAvailableChanged)
 
 public:
     explicit CsController(DSPiBridge *bridge, QObject *parent = nullptr);
@@ -52,6 +62,9 @@ public:
     bool unsaved() const;
     bool watchDisplay() const { return m_displayPoll.isActive(); }
     void setWatchDisplay(bool on);
+    QVariantMap catalog() const { return m_catalog; }
+    bool bluetoothAvailable() const { return m_bluetoothAvailable; }
+    void setBluetoothAvailable(bool on);
 
     // One operation ({op, index, ...}); returns {ok, status, error, ...}
     Q_INVOKABLE QVariantMap apply(const QVariantMap &op);
@@ -72,6 +85,7 @@ signals:
     void watchDisplayChanged();
     void displayStateChanged();
     void auxLiveChanged();
+    void bluetoothAvailableChanged();
     // IR learning ended: state 2 = captured, 3 = timed out
     void learnFinished(int state, int protocol, double code);
     // The saved configuration was reloaded (Revert), or another device came:
@@ -81,7 +95,7 @@ signals:
 private:
     void onDeviceChanged();
     void onNotified(bool aux, bool learn);
-    QVariantMap call(const QByteArray &json);
+    QVariantMap call(const QByteArray &json, int replySize = 4096);
     void reload();
 
     DSPiBridge *m_bridge;
@@ -90,6 +104,8 @@ private:
     QByteArray m_snapshot;          // the model's JSON, to skip no-op updates
     QVariantMap m_displayState;
     QVariantMap m_auxLive;
+    QVariantMap m_catalog;
+    bool m_bluetoothAvailable = true;
     QTimer m_displayPoll;
     QTimer m_macroPoll;
     int m_macroPolls = 0;
