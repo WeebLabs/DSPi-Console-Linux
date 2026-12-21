@@ -53,6 +53,8 @@
           <li>Software Update: the AppImage updates itself; package installs are told when a release is out.</li>
           <li>Console can run in the system tray and open at login.</li>
           <li>The spectrum analyser follows the response graph's dB scale.</li>
+          <li>Smoother scrolling and animation on high refresh rate displays under Wayland.</li>
+          <li>The translucent sidebar works again on KDE Plasma 6.8.</li>
         </ul>
       </description>
     </release>
