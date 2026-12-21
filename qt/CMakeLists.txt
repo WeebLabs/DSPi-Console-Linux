@@ -99,10 +99,10 @@ add_test(NAME update_tests COMMAND update_tests)
 # `cmake --install` lays out a system install; `cpack -G DEB` / `cpack -G RPM`
 # build the packages (packaging/linux/build-release.sh runs them).
 if(UNIX AND NOT APPLE)
-    # The version the app reports, e.g. 1.1.6-beta4
+    # The version the app reports, e.g. 1.1.7-beta3
     file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp _ver REGEX "setApplicationVersion\\(\"[^\"]+\"\\)")
     string(REGEX REPLACE ".*setApplicationVersion\\(\"([^\"]+)\"\\).*" "\\1" DSPI_VERSION "${_ver}")
-    # Packages sort a pre-release before its release with ~: 1.1.6~beta4 < 1.1.6
+    # Packages sort a pre-release before its release with ~: 1.1.7~beta3 < 1.1.7
     string(REPLACE "-" "~" DSPI_PKG_VERSION "${DSPI_VERSION}")
 
     set(PKG ${CMAKE_SOURCE_DIR}/../packaging/linux)
@@ -117,7 +117,7 @@ if(UNIX AND NOT APPLE)
     set(CPACK_PACKAGE_VENDOR "WeebLabs")
     set(CPACK_PACKAGE_CONTACT "WeebLabs <https://github.com/WeebLabs/DSPi-Console-Linux>")
     set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Control application for the DSPi audio processor")
-    set(CPACK_PACKAGE_DESCRIPTION "DSPi Console configures and tunes a DSPi, open source DSP firmware for the Raspberry Pi Pico: parametric EQ, crossovers, routing, delay, effects, limiters, control surfaces and firmware updates, applied live over USB.")
+    set(CPACK_PACKAGE_DESCRIPTION "DSPi Console configures and tunes a DSPi, open source DSP firmware for the Raspberry Pi Pico: parametric EQ, crossovers, routing, delay, effects, limiters, control surfaces and firmware updates, applied live over USB or Wi-Fi. DSPi Link shares a DSPi with other Consoles, phones and browsers on the local network.")
     set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/WeebLabs/DSPi-Console-Linux")
     set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
     set(CPACK_STRIP_FILES ON)
@@ -128,7 +128,12 @@ if(UNIX AND NOT APPLE)
     set(CPACK_DEBIAN_PACKAGE_SECTION sound)
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "qml-module-qtquick2, qml-module-qtquick-window2, qml-module-qtquick-layouts, qml-module-qtquick-controls2, qml-module-qtquick-templates2, qml-module-qtqml, qml-module-qt-labs-settings, qml-module-qt-labs-platform, libqt5svg5 | libqt5svg5t64, qtwayland5")
-    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "kwayland-integration, xdg-desktop-portal, udisks2")
+    # Avahi: DSPi Link advertises and finds hubs through the system's mDNS
+    # responder (over D-Bus), and falls back to its own where none runs.
+    # The tray needs a StatusNotifierItem host; GNOME has one only with the
+    # AppIndicator extension.
+    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "kwayland-integration, xdg-desktop-portal, udisks2, avahi-daemon")
+    set(CPACK_DEBIAN_PACKAGE_SUGGESTS "gnome-shell-extension-appindicator")
     set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${PKG}/postinst;${PKG}/postrm")
 
     # Fedora: library dependencies are found automatically
@@ -138,7 +143,10 @@ if(UNIX AND NOT APPLE)
     set(CPACK_RPM_PACKAGE_GROUP "Applications/Multimedia")
     set(CPACK_RPM_PACKAGE_URL "https://github.com/WeebLabs/DSPi-Console-Linux")
     set(CPACK_RPM_PACKAGE_REQUIRES "qt5-qtdeclarative, qt5-qtquickcontrols2, qt5-qtsvg, qt5-qtwayland")
-    set(CPACK_RPM_PACKAGE_SUGGESTS "kwayland-integration, xdg-desktop-portal, udisks2")
+    # Fedora 42's CMake (3.31) has no CPACK_RPM_PACKAGE_RECOMMENDS; this
+    # line lands in the spec's preamble on every version
+    set(CPACK_RPM_SPEC_MORE_DEFINE "Recommends: avahi")
+    set(CPACK_RPM_PACKAGE_SUGGESTS "kwayland-integration, xdg-desktop-portal, udisks2, gnome-shell-extension-appindicator")
     set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE ${PKG}/postinst)
     set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE ${PKG}/postrm)
     # Don't claim ownership of system directories

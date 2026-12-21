@@ -21,7 +21,10 @@ export EXTRA_PLATFORM_PLUGINS="libqwayland-generic.so;libqwayland-egl.so"
 export EXTRA_QT_PLUGINS="waylandcompositor;svg"
 cp qt/dspi-console.svg build/dspi-console.svg
 cp build/DSPiConsole build/dspi-console
+# QtDBus carries the tray icon (StatusNotifierItem) and the portal dialogs.
+# The platform plugins pull it in already; naming it keeps it there.
 "$tools/linuxdeploy-x86_64.AppImage" --appdir AppDir -e build/dspi-console \
+    -l /usr/lib/x86_64-linux-gnu/libQt5DBus.so.5 \
     -d packaging/linux/dspi-console.desktop -i build/dspi-console.svg --plugin qt
 
 # KDE window effects (blur, shadow) load these at run time

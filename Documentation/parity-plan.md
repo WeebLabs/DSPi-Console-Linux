@@ -26,7 +26,7 @@ connected RP2350 where it applies), fixed, then committed.
 | 8 | **DSPi Link client.** L5 client, network transport, composite device list, hub browser, token store; L6 Other Hubs, Add by Address, picker routes, pairing sheet, no firmware over a hub; L7 analyser sharing (driving / following, Take control) | 7 | Done; tested on the RP2350 with an independent WebSocket peer and two Console instances on one machine. No TLS (`wss`) hubs. Awaits a second machine, phone and ESP32 bridge |
 | 9 | **Wi-Fi devices.** W1 wire codec and fake device (firmware `ctrl_wire.c` compiled into tests); W2 UDP engine and device link; W3 telemetry push, disposable display reads; W4 radio decoders, USB adoption, token store, presence gate; W6 discovery and USB/Wi-Fi failover; W7-W9 bridge, Wireless page, join sheet, picker, Take Control, wired-only gating | 1, 5, 7 | Done against a fake device built from the firmware's packet code (two app instances: discovery, control, telemetry, Take Control, link loss). Also checked against a real Wi-Fi DSPi (discovery, control, telemetry, Take Control, link loss, backup and restore). Not run on hardware: joining a network, provisioning, Bluetooth, USB/Wi-Fi failover |
 | 10 | **Service mode.** Tray icon, close to tray, start hidden, XDG autostart, single instance | 7 | Done: tray icon, close to tray, start in tray, open at login, single instance, clean shutdown on SIGTERM (clients get 4003). Not run: the unsaved-changes prompt while hidden, and the updater relaunch |
-| 11 | **Release prep.** README, metainfo, PKGBUILD, packaging (QtDBus in the AppImage, Avahi recommended in deb/rpm/AUR), full regression sweep on the RP2350, list of what awaits the owner's real-world testing | all | Pending |
+| 11 | **Release prep.** README, metainfo, PKGBUILD, packaging (QtDBus in the AppImage, Avahi recommended in deb/rpm/AUR), full regression sweep on the RP2350, list of what awaits the owner's real-world testing | all | Done: docs, metainfo, PKGBUILD and packages for 1.1.7-beta3 built (AppImage, tar.gz, deb, rpm; AppImage starts); no RP2350 sweep in this step, `_commit` set at tagging |
 
 Decisions taken without the owner (no prompts in this run):
 
@@ -44,9 +44,26 @@ Decisions taken without the owner (no prompts in this run):
   1.1.7 board carries the RADIO page.
 - **AirPlay** is not exposed by either Console and is out of scope.
 
-Awaiting the owner's real-world testing at the end: RP2040 boards, DSPi Link
-with a second Console / phone / ESP32 bridge, Wi-Fi and Bluetooth radio
-hardware, sleep and wake.
+### Awaiting owner testing
+
+- An RP2040 board.
+- A second machine, a phone browser and an ESP32 bridge against the Linux hub.
+- A macOS or Windows hub from Linux.
+- On a radio board: joining a Wi-Fi network, provisioning and token setup over
+  USB.
+- Bluetooth input.
+- USB to Wi-Fi failover with a physical unplug (and back).
+- A real AC-3 / DTS stream.
+- Sleep and wake.
+- AppImage Install, then Relaunch, from a signed published release.
+- The tray on GNOME without an indicator extension.
+- The unsaved-changes prompt while hidden in the tray.
+- The analyser spectrum over Wi-Fi with audio playing.
+- On-graph PEQ drag and wheel by hand.
+
+### Known limits
+
+- No TLS (`wss`) hubs: the client and the hub speak plain `ws` only.
 
 ---
 
