@@ -31,8 +31,9 @@ public:
 
     // Blur behind `region` (window coordinates) of a shown window. The window
     // must be asked to draw a frame afterwards: the region takes effect with
-    // the surface's next commit.
-    void setRegion(QWindow *window, const QRegion &region);
+    // the surface's next commit. False when the window has no surface yet
+    // (just shown, not yet exposed): ask again once it is exposed.
+    bool setRegion(QWindow *window, const QRegion &region);
     // The window's surface is going away (hidden or destroyed)
     void forget(QWindow *window);
 

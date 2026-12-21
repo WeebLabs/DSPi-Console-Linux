@@ -75,15 +75,15 @@ void WaylandBlur::capabilities(quint32 flags)
     if (onChanged) onChanged();
 }
 
-void WaylandBlur::setRegion(QWindow *window, const QRegion &region)
+bool WaylandBlur::setRegion(QWindow *window, const QRegion &region)
 {
-    if (!m_manager || !m_blur || !window || !window->isVisible()) return;
+    if (!m_manager || !m_blur || !window || !window->isVisible()) return false;
     ext_background_effect_surface_v1 *effect = m_surfaces.value(window);
     if (!effect) {
         // One effect object per surface: asking twice is a protocol error
         auto *surface = static_cast<wl_surface *>(
             QGuiApplication::platformNativeInterface()->nativeResourceForWindow("surface", window));
-        if (!surface) return;
+        if (!surface) return false;
         effect = ext_background_effect_manager_v1_get_background_effect(m_manager, surface);
         m_surfaces.insert(window, effect);
     }
@@ -91,6 +91,7 @@ void WaylandBlur::setRegion(QWindow *window, const QRegion &region)
     for (const QRect &rect : region) wl_region_add(r, rect.x(), rect.y(), rect.width(), rect.height());
     ext_background_effect_surface_v1_set_blur_region(effect, r);
     wl_region_destroy(r);
+    return true;
 }
 
 void WaylandBlur::forget(QWindow *window)

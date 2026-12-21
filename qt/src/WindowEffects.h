@@ -7,6 +7,7 @@
 #include <QRect>
 #include <QRegion>
 #include <QSet>
+#include <QHash>
 
 class QWindow;
 class WaylandBlur;
@@ -49,6 +50,8 @@ public:
     Q_INVOKABLE bool systemMove(QWindow *window);
     Q_INVOKABLE bool systemResize(QWindow *window, int edges);
 
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 signals:
     void blurAvailableChanged();
 
@@ -68,6 +71,8 @@ private:
 
     WaylandBlur *m_extBlur = nullptr;
     QSet<QWindow *> m_extTracked;
+    // Regions asked for before the window had a surface, applied on expose
+    QHash<QWindow *, QRegion> m_extPending;
 
     bool m_blurAvailable = false;
     bool m_polling = false;

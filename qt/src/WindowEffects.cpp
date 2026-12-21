@@ -6,6 +6,7 @@
 #include "WaylandBlur.h"
 #endif
 
+#include <QEvent>
 #include <QTimer>
 #include <QWindow>
 #include <QColor>
@@ -61,6 +62,22 @@ bool WindowEffects::blurNow()
 #endif
 }
 
+bool WindowEffects::eventFilter(QObject *watched, QEvent *event)
+{
+#ifdef HAS_EXT_BLUR
+    if (event->type() == QEvent::Expose && !m_extPending.isEmpty()) {
+        auto *window = static_cast<QWindow *>(watched);
+        auto it = m_extPending.find(window);
+        if (it != m_extPending.end() && window->isExposed()) {
+            const QRegion region = it.value();
+            m_extPending.erase(it);
+            setBlurRegion(window, region);
+        }
+    }
+#endif
+    return QObject::eventFilter(watched, event);
+}
+
 void WindowEffects::setBlurRegion(QWindow *window, const QRegion &region)
 {
 #ifdef HAS_EXT_BLUR
@@ -69,17 +86,24 @@ void WindowEffects::setBlurRegion(QWindow *window, const QRegion &region)
             // A Wayland surface goes when its window is hidden; the effect
             // object goes with it, and the next show makes a new one
             m_extTracked.insert(window);
+            window->installEventFilter(this);
             connect(window, &QWindow::visibleChanged, this, [this, window](bool visible) {
-                if (!visible) m_extBlur->forget(window);
+                if (!visible) { m_extBlur->forget(window); m_extPending.remove(window); }
             });
             connect(window, &QObject::destroyed, this, [this, window]() {
                 m_extBlur->forget(window);
                 m_extTracked.remove(window);
+                m_extPending.remove(window);
             });
         }
-        m_extBlur->setRegion(window, region);
-        // The region goes out with the surface's next commit
-        window->requestUpdate();
+        if (m_extBlur->setRegion(window, region)) {
+            m_extPending.remove(window);
+            // The region goes out with the surface's next commit
+            window->requestUpdate();
+        } else if (window->isVisible()) {
+            // Shown but no surface yet: it comes with the first expose
+            m_extPending.insert(window, region);
+        }
         return;
     }
 #endif
