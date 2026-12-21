@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crate::link::frames::{CmdRequest, CmdResponse, Direction};
+use crate::link::frames::{CmdRequest, CmdResponse, Direction, SessionId};
 use crate::link::messages::{DeviceInfo, DeviceProtocol, DeviceState, LinkKind};
 use crate::link::status::LinkStatus;
 
@@ -194,6 +194,20 @@ pub trait HubDevice: Send + Sync {
     /// documentation.
     fn execute(&self, request: &CmdRequest) -> CmdResponse {
         execute_paged(self, request)
+    }
+
+    /// [`HubDevice::execute`] on behalf of `session`. A device that
+    /// attributes its own notifications records the session as the writer
+    /// of a SET; the default ignores it.
+    fn execute_as(&self, request: &CmdRequest, _session: SessionId) -> CmdResponse {
+        self.execute(request)
+    }
+
+    /// True when the device works out who caused each notification itself
+    /// and hands the hub every packet with its origin
+    /// (`LinkHub::ingest_attributed`), so the router keeps no writer queue.
+    fn attributes_writes(&self) -> bool {
+        false
     }
 
     /// Where to send notification packets; `None` stops them. The hub sets

@@ -10,11 +10,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use rusb::{DeviceHandle, GlobalContext};
 
+use crate::attribution::{WriterFifo, ATTRIBUTION_WINDOW};
+use crate::link::hub::router::is_non_notifying_set;
+use crate::link::client::notices::{self, lock_text};
 use crate::protocol::{REQ_TYPE_IN, REQ_TYPE_OUT};
 use crate::registry::vc;
 use crate::transport::*;
@@ -62,6 +65,71 @@ struct Inner {
     commands: Option<CommandSet>,
 }
 
+/// Who gets this board's notifications, and who wrote what: shared with the
+/// endpoint reader.
+///
+/// Every SET reaching the board (the local UI's and, while the board is
+/// shared, every hub session's) is recorded under the device lock just
+/// before it goes out, so the queue is in the order the board ran them; the
+/// reader gives each host-sourced notification to the oldest writer still
+/// within the window. The local UI drops the echo of its own writes
+/// (origin 1) and applies everyone else's; the hub relays each packet to
+/// its clients with the same origin (macOS: the local UI is session 1 on
+/// the hub, which attributes every write on the board).
+struct Delivery {
+    sink: Arc<dyn NotificationSink>,
+    writers: Mutex<WriterFifo>,
+    /// The hub sharing this board, if any.
+    tap: Mutex<Option<Arc<dyn LinkTap>>>,
+    /// The local UI is on this board (not on one reached through a hub
+    /// while this one stays shared).
+    local: AtomicBool,
+}
+
+impl Delivery {
+    fn tap(&self) -> Option<Arc<dyn LinkTap>> {
+        self.tap.lock().unwrap().clone()
+    }
+
+    /// One packet from the endpoint (keep-alives already dropped).
+    fn packet(&self, p: &[u8]) {
+        let local = self.local.load(Ordering::SeqCst);
+        if local {
+            self.sink.record(p);
+        }
+        if p.len() < 4 || p[0] != 0x02 {
+            return;
+        }
+        let origin = match attribution_source(p) {
+            Some(src) if USB_OWN_SOURCES.contains(&src) => {
+                self.writers.lock().unwrap().consume(Instant::now(), ATTRIBUTION_WINDOW)
+            }
+            _ => 0,
+        };
+        if local {
+            self.sink.deliver(p, origin);
+        }
+        if let Some(tap) = self.tap() {
+            tap.notification(p, origin);
+        }
+    }
+
+    /// Records `session` as the writer of `req` if it is a SET the board
+    /// notifies.
+    fn record(&self, req: &CmdRequest, session: SessionId) -> Option<crate::attribution::WriterToken> {
+        if req.dir != Dir::Set || is_non_notifying_set(req.id()) {
+            return None;
+        }
+        Some(self.writers.lock().unwrap().record(session, req.id(), req.w_value as u32, Instant::now()))
+    }
+
+    fn rollback(&self, token: Option<crate::attribution::WriterToken>) {
+        if let Some(t) = token {
+            self.writers.lock().unwrap().rollback(t);
+        }
+    }
+}
+
 /// One open DSPi on USB. Dropped (or `close`d) when the connection ends; a
 /// new connection is a new transport with a new generation.
 pub struct UsbTransport {
@@ -77,7 +145,7 @@ pub struct UsbTransport {
     /// a paged request.
     legacy_vid: bool,
     reader: Mutex<Option<NotifyReader>>,
-    sink: Arc<dyn NotificationSink>,
+    delivery: Arc<Delivery>,
 }
 
 fn status_for(e: rusb::Error) -> VcStatus {
@@ -96,7 +164,8 @@ impl UsbTransport {
     /// Wrap an opened handle with interface 2 claimed, probe what the board
     /// speaks (retrying while it boots), read its command set if paged and
     /// start the notification reader. Blocks for up to about 1.5 s.
-    pub fn open(handle: DeviceHandle<GlobalContext>, legacy_vid: bool, sink: Arc<dyn NotificationSink>) -> Arc<Self> {
+    /// `local`: the UI is on this board (see [`UsbTransport::set_local_delivery`]).
+    pub fn open(handle: DeviceHandle<GlobalContext>, legacy_vid: bool, sink: Arc<dyn NotificationSink>, local: bool) -> Arc<Self> {
         let t = Arc::new(Self {
             handle: Arc::new(handle),
             bus: Mutex::new(()),
@@ -105,7 +174,12 @@ impl UsbTransport {
             connected: AtomicBool::new(true),
             legacy_vid,
             reader: Mutex::new(None),
-            sink,
+            delivery: Arc::new(Delivery {
+                sink,
+                writers: Mutex::new(WriterFifo::default()),
+                tap: Mutex::new(None),
+                local: AtomicBool::new(local),
+            }),
         });
         for delay in OPEN_PROBE_DELAYS_MS {
             if delay > 0 {
@@ -123,6 +197,68 @@ impl UsbTransport {
     pub fn close(&self) {
         self.connected.store(false, Ordering::SeqCst);
         self.reader.lock().unwrap().take();
+        self.delivery.tap.lock().unwrap().take();
+    }
+
+    /// Whether the local UI gets this board's notifications (and logs them in
+    /// the Interrupt Monitor). Off while it drives a board through a hub and
+    /// this one stays open only to be shared.
+    pub fn set_local_delivery(&self, on: bool) {
+        self.delivery.local.store(on, Ordering::SeqCst);
+    }
+
+    /// One request of `session` under the bus lock, recorded as a writer.
+    fn exec_recorded(&self, req: &CmdRequest, session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let token = self.delivery.record(req, session);
+        let r = self.exec_locked(req);
+        if r.is_err() {
+            self.delivery.rollback(token);
+        }
+        r
+    }
+
+    /// The hub's checks for a command of the local UI, when it shares this
+    /// board.
+    fn admit_local(&self, req: &CmdRequest) -> LocalAdmission {
+        match self.delivery.tap() {
+            Some(tap) => tap.admit_local(req),
+            None => LocalAdmission::Run,
+        }
+    }
+
+    /// STORE.ALL_PARAMS_CHUNK GETs at offsets 0, 2048, ... under one hold of
+    /// the device lock. Offset 0 snapshots the parameters on the device.
+    fn read_bulk_unchecked(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let off = out.len();
+            let n = BULK_CHUNK_SIZE.min(len - off);
+            let chunk = self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16))?;
+            if chunk.is_empty() {
+                return Err(VcStatus::Error);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    fn write_bulk_recorded(&self, blob: &[u8], session: SessionId) -> VcStatus {
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        // One image, one BULK_INVALIDATED (source BULK_SET) once the last
+        // chunk lands: one writer.
+        let token = self.delivery.record(&CmdRequest::set(&vc::STORE::ALL_PARAMS, 0, &[]), session);
+        for (i, part) in blob.chunks(BULK_CHUNK_SIZE).enumerate() {
+            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * BULK_CHUNK_SIZE) as u16, part)) {
+                self.delivery.rollback(token);
+                return s;
+            }
+        }
+        VcStatus::Ok
     }
 
     /// One probe attempt; records the outcome (and the command set of a
@@ -151,7 +287,7 @@ impl UsbTransport {
             // Notifications only from a board that speaks the paged protocol
             let mut reader = self.reader.lock().unwrap();
             if reader.is_none() {
-                *reader = Some(NotifyReader::start(Arc::clone(&self.handle), Arc::clone(&self.sink)));
+                *reader = Some(NotifyReader::start(Arc::clone(&self.handle), Arc::clone(&self.delivery)));
             }
         }
         outcome
@@ -237,41 +373,91 @@ impl Transport for UsbTransport {
         self.connected.load(Ordering::SeqCst)
     }
 
+    /// The local UI's command. While the board is shared, the hub's lock
+    /// and analyser arbitration apply to it as to any session.
     fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-        self.exec_locked(req)
+        match self.admit_local(req) {
+            LocalAdmission::Run => self.exec_recorded(req, USB_SESSION),
+            LocalAdmission::AnswerOk => Ok(Vec::new()),
+            LocalAdmission::Locked => {
+                notices::shared().post_lock(lock_text::LOCKED);
+                Err(VcStatus::Locked)
+            }
+        }
     }
 
-    /// STORE.ALL_PARAMS_CHUNK GETs at offsets 0, 2048, ... under one hold of
-    /// the device lock. Offset 0 snapshots the parameters on the device.
-    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
-        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let off = out.len();
-            let n = BULK_CHUNK_SIZE.min(len - off);
-            let chunk = self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16))?;
-            if chunk.is_empty() {
-                return Err(VcStatus::Error);
-            }
-            out.extend_from_slice(&chunk);
+    /// A hub session's command; the hub's router already checked it.
+    fn exec_as(&self, req: &CmdRequest, session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        if session == USB_SESSION {
+            return self.exec(req);
         }
-        out.truncate(len);
-        Ok(out)
+        self.exec_recorded(req, session)
+    }
+
+    /// The whole image for the local UI (the hub's lock applies).
+    fn read_bulk(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
+        if self.admit_local(&CmdRequest::get(&vc::STORE::ALL_PARAMS, 0, len.min(u16::MAX as usize) as u16)) == LocalAdmission::Locked {
+            notices::shared().post_lock(lock_text::LOCKED);
+            return Err(VcStatus::Locked);
+        }
+        self.read_bulk_unchecked(len)
+    }
+
+    fn read_bulk_as(&self, len: usize, session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        if session == USB_SESSION {
+            return self.read_bulk(len);
+        }
+        self.read_bulk_unchecked(len)
     }
 
     /// STORE.ALL_PARAMS_CHUNK SETs in order under one hold of the device
     /// lock; the device applies the image once the last chunk lands.
     fn write_bulk(&self, blob: &[u8]) -> VcStatus {
-        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
-        for (i, part) in blob.chunks(BULK_CHUNK_SIZE).enumerate() {
-            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * BULK_CHUNK_SIZE) as u16, part)) {
-                return s;
+        let whole = CmdRequest::set(&vc::STORE::ALL_PARAMS, 0, &[]);
+        match self.admit_local(&whole) {
+            LocalAdmission::Run | LocalAdmission::AnswerOk => self.write_bulk_recorded(blob, USB_SESSION),
+            LocalAdmission::Locked => {
+                notices::shared().post_lock(lock_text::LOCKED);
+                VcStatus::Locked
             }
         }
-        VcStatus::Ok
+    }
+
+    fn write_bulk_as(&self, blob: &[u8], session: SessionId) -> VcStatus {
+        if session == USB_SESSION {
+            return self.write_bulk(blob);
+        }
+        self.write_bulk_recorded(blob, session)
+    }
+
+    fn set_link_tap(&self, tap: Option<Arc<dyn LinkTap>>) {
+        *self.delivery.tap.lock().unwrap() = tap;
+    }
+
+    fn attributes_writes(&self) -> bool {
+        true
+    }
+
+    /// The hub's lock, as the local UI, while the board is shared; with no
+    /// hub there is nobody to lock out.
+    fn acquire_lock(&self, _reason: &str, timeout: Duration) -> bool {
+        notices::shared().note(lock_text::LOCKED);
+        match self.delivery.tap() {
+            Some(tap) => {
+                let ok = tap.acquire_local_lock(timeout);
+                if !ok {
+                    notices::shared().post_lock(lock_text::LOCKED);
+                }
+                ok
+            }
+            None => true,
+        }
+    }
+
+    fn release_lock(&self) {
+        if let Some(tap) = self.delivery.tap() {
+            tap.release_local_lock();
+        }
     }
 
     fn protocol(&self) -> ProtocolState {
@@ -315,12 +501,12 @@ struct NotifyReader {
 }
 
 impl NotifyReader {
-    fn start(handle: Arc<DeviceHandle<GlobalContext>>, sink: Arc<dyn NotificationSink>) -> Self {
+    fn start(handle: Arc<DeviceHandle<GlobalContext>>, delivery: Arc<Delivery>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("dspi-notify".into())
-            .spawn(move || notify_loop(&handle, sink.as_ref(), &flag))
+            .spawn(move || notify_loop(&handle, &delivery, &flag))
             .ok();
         Self { stop, thread }
     }
@@ -335,7 +521,7 @@ impl Drop for NotifyReader {
     }
 }
 
-fn notify_loop(handle: &DeviceHandle<GlobalContext>, sink: &dyn NotificationSink, stop: &AtomicBool) {
+fn notify_loop(handle: &DeviceHandle<GlobalContext>, delivery: &Delivery, stop: &AtomicBool) {
     let mut buf = [0u8; NOTIFY_PACKET_MAX];
     while !stop.load(Ordering::SeqCst) {
         match handle.read_bulk(NOTIFY_ENDPOINT, &mut buf, NOTIFY_READ_TIMEOUT) {
@@ -344,10 +530,7 @@ fn notify_loop(handle: &DeviceHandle<GlobalContext>, sink: &dyn NotificationSink
             Ok(n) if n > 1 => {
                 let p = &buf[..n];
                 debug!("Notification {p:02x?}");
-                sink.record(p);
-                if n >= 4 && p[0] == 0x02 {
-                    sink.deliver(p, attributed_origin(p, USB_SESSION, &USB_OWN_SOURCES));
-                }
+                delivery.packet(p);
             }
             Ok(_) | Err(rusb::Error::Timeout) | Err(rusb::Error::Interrupted) => {}
             Err(rusb::Error::Pipe) => {
@@ -367,6 +550,90 @@ fn notify_loop(handle: &DeviceHandle<GlobalContext>, sink: &dyn NotificationSink
 mod tests {
     use super::*;
     use crate::types::PlatformInfo;
+
+    #[derive(Default)]
+    struct Collect {
+        delivered: Mutex<Vec<(Vec<u8>, SessionId)>>,
+        recorded: Mutex<usize>,
+    }
+
+    impl NotificationSink for Collect {
+        fn deliver(&self, packet: &[u8], origin: SessionId) {
+            self.delivered.lock().unwrap().push((packet.to_vec(), origin));
+        }
+        fn record(&self, _packet: &[u8]) {
+            *self.recorded.lock().unwrap() += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct Tap(Mutex<Vec<SessionId>>);
+
+    impl LinkTap for Tap {
+        fn notification(&self, _packet: &[u8], origin: SessionId) {
+            self.0.lock().unwrap().push(origin);
+        }
+        fn admit_local(&self, _req: &CmdRequest) -> LocalAdmission {
+            LocalAdmission::Run
+        }
+        fn acquire_local_lock(&self, _timeout: Duration) -> bool {
+            true
+        }
+        fn release_local_lock(&self) {}
+    }
+
+    fn param_changed(seq: u8, source: u8) -> Vec<u8> {
+        vec![0x02, 0x02, 0, seq, 16, 0, 4, 0, source, 0, 0, 0, 0, 0, 0xA0, 0xC1]
+    }
+
+    fn delivery(local: bool) -> (Delivery, Arc<Collect>, Arc<Tap>) {
+        let sink = Arc::new(Collect::default());
+        let tap = Arc::new(Tap::default());
+        let d = Delivery {
+            sink: sink.clone(),
+            writers: Mutex::new(WriterFifo::default()),
+            tap: Mutex::new(Some(tap.clone() as Arc<dyn LinkTap>)),
+            local: AtomicBool::new(local),
+        };
+        (d, sink, tap)
+    }
+
+    /// The board's writers in the order they reached it: the local UI's
+    /// echo is its own (1), a hub session's is that session's, and a knob
+    /// is nobody's. The hub gets each with the same origin.
+    #[test]
+    fn notifications_carry_the_writer_to_the_ui_and_the_hub() {
+        let (d, sink, tap) = delivery(true);
+        let vol = CmdRequest::set(&vc::ROUTE::USER_VOLUME, 0, &[0, 0, 0xA0, 0xC1]);
+        d.record(&vol, USB_SESSION);
+        d.record(&CmdRequest::set(&vc::ROUTE::USER_VOLUME, 1, &[0; 4]), 7);
+        assert!(d.record(&CmdRequest::set(&vc::MEAS::RTA_STOP, 0, &[]), 7).is_none(), "never notifies");
+        d.packet(&param_changed(1, PARAM_SRC_HOST_SET));
+        d.packet(&param_changed(2, PARAM_SRC_HOST_SET));
+        d.packet(&param_changed(3, 0));
+        let origins: Vec<_> = sink.delivered.lock().unwrap().iter().map(|(_, o)| *o).collect();
+        assert_eq!(origins, vec![USB_SESSION, 7, 0]);
+        assert_eq!(*tap.0.lock().unwrap(), vec![USB_SESSION, 7, 0]);
+        assert!(is_own_write(origins[0], USB_SESSION) && !is_own_write(origins[1], USB_SESSION));
+    }
+
+    #[test]
+    fn a_board_kept_open_for_sharing_feeds_only_the_hub() {
+        let (d, sink, tap) = delivery(false);
+        d.packet(&param_changed(1, 0));
+        assert!(sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(*sink.recorded.lock().unwrap(), 0, "nor the Interrupt Monitor");
+        assert_eq!(tap.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_write_gives_its_attribution_back() {
+        let (d, sink, _) = delivery(true);
+        let t = d.record(&CmdRequest::set(&vc::ROUTE::USER_VOLUME, 0, &[0; 4]), 9);
+        d.rollback(t);
+        d.packet(&param_changed(1, PARAM_SRC_HOST_SET));
+        assert_eq!(sink.delivered.lock().unwrap()[0].1, 0);
+    }
 
     /// The STALL path of `exec_locked`: LAST_RESULT only for a paged request
     /// to a paged board, matched to the request it explains.

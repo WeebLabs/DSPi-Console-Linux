@@ -25,7 +25,9 @@ Item {
     function report(status, what) {
         if (status === 0) return
         errorDialog.title = what + " Failed"
-        errorDialog.message = "The device reported error " + status + "."
+        // 0xFE: another console held the device lock and nothing was sent
+        errorDialog.message = status === 0xFE ? dspiLink.lockRefusal() + "."
+                                              : "The device reported error " + status + "."
         errorDialog.open()
     }
 

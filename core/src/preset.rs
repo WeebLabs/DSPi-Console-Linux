@@ -39,7 +39,18 @@ impl DspiCore {
     // Preset Save / Load / Delete
     // ═══════════════════════════════════════════════════════════════
 
+    /// Save live state to `slot` under the device lock (spec 7.7, macOS
+    /// dbbab79), so no other session's write lands in the snapshot.
+    /// `PRESET_STATUS_LOCKED` when another session holds the lock; nothing
+    /// is sent then.
     pub fn save_preset(&mut self, slot: u8) -> Result<u8> {
+        self.with_device_lock("Saving preset", Duration::from_secs(5), |c| c.save_preset_unlocked(slot))
+            .unwrap_or(Ok(PRESET_STATUS_LOCKED))
+    }
+
+    /// The save itself, for callers that already hold the lock. Taking it
+    /// again would release it early, since a release is not counted.
+    pub(crate) fn save_preset_unlocked(&mut self, slot: u8) -> Result<u8> {
         let status = self.preset_action(&vc::STORE::PRESET_SAVE, slot)?;
         if status == PRESET_OK {
             // Wait for the flash write: the slot shows up as occupied.
@@ -86,15 +97,23 @@ impl DspiCore {
     /// `source` stays active (as the macOS Console does). Each deferred save
     /// must finish (the device reports that slot active) before the next is
     /// sent, or the second would replace the first's pending slot.
+    ///
+    /// One lock covers both saves and both waits, so no other session can
+    /// write between the destination and source snapshots.
     pub fn copy_preset(&mut self, source: u8, dest: u8) -> Result<u8> {
-        let status = self.save_preset(dest)?;
+        self.with_device_lock("Copying preset", Duration::from_secs(10), |c| c.copy_preset_unlocked(source, dest))
+            .unwrap_or(Ok(PRESET_STATUS_LOCKED))
+    }
+
+    fn copy_preset_unlocked(&mut self, source: u8, dest: u8) -> Result<u8> {
+        let status = self.save_preset_unlocked(dest)?;
         if status != PRESET_OK {
             return Ok(status);
         }
         if !self.wait_for(|c| Ok(c.get_preset_active()? == dest)) {
             return Ok(0xFF);
         }
-        let status = self.save_preset(source)?;
+        let status = self.save_preset_unlocked(source)?;
         if status == PRESET_OK {
             self.wait_for(|c| Ok(c.get_preset_active()? == source));
             self.state.active_preset_slot = source;

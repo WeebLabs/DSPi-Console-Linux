@@ -41,6 +41,7 @@ use self::poll::{PollConfig, PollGrant, PollRequest, PollScheduler};
 use self::registry::{board_name, board_name_payload, DeviceRegistry, RegisteredDevice, RegistryEvent, RenameOutcome};
 use self::relay::{NotifyRelay, RelayItem, RelayQueue, Waker};
 use self::router::{session_ids, CommandRouter, RouterConfig, RouterSession};
+pub use self::router::LocalAdmission;
 use self::snapshot::{DeviceSnapshot, SnapshotCache};
 
 /// The longest lock a session may take (spec 7.7).
@@ -486,6 +487,17 @@ impl LinkHub {
     /// keeps the snapshot current, and relays it (v2 only) to every session.
     /// Returns the origin. Called by the device's sink, or by its owner.
     pub fn ingest(&self, packet: &[u8]) -> SessionId {
+        self.ingest_with(packet, None)
+    }
+
+    /// [`LinkHub::ingest`] for a device that attributes its own
+    /// notifications ([`HubDevice::attributes_writes`]): `origin` is the
+    /// session the device found for the packet.
+    pub fn ingest_attributed(&self, packet: &[u8], origin: SessionId) -> SessionId {
+        self.ingest_with(packet, Some(origin))
+    }
+
+    fn ingest_with(&self, packet: &[u8], known_origin: Option<SessionId>) -> SessionId {
         let (router, handle, serial) = {
             let a = self.attachment.lock().unwrap();
             if a.device.is_none() {
@@ -494,11 +506,13 @@ impl LinkHub {
             (a.router.clone(), a.handle, a.serial.clone())
         };
         // The device only says a packet was host-written; which session's
-        // write it was, only the router knows.
-        let origin = if is_host_sourced(packet) {
-            router.as_ref().map_or(0, |r| r.consume_attribution(self.config.attribution_window))
-        } else {
-            0
+        // write it was, only the router (or the device itself) knows.
+        let origin = match known_origin {
+            Some(o) => o,
+            None if is_host_sourced(packet) => {
+                router.as_ref().map_or(0, |r| r.consume_attribution(self.config.attribution_window))
+            }
+            None => 0,
         };
         if packet.len() < 2 || packet[0] != 0x02 || packet[1] == 0x00 {
             return origin;
@@ -1007,6 +1021,44 @@ impl LinkHub {
             }),
         );
         LinkStatus::OK
+    }
+
+    /// The local UI (session 1, admin) takes the attached board's lock, as
+    /// the macOS local session does on its own hub. True when granted, or
+    /// when no board is attached (nobody to lock out).
+    pub fn acquire_local_lock(&self, timeout: Duration) -> bool {
+        let (router, handle) = self.current_router();
+        let Some(router) = router else { return true };
+        if !router.acquire_lock(session_ids::LOCAL, timeout.min(MAX_LOCK_TIMEOUT)) {
+            return false;
+        }
+        self.publish_lock_holder(&router, handle);
+        let w = self.weak.clone();
+        self.timers.after(
+            timeout.min(MAX_LOCK_TIMEOUT) + Duration::from_millis(50),
+            Box::new(move || {
+                if let Some(h) = w.upgrade() {
+                    h.publish_lock_holder(&router, handle);
+                }
+            }),
+        );
+        true
+    }
+
+    pub fn release_local_lock(&self) {
+        let (router, handle) = self.current_router();
+        if let Some(r) = router {
+            r.release_lock(session_ids::LOCAL);
+            self.publish_lock_holder(&r, handle);
+        }
+    }
+
+    /// A command of the local UI that goes straight to the shared USB board:
+    /// the router's checks for session 1 (lock, analyser STOP arbitration).
+    /// Run when no board is attached.
+    pub fn admit_local(&self, request: &CmdRequest) -> LocalAdmission {
+        let (router, _) = self.current_router();
+        router.map_or(LocalAdmission::Run, |r| r.admit_local(request))
     }
 
     /// `lock.release`; a no-op unless this session holds it.

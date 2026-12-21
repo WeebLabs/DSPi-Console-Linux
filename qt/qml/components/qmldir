@@ -58,3 +58,6 @@ InstallWritingCard 1.0 InstallWritingCard.qml
 AppButton 1.0 AppButton.qml
 DashboardLayoutPopup 1.0 DashboardLayoutPopup.qml
 singleton MacColors 1.0 MacColors.qml
+TextEntry 1.0 TextEntry.qml
+PairingDialog 1.0 PairingDialog.qml
+RtaFollowingRow 1.0 RtaFollowingRow.qml

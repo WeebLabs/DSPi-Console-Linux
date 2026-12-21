@@ -115,6 +115,13 @@
         <file>icons/speaker.svg</file>
         <file>icons/waveform.svg</file>
         <file>icons/xmark.svg</file>
+        <file>icons/lock.svg</file>
+        <file>icons/lock-open.svg</file>
+        <file>icons/network.svg</file>
+        <file>icons/desktop.svg</file>
+        <file>icons/bridge.svg</file>
+        <file>icons/person.svg</file>
+        <file>icons/people.svg</file>
         <file>qml/components/ToolHeader.qml</file>
         <file>qml/components/ParamRow.qml</file>
         <file>qml/components/ChannelChips.qml</file>
@@ -145,6 +152,7 @@
         <file>qml/settings/pages/AboutPage.qml</file>
         <file>qml/settings/pages/SoftwareUpdatePage.qml</file>
         <file>qml/settings/pages/AdvancedPage.qml</file>
+        <file>qml/settings/pages/NetworkingPage.qml</file>
         <file>qml/settings/pages/GlobalParametersPage.qml</file>
         <file>qml/settings/pages/GraphingPage.qml</file>
         <file>qml/settings/pages/SpectrumPage.qml</file>
@@ -187,6 +195,9 @@
         <file>qml/components/MacColors.qml</file>
         <file>qml/components/ActionMenu.qml</file>
         <file>qml/components/AppDialog.qml</file>
+        <file>qml/components/TextEntry.qml</file>
+        <file>qml/components/PairingDialog.qml</file>
+        <file>qml/components/RtaFollowingRow.qml</file>
         <file>qml/components/FilterTypeMenu.qml</file>
         <file>qml/components/SidebarPicker.qml</file>
         <file>qml/components/PresetMenu.qml</file>

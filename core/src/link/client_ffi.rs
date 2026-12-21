@@ -12,9 +12,10 @@
 //! `DSPI_LINK_REMOTE_EVENT_*`, called on a core thread (forward it to the UI
 //! thread, and re-read only what the bits name).
 //!
-//! The core's device slot holds either a USB board or one remote board.
-//! Selecting a remote route closes the USB board; selecting a USB board
-//! (here or with `dspi_select_device`) lets go of the remote one. After a
+//! The UI drives either a USB board or one remote board. Selecting a remote
+//! route keeps an open USB board open for this Console's hub to share (as
+//! macOS does) but takes the UI off it; selecting a USB board (here or with
+//! `dspi_select_device`) lets go of the remote one. After a
 //! `DSPI_LINK_REMOTE_EVENT_SELECTION`, reload the device state exactly as
 //! after `dspi_select_device`.
 //!
@@ -150,8 +151,11 @@ pub(crate) fn local_changed(core: *mut FfiCore) {
         let dm = &c.device_manager;
         let mut devices: Vec<String> = dm.known_devices().iter().map(|d| d.serial_str().to_owned()).collect();
         devices.sort();
-        let open = dm.usb_transport().and(dm.selected_serial().map(str::to_owned));
-        (devices, open, dm.remote_serial().is_some())
+        // A USB board kept open for sharing while the UI is on a remote one
+        // is not the UI's selection.
+        let remote = dm.remote_serial().is_some();
+        let open = if remote { None } else { dm.usb_serial().map(str::to_owned) };
+        (devices, open, remote)
     });
     if !remote {
         // The core let go of the remote board itself (dspi_select_device,

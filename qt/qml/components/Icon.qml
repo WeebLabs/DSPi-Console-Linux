@@ -101,6 +101,13 @@ Item {
         "bubble": '<path d="M4.5 4.5h15A1.5 1.5 0 0 1 21 6v9a1.5 1.5 0 0 1-1.5 1.5H10.5l-4.5 3.5v-3.5H4.5A1.5 1.5 0 0 1 3 15V6a1.5 1.5 0 0 1 1.5-1.5z"/><line x1="7" y1="8.5" x2="17" y2="8.5"/><line x1="7" y1="12.2" x2="13.5" y2="12.2"/>',
         "spatial": '<circle cx="12" cy="12" r="9.5"/><line x1="7" y1="12" x2="17" y2="12"/><polyline points="9.5,9.5 7,12 9.5,14.5"/><polyline points="14.5,9.5 17,12 14.5,14.5"/>',
         "cursor-click": '<path d="M10 10l3.2 10 1.9-4.2 4.2-1.9z"/><line x1="4" y1="9.5" x2="6.5" y2="9.5"/><line x1="9.5" y1="4" x2="9.5" y2="6.5"/><line x1="5.6" y1="5.6" x2="7.3" y2="7.3"/><line x1="13.4" y1="5.6" x2="11.9" y2="7.1"/>',
+        "lock": '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>',
+        "lock-open": '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 7.6-1.7"/>',
+        "network": '<circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="18.5" r="2.2"/><circle cx="19" cy="18.5" r="2.2"/><path d="M12 7.2v5.3"/><path d="M12 12.5l-5.4 4.4"/><path d="M12 12.5l5.4 4.4"/>',
+        "desktop": '<rect x="3" y="4" width="18" height="12.5" rx="1.5"/><line x1="8.5" y1="20.5" x2="15.5" y2="20.5"/><line x1="12" y1="16.5" x2="12" y2="20.5"/>',
+        "bridge": '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18.5" r="2"/><circle cx="19" cy="18.5" r="2"/><path d="M11 6.8l-5 9.9" stroke-dasharray="1.6 2.4"/><path d="M13 6.8l5 9.9" stroke-dasharray="1.6 2.4"/><path d="M7.2 18.5h9.6" stroke-dasharray="1.6 2.4"/>',
+        "people": '<circle cx="9" cy="8.5" r="3.2"/><path d="M3 19.5a6 6 0 0 1 12 0"/><circle cx="16.5" cy="9" r="2.6"/><path d="M16.5 14a5 5 0 0 1 4.8 5.5"/>',
+        "person": '<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="10" r="3.2"/><path d="M6.4 18.6a7 7 0 0 1 11.2 0"/>',
         "arrow-down-circle": '<circle cx="12" cy="12" r="9"/><line x1="12" y1="7.5" x2="12" y2="16"/><polyline points="8.2,12.5 12,16.3 15.8,12.5"/>'
     })
 

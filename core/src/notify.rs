@@ -204,10 +204,14 @@ impl DspiCore {
 
         // Echoes of our own writes are already in the state.
         let session = self.device_manager.session();
+        // A Link client checks the firmware's sequence itself and turns a gap
+        // into one BULK_INVALIDATED (its synthetic packet carries seq 0):
+        // checking again here would re-read twice.
+        let remote = self.device_manager.transport().is_some_and(|t| t.caps().is_remote);
         for n in &packets {
             let p = &n.packet;
             let own = is_own_write(n.origin, session);
-            if hub.sequence_gap(p[3]) {
+            if !remote && hub.sequence_gap(p[3]) {
                 refresh = true;
             }
             match p[1] {
@@ -260,7 +264,7 @@ impl DspiCore {
                 // console now drives the analyser, which we follow
                 EVT_RTA_CONFIG => {
                     if let Some((config, _source)) = crate::rta::RtaConfig::from_notification(p) {
-                        self.device_manager.rta_hub().announced(config, own);
+                        self.device_manager.rta_hub().announced_from(config, own, n.origin);
                     }
                     if !own {
                         r.flags |= NOTIFY_RTA_CONFIG;

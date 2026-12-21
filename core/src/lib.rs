@@ -9,6 +9,7 @@
 
 #![allow(private_interfaces)] // FfiCore is intentionally opaque via raw pointers
 
+pub mod attribution;
 pub mod bandwriter;
 pub mod pinio;
 pub mod pinmap;
@@ -109,6 +110,12 @@ where
     let ffi = unsafe { &*ptr };
     let mut guard = ffi.inner.lock().expect("DspiCore mutex poisoned");
     f(&mut guard)
+}
+
+/// The open board's command handle, taken under the core's lock and used
+/// after it is released: for reads that need nothing else of the core.
+fn device_of(core: *mut FfiCore) -> Option<transport::Device> {
+    with_core(core, |c| c.dev().ok())
 }
 
 fn with_core_const<F, R>(ptr: *const FfiCore, f: F) -> R
@@ -334,7 +341,10 @@ pub extern "C" fn dspi_apply_all_params(core: *mut FfiCore) -> bool {
 /// Fetch device status into `out_status`. Returns true on success.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_status(core: *mut FfiCore, out_status: *mut SystemStatus) -> bool {
-    with_core(core, |c| match c.fetch_status() {
+    // The read runs without the core's lock: safe from a worker thread, and
+    // the UI's getters never wait on the network for it.
+    let Some((dev, n)) = with_core(core, |c| c.dev().ok().map(|d| (d, c.state.num_channels as usize))) else { return false };
+    match commands::read_status(&dev, n) {
         Ok(status) => {
             if !out_status.is_null() {
                 unsafe { *out_status = status };
@@ -342,7 +352,7 @@ pub extern "C" fn dspi_fetch_status(core: *mut FfiCore, out_status: *mut SystemS
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Pointer to the cached state. Valid until the next mutating FFI call.
@@ -617,13 +627,14 @@ pub extern "C" fn dspi_fetch_limiter_meter(core: *mut FfiCore, out_gr: *mut f32)
     if out_gr.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_limiter_meter() {
+    let Some((dev, n)) = with_core(core, |c| c.dev().ok().map(|d| (d, c.state.num_output_channels as usize))) else { return false };
+    match commands::read_limiter_meter(&dev, n) {
         Ok(gr) => {
             unsafe { std::slice::from_raw_parts_mut(out_gr, MAX_OUTPUTS) }.copy_from_slice(&gr);
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -776,7 +787,8 @@ pub extern "C" fn dspi_check_core1_conflict(core: *mut FfiCore, output: u8) -> i
 
 #[no_mangle]
 pub extern "C" fn dspi_clear_clips(core: *mut FfiCore) -> bool {
-    with_core(core, |c| c.clear_clips().is_ok())
+    // Without the core's lock, as the meter read it follows.
+    device_of(core).is_some_and(|d| d.send_ok(&registry::vc::MEAS::CLIP_CLEAR, 0, &[]).is_ok())
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1442,13 +1454,14 @@ pub extern "C" fn dspi_fetch_stats(core: *mut FfiCore, out: *mut crate::stats::S
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_stats() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_stats() {
         Ok(v) => {
             unsafe { *out = v };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// One REQ_GET_STATUS u32 counter (STAT_*).
@@ -1471,13 +1484,14 @@ pub extern "C" fn dspi_fetch_buffer_stats(core: *mut FfiCore, out: *mut stats::B
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_buffer_stats() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_buffer_stats() {
         Ok(s) => {
             unsafe { *out = s };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Re-express a buffer stats packet against the 512-frame output ring
@@ -1510,14 +1524,15 @@ pub extern "C" fn dspi_fetch_ring_health(core: *mut FfiCore, out: *mut stats::Ri
     if out.is_null() {
         return -1;
     }
-    with_core(core, |c| match c.fetch_ring_health() {
+    let Some(dev) = device_of(core) else { return -1 };
+    match dev.fetch_ring_health() {
         Ok(Some(h)) => {
             unsafe { *out = h };
             1
         }
         Ok(None) => 0,
         Err(_) => -1,
-    })
+    }
 }
 
 /// Restart the buffer watermarks.
@@ -1593,13 +1608,14 @@ pub extern "C" fn dspi_fetch_spdif_rx_status(core: *mut FfiCore, out: *mut stats
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_spdif_rx_status() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_spdif_rx_status() {
         Ok(s) => {
             unsafe { *out = s };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// `out` receives 24 bytes of IEC 60958 channel status.
@@ -1608,13 +1624,14 @@ pub extern "C" fn dspi_fetch_spdif_rx_channel_status(core: *mut FfiCore, out: *m
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_spdif_rx_channel_status() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_spdif_rx_channel_status() {
         Ok(b) => {
             unsafe { std::slice::from_raw_parts_mut(out, 24) }.copy_from_slice(&b);
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// GPIO of S/PDIF receiver `index`; false if it has none.
@@ -1623,13 +1640,14 @@ pub extern "C" fn dspi_fetch_spdif_rx_pin(core: *mut FfiCore, index: u8, out: *m
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_spdif_rx_pin(index) {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_spdif_rx_pin(index) {
         Ok(p) => {
             unsafe { *out = p };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1717,6 +1735,8 @@ pub extern "C" fn dspi_config_import(core: *mut FfiCore, text: *const c_char, op
     let out = match presetfile::parse(c_str(text).unwrap_or("")) {
         Err(e) => serde_json::json!({ "ok": false, "error": e }),
         Ok(v) => match with_core(core, |c| c.import_preset(&v, options)) {
+            Ok(r) if r.locked_out => serde_json::json!({ "ok": false, "lockedOut": true,
+                "error": format!("The configuration was not applied: {}.", link::client::lock::refusal_message()) }),
             Ok(r) => serde_json::json!({ "ok": true, "lines": r.lines, "clean": r.clean, "links": r.links,
                                          "hardwareWritten": r.hardware_written }),
             Err(e) => serde_json::json!({ "ok": false, "error": format!("The device could not be written: {e}.") }),

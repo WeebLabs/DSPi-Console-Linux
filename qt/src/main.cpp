@@ -38,6 +38,8 @@
 #include "WindowEffects.h"
 #include "TextFocusReleaser.h"
 #include "AppUpdater.h"
+#include "LinkController.h"
+#include <QStandardPaths>
 
 static void setPlatformDarkMode()
 {
@@ -240,6 +242,26 @@ int main(int argc, char *argv[])
 #endif
     app.setApplicationName("DSPi Console");
     app.setOrganizationName("DSPi");
+
+    // Options for running a second instance on one machine (testing DSPi
+    // Link): --profile <name> keeps its own settings and Link files,
+    // --no-usb leaves USB boards alone, --link-port <port> shares on that
+    // port from the start.
+    int linkPort = 0;
+    {
+        const QStringList args = app.arguments();
+        for (int i = 1; i < args.size(); i++) {
+            const QString a = args.at(i);
+            if (a == QLatin1String("--profile") && i + 1 < args.size()) {
+                const QString profile = args.at(++i).trimmed();
+                if (!profile.isEmpty()) app.setApplicationName(QStringLiteral("DSPi Console (%1)").arg(profile));
+            } else if (a == QLatin1String("--no-usb")) {
+                DSPiBridge::setUsbDisabled(true);
+            } else if (a == QLatin1String("--link-port") && i + 1 < args.size()) {
+                linkPort = args.at(++i).toInt();
+            }
+        }
+    }
     app.setApplicationVersion("1.1.7-beta3");   // firmware release this Console targets
 #ifndef Q_OS_MACOS
     // The Wayland app id, matched to dspi-console.desktop for the taskbar icon
@@ -392,6 +414,9 @@ int main(int argc, char *argv[])
     MonitorModel monitor(&bridge);
     ConfigFiles configFiles(&bridge);
     AppUpdater updater;
+    // DSPi Link: started after the bridge has opened its USB board, stopped
+    // (clients get 4003) before the bridge frees the core
+    LinkController link(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation), linkPort);
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("bridge", &bridge);
@@ -411,6 +436,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("monitor", &monitor);
     engine.rootContext()->setContextProperty("configFiles", &configFiles);
     engine.rootContext()->setContextProperty("updater", &updater);
+    engine.rootContext()->setContextProperty("dspiLink", &link);
     engine.rootContext()->setContextProperty("isMacOS", isMacOS);
 #ifdef Q_OS_MACOS
     // The native Console's colours, read by the MacColors singleton
@@ -443,5 +469,7 @@ int main(int argc, char *argv[])
     windowEffects.decorate(mainWindow, mainWindow->property("sidebarWidth").toInt(), true);
 #endif
 
-    return app.exec();
+    const int code = app.exec();
+    link.shutdown();
+    return code;
 }

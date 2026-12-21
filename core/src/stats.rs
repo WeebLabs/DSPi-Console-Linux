@@ -262,10 +262,13 @@ impl StatsSnapshot {
     }
 }
 
-impl DspiCore {
+/// The Statistics window's reads need only the device, so they run without
+/// the core's lock (a board reached over the network can take a while to
+/// answer, and the UI's getters must not wait for it).
+impl crate::transport::Device {
     /// Every counter of the Statistics window: one read of each struct.
     pub fn fetch_stats(&self) -> Result<StatsSnapshot> {
-        let dev = self.dev()?;
+        let dev = self;
         let mut s = StatsSnapshot::default();
         if let Ok(d) = dev.poll(&vc::SYS::SYSTEM_STATUS, 0, 16) {
             s.apply_system(&d);
@@ -277,6 +280,56 @@ impl DspiCore {
             s.apply_usb(&d);
         }
         Ok(s)
+    }
+
+    pub fn fetch_buffer_stats(&self) -> Result<BufferStats> {
+        let b = self.poll(&vc::SYS::BUFFER_STATS, 0, 44)?;
+        BufferStats::parse(&b).ok_or(DeviceError::ShortRead { expected: 44, actual: b.len() })
+    }
+
+    /// The output ring health. `Ok(None)` on firmware without the latency
+    /// setting (the status read is the feature gate, as on macOS); `Err`
+    /// when a read timed out, so the window keeps what it showed.
+    pub fn fetch_ring_health(&self) -> Result<Option<RingHealth>> {
+        let dev = self;
+        let lost = |r: &Result<Vec<u8>>| matches!(r, Err(DeviceError::Status(crate::transport::VcStatus::Timeout)));
+        let lat = dev.poll(&vc::OUTPUT::LATENCY_STATUS, 0, 12);
+        if lost(&lat) {
+            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
+        }
+        let Some(latency) = lat.ok().as_deref().and_then(crate::types::LatencyStatus::parse) else {
+            return Ok(None);
+        };
+        let pipe = dev.poll(&vc::SYS::PIPELINE_STATS, 0, 24);
+        let usb = dev.poll(&vc::SYS::USB_AUDIO_STATUS, 0, 16);
+        if lost(&pipe) || lost(&usb) {
+            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
+        }
+        Ok(Some(RingHealth::build(&latency, pipe.ok().as_deref(), usb.ok().as_deref())))
+    }
+
+    pub fn fetch_spdif_rx_status(&self) -> Result<SpdifRxStatus> {
+        let b = self.poll(&vc::INPUT::SPDIF_RX_STATUS, 0, 16)?;
+        SpdifRxStatus::parse(&b).ok_or(DeviceError::ShortRead { expected: 16, actual: b.len() })
+    }
+
+    /// The 24 bytes of IEC 60958 channel status of the locked S/PDIF input.
+    pub fn fetch_spdif_rx_channel_status(&self) -> Result<[u8; 24]> {
+        let b = self.get_min(&vc::INPUT::SPDIF_RX_CH_STATUS, 0, 24)?;
+        let mut out = [0u8; 24];
+        out.copy_from_slice(&b[..24]);
+        Ok(out)
+    }
+
+    /// GPIO of S/PDIF receiver `index` (0-3).
+    pub fn fetch_spdif_rx_pin(&self, index: u8) -> Result<u8> {
+        Ok(self.get_min(&vc::INPUT::SPDIF_RX_PIN, index as u16, 1)?[0])
+    }
+}
+
+impl DspiCore {
+    pub fn fetch_stats(&self) -> Result<StatsSnapshot> {
+        self.dev()?.fetch_stats()
     }
 
     /// One status counter (`STAT_*`), from the SYS telemetry it moved to.
@@ -313,29 +366,11 @@ impl DspiCore {
     }
 
     pub fn fetch_buffer_stats(&self) -> Result<BufferStats> {
-        let b = self.dev()?.poll(&vc::SYS::BUFFER_STATS, 0, 44)?;
-        BufferStats::parse(&b).ok_or(DeviceError::ShortRead { expected: 44, actual: b.len() })
+        self.dev()?.fetch_buffer_stats()
     }
 
-    /// The output ring health. `Ok(None)` on firmware without the latency
-    /// setting (the status read is the feature gate, as on macOS); `Err`
-    /// when a read timed out, so the window keeps what it showed.
     pub fn fetch_ring_health(&self) -> Result<Option<RingHealth>> {
-        let dev = self.dev()?;
-        let lost = |r: &Result<Vec<u8>>| matches!(r, Err(DeviceError::Status(crate::transport::VcStatus::Timeout)));
-        let lat = dev.poll(&vc::OUTPUT::LATENCY_STATUS, 0, 12);
-        if lost(&lat) {
-            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
-        }
-        let Some(latency) = lat.ok().as_deref().and_then(crate::types::LatencyStatus::parse) else {
-            return Ok(None);
-        };
-        let pipe = dev.poll(&vc::SYS::PIPELINE_STATS, 0, 24);
-        let usb = dev.poll(&vc::SYS::USB_AUDIO_STATUS, 0, 16);
-        if lost(&pipe) || lost(&usb) {
-            return Err(DeviceError::Status(crate::transport::VcStatus::Timeout));
-        }
-        Ok(Some(RingHealth::build(&latency, pipe.ok().as_deref(), usb.ok().as_deref())))
+        self.dev()?.fetch_ring_health()
     }
 
     /// Start the buffer watermarks again from now.
@@ -344,21 +379,15 @@ impl DspiCore {
     }
 
     pub fn fetch_spdif_rx_status(&self) -> Result<SpdifRxStatus> {
-        let b = self.dev()?.poll(&vc::INPUT::SPDIF_RX_STATUS, 0, 16)?;
-        SpdifRxStatus::parse(&b).ok_or(DeviceError::ShortRead { expected: 16, actual: b.len() })
+        self.dev()?.fetch_spdif_rx_status()
     }
 
-    /// The 24 bytes of IEC 60958 channel status of the locked S/PDIF input.
     pub fn fetch_spdif_rx_channel_status(&self) -> Result<[u8; 24]> {
-        let b = self.get_min(&vc::INPUT::SPDIF_RX_CH_STATUS, 0, 24)?;
-        let mut out = [0u8; 24];
-        out.copy_from_slice(&b[..24]);
-        Ok(out)
+        self.dev()?.fetch_spdif_rx_channel_status()
     }
 
-    /// GPIO of S/PDIF receiver `index` (0-3).
     pub fn fetch_spdif_rx_pin(&self, index: u8) -> Result<u8> {
-        Ok(self.get_min(&vc::INPUT::SPDIF_RX_PIN, index as u16, 1)?[0])
+        self.dev()?.fetch_spdif_rx_pin(index)
     }
 }
 

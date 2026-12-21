@@ -58,6 +58,11 @@ AppWindow {
         case "idle": case "waitingForBoard":
             if (confirmed) return { icon: "search", spin: true, title: "Looking for the board",
                 text: "Waiting for it to appear in bootloader mode. If nothing happens after a few seconds, unplug the board, hold BOOTSEL, and plug it back in." }
+            // A board on a DSPi Link hub: the install copies to a drive on
+            // this computer, so it is updated where it is plugged in (macOS
+            // isRemoteBoard)
+            if (bridge.isRemote) return { icon: "network", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
+                text: "This board is connected to " + (bridge.remoteHubName !== "" ? "\"" + bridge.remoteHubName + "\"" : "another computer") + " and can only be updated over USB. Update it with DSPi Console on the computer it is plugged into, or plug it into this computer." }
             if (connected) return { icon: "check-circle", tint: isMacOS ? MacColors.accent : "#3a96ff", title: "Ready when you are",
                 text: "Click " + primaryTitle + " to begin. The device will restart into bootloader mode, and audio will stop until the update finishes. Nothing is written without this click." }
             return { icon: "plug", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Connect a board",
@@ -278,7 +283,9 @@ AppWindow {
                     visible: win.phase !== "verified" && win.phase !== "failed" && win.phase !== "writing" && win.phase !== "waitingForDevice"
                     text: win.primaryTitle
                     primary: true
-                    enabled: !win.confirmed
+                    // A remote board can't be updated from here: arming would
+                    // only wait for a local drive that never appears
+                    enabled: !win.confirmed && !bridge.isRemote
                     onClicked: win.start()
                 }
             }

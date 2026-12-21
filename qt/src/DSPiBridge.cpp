@@ -11,8 +11,10 @@
 #include <QFile>
 #include <QProcess>
 #include <QTemporaryFile>
+#include <QThreadPool>
 #include <cstring>
 #include <cmath>
+#include <array>
 
 // Channel colors matching the macOS Console's ChannelPalette.
 static const char *kInputColors[MAX_INPUTS] = {
@@ -36,6 +38,8 @@ static const char *kOutputColors[MAX_OUTPUTS] = {
     "#D97390", // OUT7 - rose
     "#F299A6", // OUT8 - pink
 };
+
+bool DSPiBridge::s_usbDisabled = false;
 
 DSPiBridge::DSPiBridge(QObject *parent)
     : QObject(parent)
@@ -97,6 +101,9 @@ DSPiBridge::~DSPiBridge()
 {
     if (m_statusTimer) m_statusTimer->stop();
     if (m_hotplugTimer) m_hotplugTimer->stop();
+    // A remote board's meters are read on the pool: let the read finish
+    // before the core goes
+    QThreadPool::globalInstance()->waitForDone(3000);
     if (m_core) dspi_core_free(m_core);
 }
 
@@ -179,14 +186,18 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
             emit self->deviceArrived(ser);
             // The core reconnects a returning device by itself, but its state
             // has to be read again, so (re)select whenever nothing is selected.
-            if (self->m_selectedSerial.isEmpty() || !self->deviceOpen())
+            // A board reached through a hub stays in use (the core reopened
+            // a returning USB board for sharing only).
+            if (!self->m_isRemote && (self->m_selectedSerial.isEmpty() || !self->deviceOpen()))
                 self->selectDevice(ser);
+            emit self->usbChanged();
         }, Qt::QueuedConnection);
     } else {
         QMetaObject::invokeMethod(self, [self, ser]() {
-            if (self->m_selectedSerial == ser) {
+            if (self->m_selectedSerial == ser && !self->m_isRemote) {
                 dspi_disconnect(self->m_core);
                 self->m_selectedSerial.clear();
+                self->m_linkKey.clear();
                 self->loadPinMap();
                 self->markAllDirty();
                 emit self->stateChanged();
@@ -194,6 +205,7 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
             }
             self->scanDevices();
             emit self->deviceDeparted(ser);
+            emit self->usbChanged();
         }, Qt::QueuedConnection);
     }
 }
@@ -256,7 +268,15 @@ void DSPiBridge::setNotice(const QString &text, const QString &detail, int ms, i
 
 void DSPiBridge::showNotice(const QString &text, const QString &detail, int seconds, int lines)
 {
+    if (!m_noticeIcon.isEmpty()) { m_noticeIcon.clear(); emit noticeChanged(); }
     setNotice(text, detail, qMax(1, seconds) * 1000, qBound(1, lines, 2));
+}
+
+void DSPiBridge::showLockNotice(const QString &text)
+{
+    if (text.isEmpty()) return;
+    if (m_noticeIcon != QLatin1String("lock")) { m_noticeIcon = QStringLiteral("lock"); emit noticeChanged(); }
+    setNotice(text, QString(), 4000, 1);   // LOCK_NOTICE_SECONDS
 }
 
 // ── Names ──
@@ -478,8 +498,50 @@ void DSPiBridge::processNotifications()
 void DSPiBridge::pollStatus()
 {
     if (!usable()) return;
+    bool anyLimiter = false;
+    for (int o = 0; o < state()->num_output_channels; o++)
+        anyLimiter |= state()->limiter_enabled[o];
+    const bool limiterTick = anyLimiter && (++m_pollTick % 4) == 0;
+    if (!anyLimiter) memset(m_limiterGR, 0, sizeof(m_limiterGR));
+
+    if (m_isRemote) {
+        // Over a hub a read can take a while: never on the UI thread, one at
+        // a time, and dropped if the board changed meanwhile (macOS 0adb7f1)
+        if (m_statusInFlight) return;
+        m_statusInFlight = true;
+        FfiCore *core = m_core;
+        const quint64 generation = m_loadGeneration;
+        QThreadPool::globalInstance()->start([this, core, generation, limiterTick]() {
+            SystemStatus st {};
+            const bool ok = dspi_fetch_status(core, &st);
+            if (ok && st.clip_flags) dspi_clear_clips(core);
+            float gr[MAX_OUTPUTS] = {};
+            const bool grOk = ok && limiterTick && dspi_fetch_limiter_meter(core, gr);
+            std::array<float, MAX_OUTPUTS> grCopy;
+            std::copy(gr, gr + MAX_OUTPUTS, grCopy.begin());
+            QMetaObject::invokeMethod(this, [this, ok, st, grOk, grCopy, generation, limiterTick]() {
+                if (generation != m_loadGeneration) return;
+                m_statusInFlight = false;
+                if (ok && usable()) applyStatus(st, grOk, grCopy.data(), limiterTick);
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
+
     SystemStatus newStatus;
-    if (dspi_fetch_status(m_core, &newStatus)) {
+    if (!dspi_fetch_status(m_core, &newStatus)) return;
+    if (newStatus.clip_flags) dspi_clear_clips(m_core);
+    float gr[MAX_OUTPUTS];
+    const bool grOk = limiterTick && dspi_fetch_limiter_meter(m_core, gr);
+    applyStatus(newStatus, grOk, gr, limiterTick);
+}
+
+// One meter reading: clips latched, limiter gain reduction, the decode
+// state re-read when the live input count disagrees with it
+void DSPiBridge::applyStatus(SystemStatus newStatus, bool limiterRead, const float *gr, bool limiterTick)
+{
+    Q_UNUSED(limiterTick);
+    {
         // Clip flags are sticky on the device. Latch each clip here with a
         // timestamp and read-then-clear the device flags, so a clip marker
         // clears itself 10 s after the last clip (as on the macOS Console).
@@ -487,7 +549,6 @@ void DSPiBridge::pollStatus()
         if (newStatus.clip_flags) {
             for (int w = 0; w < MAX_CHANNELS; w++)
                 if ((newStatus.clip_flags >> w) & 1u) m_lastClipMs[w] = now;
-            dspi_clear_clips(m_core);
         }
         uint32_t latched = 0;
         for (int w = 0; w < MAX_CHANNELS; w++)
@@ -497,17 +558,9 @@ void DSPiBridge::pollStatus()
         bool changed = memcmp(&m_status, &newStatus, sizeof(SystemStatus)) != 0;
         m_status = newStatus;
 
-        bool anyLimiter = false;
-        for (int o = 0; o < state()->num_output_channels; o++)
-            anyLimiter |= state()->limiter_enabled[o];
-        if (anyLimiter && (++m_pollTick % 4) == 0) {
-            float gr[MAX_OUTPUTS];
-            if (dspi_fetch_limiter_meter(m_core, gr) && memcmp(gr, m_limiterGR, sizeof(gr)) != 0) {
-                memcpy(m_limiterGR, gr, sizeof(gr));
-                changed = true;
-            }
-        } else if (!anyLimiter) {
-            memset(m_limiterGR, 0, sizeof(m_limiterGR));
+        if (limiterRead && memcmp(gr, m_limiterGR, sizeof(m_limiterGR)) != 0) {
+            memcpy(m_limiterGR, gr, sizeof(m_limiterGR));
+            changed = true;
         }
         if (changed) emit statusChanged();
 
@@ -530,6 +583,7 @@ void DSPiBridge::pollStatus()
 
 void DSPiBridge::pollHotplug()
 {
+    if (s_usbDisabled) return;
     dspi_poll_hotplug(m_core);
     // Retry the scan while disconnected: covers an initial scan that ran
     // before USB enumeration finished.
@@ -1257,6 +1311,7 @@ int DSPiBridge::checkCore1Conflict(int output) {
 // ── Device management ──
 
 void DSPiBridge::scanDevices() {
+    if (s_usbDisabled) return;
     DeviceInfo devices[8];
     uint32_t count = dspi_scan_devices(m_core, devices, 8);
 
@@ -1271,7 +1326,7 @@ void DSPiBridge::scanDevices() {
     }
 
     updateInaccessible();
-    if (!deviceOpen() && !m_availableSerials.isEmpty())
+    if (!m_isRemote && !deviceOpen() && !m_availableSerials.isEmpty())
         selectDevice(m_availableSerials.first());
 }
 
@@ -1324,14 +1379,77 @@ void DSPiBridge::installUdevRule() {
 }
 
 void DSPiBridge::selectDevice(const QString &serial) {
+    if (s_usbDisabled) return;
     QByteArray utf8 = serial.toUtf8();
     if (!dspi_select_device(m_core, utf8.constData())) {
         m_connectionError = QString("Could not open DSPi %1. Check that its udev rule is installed and that no other "
                                     "program is using it. Right-click the device name to retry.").arg(serial.right(8));
         emit statusChanged();
+        emit usbChanged();
         return;
     }
+    // A USB board: whatever the hub route was, it is gone
+    const bool wasRemote = m_isRemote;
+    m_isRemote = false;
+    m_remoteHubName.clear();
+    m_routeLabel = QStringLiteral("via USB (Direct)");
+    m_linkKey = QStringLiteral("local:") + serial;
+    loadSelectedDevice(serial);
+    if (wasRemote) emit linkSelectionChanged();
+    emit usbChanged();
+}
+
+void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &routeLabel, bool reattached)
+{
+    const bool remote = sel.value("remote").toBool();
+    const QString serial = sel.value("serial").toString();
+    const bool connected = sel.value("connected").toBool();
+    const QString key = serial.isEmpty() ? QString()
+                      : (remote ? sel.value("hub_id").toString() : QStringLiteral("local")) + ':' + serial;
+    const bool changed = remote != m_isRemote || m_remoteHubName != sel.value("hub_name").toString()
+                         || m_routeLabel != routeLabel;
+    m_isRemote = remote;
+    m_remoteHubName = remote ? sel.value("hub_name").toString() : QString();
+    m_routeLabel = routeLabel;
+    if (changed) emit linkSelectionChanged();
+
+    if (key.isEmpty()) {
+        // Nothing in the slot (a cancelled pairing with no board to go back to)
+        if (!m_linkKey.isEmpty()) {
+            m_linkKey.clear();
+            m_selectedSerial.clear();
+            m_loadOk = false;
+            m_loadGeneration++;
+            loadPinMap();
+            markAllDirty();
+            emit stateChanged();
+            emit statusChanged();
+            emit devicesChanged();
+        }
+        return;
+    }
+    // Already loaded: only a board that came back online after a failed
+    // read is read again (a USB pick here was loaded by selectDevice). A
+    // remote board the core attached again (the same route picked again)
+    // starts from an empty state, so it is read again too.
+    if (key == m_linkKey && (m_loadOk || !connected) && !(reattached && remote)) {
+        emit statusChanged();
+        return;
+    }
+    m_linkKey = key;
     m_connectionError.clear();
+    loadSelectedDevice(serial);
+    if (remote && !connected) {
+        // Connecting (or the hub is away): the state arrives with the
+        // session, through the next DEVICES event
+        m_connectionError.clear();
+    }
+}
+
+void DSPiBridge::loadSelectedDevice(const QString &serial) {
+    m_connectionError.clear();
+    m_loadGeneration++;
+    m_statusInFlight = false;
 
     m_selectedSerial = serial;
     m_hardwareUnsaved = false;
@@ -1339,9 +1457,11 @@ void DSPiBridge::selectDevice(const QString &serial) {
     memset(m_limiterGR, 0, sizeof(m_limiterGR));
     memset(m_lastClipMs, 0, sizeof(m_lastClipMs));
     loadLinks();
-    if (!dspi_fetch_all(m_core)) {
+    m_loadOk = dspi_fetch_all(m_core);
+    if (!m_loadOk) {
         qWarning() << "DSPi: could not read device state for" << serial;
-        m_connectionError = "Connected, but the device's settings could not be read. Right-click the device name to retry.";
+        if (!m_isRemote)
+            m_connectionError = "Connected, but the device's settings could not be read. Right-click the device name to retry.";
     }
     else if (state()->compat != COMPAT_OK)
         qWarning() << "DSPi:" << compatMessage();
@@ -1373,6 +1493,11 @@ void DSPiBridge::selectDevice(const QString &serial) {
 void DSPiBridge::disconnectDevice() {
     dspi_disconnect(m_core);
     m_selectedSerial.clear();
+    m_linkKey.clear();
+    m_loadOk = false;
+    m_loadGeneration++;
+    if (m_isRemote) { m_isRemote = false; m_remoteHubName.clear(); emit linkSelectionChanged(); }
+    emit usbChanged();
     loadPinMap();
     markAllDirty();
     emit stateChanged();
@@ -1380,6 +1505,7 @@ void DSPiBridge::disconnectDevice() {
 }
 
 void DSPiBridge::rescan() {
+    if (s_usbDisabled) return;
     const QString previous = m_selectedSerial;
     if (deviceOpen()) disconnectDevice();
     DeviceInfo devices[8];

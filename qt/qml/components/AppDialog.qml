@@ -30,6 +30,12 @@ Popup {
     property alias inputText: input.text
     property string placeholder: ""
     property int maxLength: 31
+    // Input extras: what may be typed (a validator), a caption under the
+    // field, and whether the primary button may be pressed yet (e.g. only
+    // once a valid address or a PIN is typed)
+    property var inputValidator: null
+    property string inputCaption: ""
+    property bool primaryEnabled: true
     signal chosen(string key)
 
     parent: Overlay.overlay
@@ -136,6 +142,7 @@ Popup {
                     selectedTextColor: "white"
                     selectByMouse: true
                     maximumLength: dlg.maxLength
+                    validator: dlg.inputValidator
                     placeholderText: dlg.placeholder
                     placeholderTextColor: isMacOS ? Qt.rgba(1, 1, 1, 0.47) : Qt.rgba(1, 1, 1, 0.35)
                     onAccepted: dlg.choosePrimary()
@@ -145,6 +152,14 @@ Popup {
                         border.width: input.activeFocus ? 1.5 : 1
                         border.color: isMacOS ? (input.activeFocus ? MacColors.keyboardFocusIndicator : Qt.rgba(1, 1, 1, 0.11)) : input.activeFocus ? "#0a7cff" : Qt.rgba(1, 1, 1, 0.12)
                     }
+                }
+                Text {
+                    visible: dlg.hasInput && dlg.inputCaption !== ""
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: dlg.inputCaption
+                    font.pixelSize: 11
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
                 }
                 Rectangle {
                     visible: dlg.details.length > 0
@@ -249,6 +264,7 @@ Popup {
                     id: btn
                     readonly property string role: modelData.role || "secondary"
                     readonly property bool filled: role === "primary" || role === "destructive"
+                    readonly property bool usable: !filled || dlg.primaryEnabled
                     width: buttonRow.stacked ? buttonRow.width : buttonRow.share
                     height: 32
                     radius: 8
@@ -257,7 +273,7 @@ Popup {
                          : btnMouse.pressed ? Qt.rgba(1, 1, 1, 0.14) : btnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.09) : "transparent"
                     border.width: filled ? 0 : 1
                     border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                    opacity: isMacOS ? 1.0 : filled && btnMouse.containsMouse && !btnMouse.pressed ? 0.9 : 1.0
+                    opacity: !usable ? 0.4 : isMacOS ? 1.0 : filled && btnMouse.containsMouse && !btnMouse.pressed ? 0.9 : 1.0
                     Text {
                         id: btnText
                         anchors.centerIn: parent
@@ -273,6 +289,7 @@ Popup {
                         id: btnMouse
                         anchors.fill: parent
                         hoverEnabled: true
+                        enabled: btn.usable
                         cursorShape: Qt.PointingHandCursor
                         onClicked: dlg.choose(modelData.key)
                     }
@@ -282,6 +299,7 @@ Popup {
     }
 
     function choosePrimary() {
+        if (!primaryEnabled) return
         for (var i = 0; i < buttons.length; i++)
             if (buttons[i].role === "primary" || buttons[i].role === "destructive") { choose(buttons[i].key); return }
     }

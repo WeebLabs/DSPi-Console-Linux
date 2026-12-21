@@ -868,12 +868,14 @@ impl Composite {
     }
 }
 
-/// The prompt's text, worded from the hub's `pin_source` (spec 6.2).
+/// The prompt's text, worded from the hub's `pin_source` (spec 6.2). macOS
+/// PairingPrompt names the button "Allow a New Client", but the button on
+/// both Consoles' Networking page reads "Pair a New Client".
 pub fn pairing_instructions(hub_name: &str, pin_source_fixed: bool) -> String {
     if pin_source_fixed {
         format!("Enter the PIN of {hub_name}, the one chosen when the hub was set up.")
     } else {
-        format!("Enter the PIN shown on {hub_name}. On a DSPi Console hub, open Settings > Networking and choose Allow a New Client to show one.")
+        format!("Enter the PIN shown on {hub_name}. On a DSPi Console hub, open Settings > Networking and choose Pair a New Client to show one.")
     }
 }
 

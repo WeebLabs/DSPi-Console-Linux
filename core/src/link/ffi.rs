@@ -228,11 +228,11 @@ pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
     // The client side's device list follows the local boards too.
     super::client_ffi::local_changed(core);
     let Some(s) = service(core) else { return };
-    // Only a USB board is shared, never one reached through another hub.
+    // Only a USB board is shared, never one reached through another hub;
+    // it stays shared while the UI drives a remote board (macOS).
     let (transport, serial) = with_core(core, |c| {
         let dm = &c.device_manager;
-        let serial = if dm.remote_serial().is_some() { None } else { dm.selected_serial().map(str::to_owned) };
-        (dm.usb_transport(), serial)
+        (dm.usb_transport(), dm.usb_serial().map(str::to_owned))
     });
     s.usb_changed(transport, serial.as_deref());
 }
@@ -252,10 +252,8 @@ pub extern "C" fn dspi_link_usb_notification(core: *mut FfiCore, data: *const u8
         return;
     }
     let Some(s) = service(core) else { return };
-    // A board reached through another hub is not ours to relay.
-    if with_core(core, |c| c.device_manager.remote_serial().is_some()) {
-        return;
-    }
+    // The core's USB transport hands its packets to the hub itself, with
+    // their origin; this is for a board read some other way.
     let packet = unsafe { std::slice::from_raw_parts(data, len as usize) };
     s.usb_notification(packet);
 }

@@ -18,9 +18,46 @@ Item {
     readonly property real fixedLeft: 16 + cpuLabel.width + 8 + 6 + cpuValue.width + 12 + 16
     readonly property string serialTail: bridge.selectedSerial.slice(-8)
     // The board's own name once read (macOS deviceTitle), else "DSPi (serial tail)"
-    readonly property string boardName: bridge.knownDeviceNames[bridge.selectedSerial] || ""
+    // (a board reached only through a hub: the hub's name for it, "… via Hub")
+    readonly property string boardName: linkEntry && linkEntry.remote && (linkEntry.routes || []).length <= 1
+                                        ? linkEntry.display_name : bridge.knownDeviceNames[bridge.selectedSerial] || ""
     readonly property string fullName: boardName !== "" ? boardName
+                                     : linkEntry ? deviceTitle(linkEntry)
                                      : bridge.selectedSerial.length >= 8 ? "DSPi (" + serialTail + ")" : "DSPi"
+
+    // ── DSPi Link: every board, local and on other hubs, with its routes ──
+    readonly property bool linked: dspiLink.available
+    readonly property var linkDevices: linked ? dspiLink.devices : []
+    readonly property var linkSelection: linked ? dspiLink.selection : ({})
+    // The picker's entry for the board in use (undefined when none)
+    readonly property var linkEntry: {
+        for (var i = 0; i < linkDevices.length; i++) if (linkDevices[i].selected) return linkDevices[i]
+        return undefined
+    }
+    readonly property bool multiRoute: {
+        for (var i = 0; i < linkDevices.length; i++) if ((linkDevices[i].routes || []).length > 1) return true
+        return false
+    }
+    // Nothing selected and only remote boards listed (a cancelled pairing,
+    // say): the face asks for a pick (macOS DevicePickerButton placeholder)
+    readonly property bool placeholder: linked && !linkEntry && linkDevices.length > 0 && linkDevices[0].remote === true
+    // Boards the picker offers
+    readonly property int deviceCount: linked ? linkDevices.length : bridge.availableSerials.length
+    // A pick to offer: several boards, a board with a second route, or a
+    // board shown that is not connected (picking it again retries)
+    readonly property bool pickable: deviceCount > 1 || multiRoute || placeholder
+                                     || (deviceCount > 0 && !connected && linked)
+    // A remote board the session is still reaching, or has lost
+    readonly property bool remoteWaiting: bridge.isRemote && !connected
+
+    // macOS deviceTitle: a board's own name once read, unless it is reached
+    // only through a hub (the hub's inventory name, "… via Hub", then)
+    function deviceTitle(d) {
+        var multi = (d.routes || []).length > 1
+        var known = bridge.knownDeviceNames[d.serial] || ""
+        if ((!d.remote || multi) && known !== "") return known
+        return multi ? d.name : d.display_name
+    }
     TextMetrics { id: fullNameMetrics; font.pixelSize: 11; text: cpuRoot.fullName }
 
     Text {
@@ -102,22 +139,32 @@ Item {
             width: Math.min(implicitWidth, Math.max(40, room))
             elide: Text.ElideRight
             text: {
+                if (cpuRoot.placeholder) return "Select Device"
+                if (cpuRoot.remoteWaiting)
+                    return (cpuRoot.linkSelection.error || "") !== "" ? "Offline" : "Connecting…"
                 if (!cpuRoot.connected)
-                    return bridge.availableSerials.length > 0 ? "Disconnected"
+                    return cpuRoot.deviceCount > 0 ? "Disconnected"
                          : cpuRoot.noAccess ? "No Permission" : "No Devices"
                 if (cpuRoot.boardName !== "") return cpuRoot.boardName
                 return fullNameMetrics.advanceWidth <= room || cpuRoot.serialTail === "" ? cpuRoot.fullName : cpuRoot.serialTail
             }
             font.pixelSize: 11
-            color: isMacOS ? (!cpuRoot.connected && bridge.availableSerials.length === 0 ? MacColors.red : MacColors.label) : cpuRoot.connected ? Qt.rgba(1, 1, 1, 0.65)
-                 : bridge.availableSerials.length === 0 ? "#ff453a" : Qt.rgba(1, 1, 1, 0.45)
+            color: isMacOS ? (!cpuRoot.connected && cpuRoot.deviceCount === 0 ? MacColors.red : MacColors.label) : cpuRoot.connected ? Qt.rgba(1, 1, 1, 0.65)
+                 : cpuRoot.deviceCount === 0 ? "#ff453a" : Qt.rgba(1, 1, 1, 0.45)
         }
 
         ToolTip.visible: statusHover.containsMouse
         ToolTip.delay: 500
-        ToolTip.text: cpuRoot.connected
+        ToolTip.text: cpuRoot.remoteWaiting
+                      ? ((cpuRoot.linkSelection.error || "") !== "" ? cpuRoot.linkSelection.error
+                         : "Connecting to " + (bridge.remoteHubName || "the hub") + "…")
+                        + "\nRight-click to reconnect."
+                      : cpuRoot.connected
                       ? (cpuRoot.boardName !== "" ? cpuRoot.boardName + "\n" : "") + "Connected · Serial " + bridge.selectedSerial
-                        + (bridge.availableSerials.length > 1 ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
+                        // A board with several routes: say which one is in use (macOS "Reached …")
+                        + (cpuRoot.linkEntry && (cpuRoot.linkEntry.routes || []).length > 1 ? "\nReached " + bridge.routeLabel
+                           : bridge.isRemote ? "\nReached " + bridge.routeLabel : "")
+                        + (cpuRoot.pickable ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
                       : cpuRoot.noAccess ? "A DSPi is connected, but this app isn't allowed to open it.\nClick to install its udev rule."
                       : (bridge.connectionError || "Not connected. Right-click the device name to retry.")
     }
@@ -129,11 +176,12 @@ Item {
         anchors.margins: -4
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.RightButton
-        cursorShape: bridge.availableSerials.length > 1 || cpuRoot.noAccess ? Qt.PointingHandCursor : Qt.ArrowCursor
+        cursorShape: cpuRoot.pickable || cpuRoot.noAccess ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: {
-            if (mouse.button === Qt.RightButton) { bridge.rescan(); return }
+            // Right-click reconnects: the hub session for a remote board
+            if (mouse.button === Qt.RightButton) { if (bridge.isRemote) dspiLink.reconnect(); else bridge.rescan(); return }
             if (cpuRoot.noAccess) { root.showUdevHelp(); return }
-            if (bridge.availableSerials.length > 1) deviceMenu.toggleAt(status)
+            if (cpuRoot.pickable) deviceMenu.toggleAt(status)
         }
     }
     ChoiceMenu {
@@ -141,11 +189,37 @@ Item {
         parent: Overlay.overlay
         alignRight: true
         heading: "Devices"
-        currentValue: bridge.selectedSerial
+        // A value is "serial\nroute id"
+        currentValue: cpuRoot.linked ? (cpuRoot.linkEntry ? cpuRoot.linkEntry.serial + "\n" + (cpuRoot.linkEntry.selected_route || "") : "")
+                                     : bridge.selectedSerial
         options: {
             bridge.knownDeviceNames     // re-evaluate when a name is read
-            return bridge.availableSerials.map(function (s) { return { value: s, text: bridge.deviceTitle(s) } })
+            if (!cpuRoot.linked)
+                return bridge.availableSerials.map(function (s) { return { value: s, text: bridge.deviceTitle(s) } })
+            var out = []
+            if (cpuRoot.placeholder) out.push({ value: "-", text: "Select Device", enabled: false })
+            var list = cpuRoot.linkDevices
+            for (var i = 0; i < list.length; i++) {
+                var d = list[i], routes = d.routes || []
+                if (routes.length > 1) {
+                    // macOS: the board's row opens a submenu of its routes;
+                    // here the board is listed once per route, the route
+                    // under its name
+                    for (var r = 0; r < routes.length; r++)
+                        out.push({ value: d.serial + "\n" + routes[r].route_id, text: cpuRoot.deviceTitle(d),
+                                   detail: routes[r].label + (routes[r].reason ? " · " + routes[r].reason : "") })
+                } else {
+                    out.push({ value: d.serial + "\n" + d.route_id, text: cpuRoot.deviceTitle(d),
+                               detail: d.reason || undefined })
+                }
+            }
+            return out
         }
-        onChosen: if (value !== bridge.selectedSerial) root.switchDevice(value)
+        onChosen: {
+            if (!cpuRoot.linked) { if (value !== bridge.selectedSerial) root.switchDevice(value); return }
+            var parts = String(value).split("\n")
+            // Every pick goes through, the current one too: picking it again retries
+            root.switchDevice(parts[0], parts[1] || "")
+        }
     }
 }

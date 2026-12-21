@@ -297,7 +297,14 @@ AppWindow {
                 Stat { text: "main loop " + rta.mainLoopPercent.toFixed(1) + "%" }
                 Stat { text: "bass " + (rta.bassSaturated ? "≥" : "") + rta.bassPercent.toFixed(2) + "%" }
                 Item { Layout.fillWidth: true }
+                // Another console drives the analyser (macOS RtaStatusBar);
+                // a refused configuration still outranks it
+                RtaFollowingRow {
+                    visible: !rta.configRejected && dspiLink.rtaSharing.following === true
+                    compact: true
+                }
                 Text {
+                    visible: rta.configRejected || dspiLink.rtaSharing.following !== true
                     readonly property bool shaded: win.mode !== 0 && rta.running && rta.appliedOrder < rta.orderMax && rta.lowestShadedHz > 0
                     font.pixelSize: 11
                     elide: Text.ElideLeft

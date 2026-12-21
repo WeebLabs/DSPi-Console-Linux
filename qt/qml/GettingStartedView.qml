@@ -89,6 +89,12 @@ Rectangle {
                 text: "Waiting for it to appear in bootloader mode. If nothing happens after a few seconds, unplug it, hold BOOTSEL, and plug it back in." }
             if (connectedMatch === 1) return { icon: "check-circle", tint: isMacOS ? MacColors.green : "#32d74b", size: 36, title: "Firmware " + bundled + " already installed",
                 text: "Your DSPi is running the firmware this Console ships, so there is nothing to install. Continue to finish setup." }
+            // A board on a DSPi Link hub is updated where it is plugged in
+            // (macOS connectedDeviceCard with isRemoteBoard)
+            if ((connectedMatch === 2 || connectedMatch === 3) && bridge.isRemote) return { icon: "network",
+                tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
+                text: "Your DSPi is running firmware " + (firmware.deviceVersion || "unknown") + "; this Console pairs with " + bundled
+                      + ". It is connected to " + (bridge.remoteHubName !== "" ? "\"" + bridge.remoteHubName + "\"" : "another computer") + ", so update it with DSPi Console on the computer it is plugged into, or plug it into this computer." }
             if (connectedMatch === 2) return { icon: "arrow-up", title: "Firmware update available",
                 text: "Your DSPi is running firmware " + firmware.deviceVersion + "; this Console pairs with " + bundled
                       + ". The device will restart into bootloader mode and come back updated. Audio stops until it finishes.",

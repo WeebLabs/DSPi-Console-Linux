@@ -270,10 +270,7 @@ impl DspiCore {
 
     /// Meter levels, CPU load and clip flags (MEAS.LEVELS), one poll.
     pub fn fetch_status(&mut self) -> Result<SystemStatus> {
-        let num_ch = self.state.num_channels as usize;
-        let len = (num_ch * 2 + 7) as u16;
-        let data = self.dev()?.poll(&vc::MEAS::LEVELS, 0, len)?;
-        parse_status(&data, num_ch).ok_or(DeviceError::ShortRead { expected: len as usize, actual: data.len() })
+        read_status(&self.dev()?, self.state.num_channels as usize)
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1249,13 +1246,7 @@ impl DspiCore {
 
     /// Current gain reduction per output in dB (positive = reducing).
     pub fn fetch_limiter_meter(&mut self) -> Result<[f32; MAX_OUTPUTS]> {
-        let n = (self.state.num_output_channels as usize).min(MAX_OUTPUTS);
-        let data = self.dev()?.poll(&vc::DYN::LIMITER_METERS, 0, (n * 2) as u16)?;
-        let mut gr = [0.0f32; MAX_OUTPUTS];
-        for (k, v) in gr.iter_mut().enumerate().take(n.min(data.len() / 2)) {
-            *v = u16::from_le_bytes([data[2 * k], data[2 * k + 1]]) as f32 / 100.0;
-        }
-        Ok(gr)
+        read_limiter_meter(&self.dev()?, self.state.num_output_channels as usize)
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1699,8 +1690,24 @@ impl DspiCore {
     }
 
     /// Persist the live output config (independent mode). PRESET_* status.
+    /// Under the device lock: `PRESET_STATUS_LOCKED`, nothing sent, when
+    /// another session holds it.
     pub fn save_output_config(&mut self) -> Result<u8> {
-        self.legacy(&vc::STORE::OUTPUT_CONFIG_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
+        self.with_device_lock("Saving output configuration", Duration::from_secs(5), |c| {
+            c.legacy(&vc::STORE::OUTPUT_CONFIG_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
+        })
+        .unwrap_or(Ok(PRESET_STATUS_LOCKED))
+    }
+
+    /// Runs `body` holding the device lock (spec 7.7; macOS
+    /// `withDeviceLock`): another console cannot interleave its writes with a
+    /// flow of several. None, and `body` not run, when it was refused; the
+    /// reason is `link::client::lock::refusal_message()`. A USB board nobody
+    /// shares has no one to lock out.
+    pub fn with_device_lock<T>(&mut self, reason: &str, timeout: Duration, body: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let Some(t) = self.device_manager.transport() else { return Some(body(self)) };
+        let _guard = crate::link::client::lock::acquire(&t, reason, timeout)?;
+        Some(body(self))
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1735,12 +1742,16 @@ impl DspiCore {
     /// "Save params": save the live state to the active preset slot (the
     /// retired SAVE_PARAMS, as STORE.PRESET_ACTIVE + STORE.PRESET_SAVE).
     /// Returns a FLASH_* code.
+    /// Under the device lock, refused as FLASH_ERR_WRITE (macOS).
     pub fn save_params(&mut self) -> Result<u8> {
-        let slot = self.get_preset_active()?;
-        Ok(match self.save_preset(slot)? {
-            PRESET_OK => FLASH_OK,
-            _ => FLASH_ERR_WRITE,
+        self.with_device_lock("Saving to flash", Duration::from_secs(5), |c| {
+            let slot = c.get_preset_active()?;
+            Ok(match c.save_preset_unlocked(slot)? {
+                PRESET_OK => FLASH_OK,
+                _ => FLASH_ERR_WRITE,
+            })
         })
+        .unwrap_or(Ok(FLASH_ERR_WRITE))
     }
 
     /// Revert to saved: reload the active preset through the deferred,
@@ -1772,6 +1783,12 @@ impl DspiCore {
         let Some(t) = self.device_manager.transport() else {
             return Err(DeviceError::NotConnected);
         };
+        // A board on a DSPi Link hub would be left in BOOTSEL on the hub's
+        // side, where nothing here can flash it (macOS e5c9bbe:
+        // `enterBootloaderForInstall` refuses a remote board)
+        if t.caps().is_remote {
+            return Err(DeviceError::Status(VcStatus::Unsupported));
+        }
         match t.protocol() {
             ProtocolState::Legacy(_) => {
                 let status = t.enter_legacy_bootloader();
@@ -1779,6 +1796,12 @@ impl DspiCore {
             }
             ProtocolState::Paged { .. } => {
                 let dev = self.dev()?;
+                // Held so no other session writes to a board about to vanish;
+                // it dies with the hub's router when the board drops off the
+                // bus, or lapses (macOS `enterBootloaderForInstall`).
+                if !t.acquire_lock("Installing firmware", crate::link::client::notices::MAX_LOCK_TIMEOUT) {
+                    return Err(DeviceError::Status(VcStatus::Locked));
+                }
                 // A reboot right after the status stage can read as an error.
                 let status = dev.set(&vc::SYS::ENTER_BOOTLOADER, 0, &[], false);
                 log::info!("Bootloader request: {status:?}");
@@ -2160,4 +2183,23 @@ mod tests {
         assert!(c.set_output_latency(2).is_err());
         assert!(c.set_output_latency(6).is_ok());
     }
+}
+
+/// The meters (MEAS.LEVELS) of a board with `num_ch` channels: a read of
+/// the device only, so it runs without the core's lock.
+pub fn read_status(dev: &Device, num_ch: usize) -> Result<SystemStatus> {
+    let len = (num_ch * 2 + 7) as u16;
+    let data = dev.poll(&vc::MEAS::LEVELS, 0, len)?;
+    parse_status(&data, num_ch).ok_or(DeviceError::ShortRead { expected: len as usize, actual: data.len() })
+}
+
+/// Each output limiter's gain reduction (dB), as [`read_status`].
+pub fn read_limiter_meter(dev: &Device, outputs: usize) -> Result<[f32; MAX_OUTPUTS]> {
+    let n = outputs.min(MAX_OUTPUTS);
+    let data = dev.poll(&vc::DYN::LIMITER_METERS, 0, (n * 2) as u16)?;
+    let mut gr = [0.0f32; MAX_OUTPUTS];
+    for (k, v) in gr.iter_mut().enumerate().take(n.min(data.len() / 2)) {
+        *v = u16::from_le_bytes([data[2 * k], data[2 * k + 1]]) as f32 / 100.0;
+    }
+    Ok(gr)
 }

@@ -150,6 +150,8 @@ class DSPiBridge : public QObject
     Q_PROPERTY(QString noticeText READ noticeText NOTIFY noticeChanged)
     Q_PROPERTY(QString noticeDetail READ noticeDetail NOTIFY noticeChanged)
     Q_PROPERTY(int noticeLines READ noticeLines NOTIFY noticeChanged)
+    // "lock" for another console's device lock (macOS lock.fill), else ""
+    Q_PROPERTY(QString noticeIcon READ noticeIcon NOTIFY noticeChanged)
 
     // Board and input source names (device-global, firmware 1.1.7)
     Q_PROPERTY(bool deviceNameSupported READ deviceNameSupported NOTIFY stateChanged)
@@ -163,6 +165,12 @@ class DSPiBridge : public QObject
     // effectiveUs, targetFrames, batchFrames, pending, anySlotPwm, options:
     // [{id, flags, latencyUs, batchUs, effectiveUs}]}
     Q_PROPERTY(QVariantMap latency READ latency NOTIFY stateChanged)
+    // DSPi Link: the board in use is reached through another Console's hub
+    // (or a bridge). Wired-only settings and firmware updates are off then.
+    Q_PROPERTY(bool isRemote READ isRemote NOTIFY linkSelectionChanged)
+    Q_PROPERTY(QString remoteHubName READ remoteHubName NOTIFY linkSelectionChanged)
+    // "via USB (Direct)" / "via Studio (Hub)": the route of the board in use
+    Q_PROPERTY(QString routeLabel READ routeLabel NOTIFY linkSelectionChanged)
 
 public:
     explicit DSPiBridge(QObject *parent = nullptr);
@@ -379,6 +387,17 @@ public:
 
     Q_INVOKABLE void scanDevices();
     Q_INVOKABLE void selectDevice(const QString &serial);
+    // DSPi Link put another board or route in the core's slot (or the one
+    // in use came back online): reload as after selectDevice when it differs
+    // from what is loaded. `sel` is dspi_link_selection_json.
+    void adoptLinkSelection(const QVariantMap &sel, const QString &routeLabel, bool reattached = false);
+    bool isRemote() const { return m_isRemote; }
+    QString remoteHubName() const { return m_remoteHubName; }
+    QString routeLabel() const { return m_routeLabel; }
+    // --no-usb: this instance never opens a USB board (a second instance
+    // for testing DSPi Link on one machine). Set before constructing.
+    static void setUsbDisabled(bool off) { s_usbDisabled = off; }
+    static bool usbDisabled() { return s_usbDisabled; }
     Q_INVOKABLE void disconnectDevice();
     Q_INVOKABLE void reconnect();
 
@@ -386,6 +405,10 @@ public:
 
     // Show a transient message where refusals show (macOS notice.show)
     Q_INVOKABLE void showNotice(const QString &text, const QString &detail = QString(), int seconds = 8, int lines = 1);
+    // A command or flow refused because another console holds the device
+    // lock: shown for a few seconds with a lock (macOS DeviceLock.notice)
+    void showLockNotice(const QString &text);
+    QString noticeIcon() const { return m_noticeIcon; }
 
     // Names: the user's name when set, else the built-in one
     Q_INVOKABLE QString inputSourceTitle(int source) const;
@@ -601,6 +624,10 @@ signals:
     // A value shown on the graph changed mid-drag (output gain): redraw
     // straight away, without the full stateChanged refresh
     void previewChanged();
+    // The USB side changed (opened, closed, plugged, unplugged): the hub
+    // re-reads what it shares
+    void usbChanged();
+    void linkSelectionChanged();
 
 private slots:
     void pollStatus();
@@ -608,6 +635,15 @@ private slots:
     void processNotifications();
 
 private:
+    static bool s_usbDisabled;
+    bool m_isRemote = false;
+    QString m_remoteHubName, m_routeLabel;
+    QString m_linkKey;                 // what is loaded: "local:<serial>" / "<hub>:<serial>"
+    bool m_loadOk = false;             // its state was read
+    quint64 m_loadGeneration = 0;      // bumps on every load: stale async reads are dropped
+    bool m_statusInFlight = false;     // a remote meter read is running
+    void loadSelectedDevice(const QString &serial);
+    void applyStatus(SystemStatus newStatus, bool limiterRead, const float *gr, bool limiterTick);
     FfiCore *m_core = nullptr;
     SystemStatus m_status = {};
     QString m_selectedSerial;
@@ -675,7 +711,7 @@ private:
     bool m_resyncPending = false;
 
     void setNotice(const QString &text, const QString &detail, int ms, int lines);
-    QString m_noticeText, m_noticeDetail;
+    QString m_noticeText, m_noticeDetail, m_noticeIcon;
     int m_noticeLines = 1;
     QTimer *m_noticeTimer = nullptr;
 

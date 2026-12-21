@@ -27,10 +27,11 @@ use super::hub::device::{
     cmd, decode_name_field, execute_paged, is_whole_blob, HubDevice, HubDeviceInfo, NotificationSink, PlatformReply,
     BULK_HEADER_LEN, DEVICE_NAME_LEN, VENDOR_INTERFACE,
 };
-use super::hub::LinkHub;
+use super::frames::SessionId;
+use super::hub::{LinkHub, LocalAdmission};
 use super::messages::DeviceProtocol;
 use super::status::LinkStatus;
-use crate::transport::{self as tp, ProtocolState, Transport, VcStatus};
+use crate::transport::{self as tp, LinkTap, ProtocolState, Transport, VcStatus};
 
 /// The old 1.1.6 GET_PLATFORM opcode, the one read a legacy board takes.
 const LEGACY_GET_PLATFORM: u8 = 0x7F;
@@ -108,7 +109,7 @@ impl TransportHubDevice {
         CmdResponse { tag, status, payload: vec![] }
     }
 
-    fn whole_blob(&self, request: &CmdRequest) -> CmdResponse {
+    fn whole_blob(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
         let tag = request.tag;
         match request.direction {
             Direction::Get => {
@@ -116,7 +117,7 @@ impl TransportHubDevice {
                 // at offset 0 restarts the firmware's session, so reading the
                 // header first and then the whole image is two clean
                 // sessions, each under the transport's device lock.
-                let header = match self.transport.read_bulk(BULK_HEADER_LEN) {
+                let header = match self.transport.read_bulk_as(BULK_HEADER_LEN, session) {
                     Ok(h) if h.len() >= BULK_HEADER_LEN => h,
                     Ok(_) => return self.response(tag, LinkStatus::ERROR),
                     Err(s) => return self.response(tag, status_of(s)),
@@ -125,7 +126,7 @@ impl TransportHubDevice {
                 if total < BULK_HEADER_LEN {
                     return self.response(tag, LinkStatus::ERROR);
                 }
-                match self.transport.read_bulk(total) {
+                match self.transport.read_bulk_as(total, session) {
                     Ok(mut blob) if blob.len() >= total => {
                         blob.truncate(total);
                         // The device answers at most what was asked for.
@@ -140,7 +141,7 @@ impl TransportHubDevice {
                 if request.payload.is_empty() || request.payload.len() > u16::MAX as usize {
                     return self.response(tag, LinkStatus::ERROR);
                 }
-                match self.transport.write_bulk(&request.payload) {
+                match self.transport.write_bulk_as(&request.payload, session) {
                     VcStatus::Ok => CmdResponse { tag, status: LinkStatus::OK, payload: vec![] },
                     s => self.response(tag, status_of(s)),
                 }
@@ -163,11 +164,60 @@ impl HubDevice for TransportHubDevice {
     }
 
     fn control(&self, request: &CmdRequest) -> CmdResponse {
+        self.control_as(request, crate::link::hub::router::session_ids::INTERNAL)
+    }
+
+    fn execute(&self, request: &CmdRequest) -> CmdResponse {
+        self.execute_as(request, crate::link::hub::router::session_ids::INTERNAL)
+    }
+
+    /// A hub session's request: the transport records the session as the
+    /// writer of a SET, so its notification carries it as the origin.
+    fn execute_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
+        if is_whole_blob(request) && self.is_connected() {
+            return self.whole_blob(request, session);
+        }
+        let as_session = SessionBound { device: self, session };
+        execute_paged(&as_session, request)
+    }
+
+    fn attributes_writes(&self) -> bool {
+        self.transport.attributes_writes()
+    }
+
+    fn set_notification_sink(&self, sink: Option<NotificationSink>) {
+        *self.sink.lock().unwrap() = sink;
+    }
+}
+
+/// The device as one session sees it: `execute_paged` calls `control`.
+struct SessionBound<'a> {
+    device: &'a TransportHubDevice,
+    session: SessionId,
+}
+
+impl HubDevice for SessionBound<'_> {
+    fn info(&self) -> HubDeviceInfo {
+        self.device.info()
+    }
+    fn generation(&self) -> u64 {
+        self.device.generation
+    }
+    fn is_connected(&self) -> bool {
+        self.device.is_connected()
+    }
+    fn control(&self, request: &CmdRequest) -> CmdResponse {
+        self.device.control_as(request, self.session)
+    }
+}
+
+impl TransportHubDevice {
+    fn control_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
         let tag = request.tag;
         if !self.is_connected() {
             return CmdResponse { tag, status: LinkStatus::NO_DEVICE, payload: vec![] };
         }
-        match self.transport.exec(&to_transport(request)) {
+        match self.transport.exec_as(&to_transport(request), session) {
             Ok(mut data) => {
                 match request.direction {
                     Direction::Get => data.truncate(request.w_length as usize),
@@ -178,17 +228,46 @@ impl HubDevice for TransportHubDevice {
             Err(s) => self.response(tag, status_of(s)),
         }
     }
+}
 
-    fn execute(&self, request: &CmdRequest) -> CmdResponse {
-        if is_whole_blob(request) && self.is_connected() {
-            return self.whole_blob(request);
+/// The hub's side of a shared USB board ([`LinkTap`]): the board's
+/// notifications with their origin, and the hub's lock and analyser
+/// arbitration over the local UI's direct commands.
+struct HubTap {
+    hub: Weak<LinkHub>,
+}
+
+impl LinkTap for HubTap {
+    fn notification(&self, packet: &[u8], origin: SessionId) {
+        if let Some(h) = self.hub.upgrade() {
+            h.ingest_attributed(packet, origin);
         }
-        execute_paged(self, request)
     }
 
-    fn set_notification_sink(&self, sink: Option<NotificationSink>) {
-        *self.sink.lock().unwrap() = sink;
+    fn admit_local(&self, req: &tp::CmdRequest) -> LocalAdmission {
+        let Some(h) = self.hub.upgrade() else { return LocalAdmission::Run };
+        h.admit_local(&from_transport(req))
     }
+
+    fn acquire_local_lock(&self, timeout: Duration) -> bool {
+        self.hub.upgrade().is_none_or(|h| h.acquire_local_lock(timeout))
+    }
+
+    fn release_local_lock(&self) {
+        if let Some(h) = self.hub.upgrade() {
+            h.release_local_lock();
+        }
+    }
+}
+
+/// The tunnelled form of a transport request (for the router's checks).
+fn from_transport(r: &tp::CmdRequest) -> CmdRequest {
+    let direction = match r.dir {
+        tp::Dir::Get => Direction::Get,
+        tp::Dir::Set => Direction::Set,
+    };
+    let id = r.id();
+    CmdRequest::for_command(0, 0, id, direction, r.w_value, r.w_length, r.payload.clone())
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -289,6 +368,16 @@ pub struct UsbBinder {
 struct BinderState {
     generation: Option<u64>,
     device: Option<Arc<TransportHubDevice>>,
+    /// The transport given the hub's tap, to take it back from.
+    tapped: Option<Arc<dyn Transport>>,
+}
+
+impl BinderState {
+    fn untap(&mut self) {
+        if let Some(t) = self.tapped.take() {
+            t.set_link_tap(None);
+        }
+    }
 }
 
 impl UsbBinder {
@@ -320,6 +409,7 @@ impl UsbBinder {
                     }
                     st.generation = Some(generation);
                     st.device = None;
+                    st.untap();
                 }
                 let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 hub.detach_device();
@@ -330,6 +420,7 @@ impl UsbBinder {
                 let had = {
                     let mut st = self.state.lock().unwrap();
                     st.device = None;
+                    st.untap();
                     st.generation.take().is_some()
                 };
                 self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -341,11 +432,14 @@ impl UsbBinder {
         }
     }
 
-    /// One notification packet from the USB board.
+    /// One notification packet from the USB board, for a transport that
+    /// does not hand them to the hub itself ([`Transport::attributes_writes`]).
     pub fn ingest(&self, packet: &[u8]) {
         let device = self.state.lock().unwrap().device.clone();
         if let Some(d) = device {
-            d.deliver_notification(packet);
+            if !d.attributes_writes() {
+                d.deliver_notification(packet);
+            }
         }
     }
 
@@ -379,6 +473,16 @@ impl UsbBinder {
                         st.device = Some(Arc::clone(&device));
                         drop(st);
                         h.attach_device(device);
+                        // From here the board's notifications reach the hub
+                        // with their origin, and the hub checks the local
+                        // UI's commands.
+                        if transport.attributes_writes() {
+                            let mut st = state.lock().unwrap();
+                            if live() {
+                                transport.set_link_tap(Some(Arc::new(HubTap { hub: hub.clone() })));
+                                st.tapped = Some(Arc::clone(&transport));
+                            }
+                        }
                         return;
                     }
                     Identity::Legacy(info) => {

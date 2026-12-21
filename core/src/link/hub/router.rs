@@ -24,6 +24,8 @@ use super::device::{cmd, HubDevice};
 use super::SessionId;
 use crate::link::frames::{CmdRequest, CmdResponse, Direction};
 use crate::link::policy::{Policy, Role};
+use crate::attribution::WriterFifo;
+pub use crate::transport::LocalAdmission;
 use crate::link::status::LinkStatus;
 
 /// The hub's reserved session ids (spec 5).
@@ -135,30 +137,14 @@ pub fn is_non_notifying_set(id: u16) -> bool {
     )
 }
 
-/// The attribution queue holds at most this many writers.
-const MAX_WRITERS: usize = 64;
-
-#[derive(Clone, Copy, Debug)]
-struct WriterEntry {
-    token: u64,
-    session: SessionId,
-    command: u16,
-    /// The parameter a write targets: a paged command addresses it in wValue.
-    param: u32,
-    at: Instant,
-}
-
 struct State {
     lock_holder: Option<SessionId>,
     lock_deadline: Option<Instant>,
     inflight: HashMap<SessionId, usize>,
     shut_down: bool,
-    writers: Vec<WriterEntry>,
-    /// The writer the last attribution went to: a merged repeat's extra
-    /// notify (the firmware coalesced two writes into two notifies, or one
-    /// write notified twice) still belongs to it within the window.
-    last_consumed: Option<WriterEntry>,
-    next_token: u64,
+    /// Who wrote what, for a device that does not attribute its own
+    /// notifications.
+    writers: WriterFifo,
     rta_watchers: HashMap<SessionId, Instant>,
     stats: RouterStats,
 }
@@ -199,6 +185,7 @@ enum CallState {
 
 struct ExecCall {
     request: CmdRequest,
+    session: SessionId,
     slot: Arc<CallSlot>,
 }
 
@@ -215,9 +202,7 @@ impl CommandRouter {
                 lock_deadline: None,
                 inflight: HashMap::new(),
                 shut_down: false,
-                writers: Vec::new(),
-                last_consumed: None,
-                next_token: 0,
+                writers: WriterFifo::default(),
                 rta_watchers: HashMap::new(),
                 stats: RouterStats::default(),
             }),
@@ -239,7 +224,7 @@ impl CommandRouter {
                         continue;
                     }
                     let started = Instant::now();
-                    let response = exec_inner.device.execute(&call.request);
+                    let response = exec_inner.device.execute_as(&call.request, call.session);
                     let elapsed = started.elapsed();
                     {
                         let mut st = exec_inner.state.lock().unwrap();
@@ -475,6 +460,37 @@ impl CommandRouter {
         st.rta_watchers.remove(&session);
     }
 
+    // ── The local UI's direct path ──
+
+    /// What the router would do with a command of the local UI (session 1)
+    /// that reaches the shared USB board directly rather than through the
+    /// queue: refuse it while another session holds the lock, note it as
+    /// analyser watching, and swallow its RTA STOP while another session
+    /// watches (macOS: the local session's commands take the router's
+    /// checks like everyone's).
+    pub fn admit_local(&self, request: &CmdRequest) -> LocalAdmission {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.shut_down {
+                return LocalAdmission::Run;
+            }
+            if let Some(holder) = st.lock_holder {
+                if holder != session_ids::LOCAL {
+                    if st.lock_deadline.is_some_and(|d| d < self.inner.clock.now()) {
+                        st.lock_holder = None;
+                        st.lock_deadline = None;
+                    } else {
+                        return LocalAdmission::Locked;
+                    }
+                }
+            }
+        }
+        if rta_stop_is_swallowed(&self.inner, request, session_ids::LOCAL) {
+            return LocalAdmission::AnswerOk;
+        }
+        LocalAdmission::Run
+    }
+
     // ── Attribution (spec 8.3) ──
 
     /// The oldest writer within `window`, consumed, for one host-sourced
@@ -483,23 +499,13 @@ impl CommandRouter {
     /// Console's `_lastConsumed`: a merged repeat can notify once more than
     /// it was recorded); else 0.
     pub fn consume_attribution(&self, window: Duration) -> SessionId {
-        let mut st = self.inner.state.lock().unwrap();
         let now = self.inner.clock.now();
-        st.writers.retain(|w| now.saturating_duration_since(w.at) <= window);
-        if st.writers.is_empty() {
-            return match st.last_consumed {
-                Some(last) if now.saturating_duration_since(last.at) <= window => last.session,
-                _ => 0,
-            };
-        }
-        let first = st.writers.remove(0);
-        st.last_consumed = Some(first);
-        first.session
+        self.inner.state.lock().unwrap().writers.consume(now, window)
     }
 
     /// Writers waiting to be consumed (diagnostics and tests).
     pub fn pending_writers(&self) -> Vec<(SessionId, u16, u32)> {
-        self.inner.state.lock().unwrap().writers.iter().map(|w| (w.session, w.command, w.param)).collect()
+        self.inner.state.lock().unwrap().writers.pending()
     }
 
     pub fn stats(&self) -> RouterStats {
@@ -529,48 +535,23 @@ fn execute(inner: &Inner, request: &CmdRequest, session: RouterSession, generati
     }
 
     // Every SET that notifies is a write for attribution (a GET changes
-    // nothing in 1.1.7).
+    // nothing in 1.1.7). A device that attributes its own notifications (the
+    // shared USB board, whose queue also holds the local UI's writes)
+    // records it itself, in the order it reaches the board.
     let id = request.command_id();
-    let mut token = None;
-    let mut previous = None;
-    if request.direction == Direction::Set && !is_non_notifying_set(id) {
-        let param = request.w_value as u32;
-        let mut st = inner.state.lock().unwrap();
-        let now = inner.clock.now();
-        // A repeat of one parameter by one session is one entry, merged where
-        // it sits, as the firmware coalesces into an unsent slot.
-        if let Some(i) = st.writers.iter().rposition(|w| w.session == session.id && w.command == id && w.param == param) {
-            previous = Some(st.writers[i]);
-            st.writers[i].at = now;
-            token = Some(st.writers[i].token);
-        } else {
-            let t = st.next_token;
-            st.next_token = st.next_token.wrapping_add(1);
-            st.writers.push(WriterEntry { token: t, session: session.id, command: id, param, at: now });
-            if st.writers.len() > MAX_WRITERS {
-                st.writers.remove(0);
-            }
-            token = Some(t);
-        }
-    }
+    let token = (request.direction == Direction::Set && !is_non_notifying_set(id) && !inner.device.attributes_writes())
+        .then(|| {
+            let now = inner.clock.now();
+            inner.state.lock().unwrap().writers.record(session.id, id, request.w_value as u32, now)
+        });
 
-    let mut response = call_with_timeout(inner, request, timeout);
+    let mut response = call_with_timeout(inner, request, session.id, timeout);
     response.tag = request.tag;
 
-    // A failed write gives back only its own attribution: a failed repeat
-    // restores the earlier entry and its expiry. One already consumed by its
-    // notification stays consumed.
+    // A failed write gives back only its own attribution.
     if let Some(t) = token {
         if response.status != LinkStatus::OK {
-            let mut st = inner.state.lock().unwrap();
-            if let Some(i) = st.writers.iter().position(|w| w.token == t) {
-                match previous {
-                    Some(p) => st.writers[i] = p,
-                    None => {
-                        st.writers.remove(i);
-                    }
-                }
-            }
+            inner.state.lock().unwrap().writers.rollback(t);
         }
     }
 
@@ -582,14 +563,14 @@ fn execute(inner: &Inner, request: &CmdRequest, session: RouterSession, generati
     RoutedResult { response, attributed_to }
 }
 
-fn call_with_timeout(inner: &Inner, request: &CmdRequest, timeout: Duration) -> CmdResponse {
+fn call_with_timeout(inner: &Inner, request: &CmdRequest, session: SessionId, timeout: Duration) -> CmdResponse {
     let slot = Arc::new(CallSlot { state: Mutex::new(CallState::Pending), cv: Condvar::new() });
     let sent = inner
         .exec
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|tx| tx.send(ExecCall { request: request.clone(), slot: Arc::clone(&slot) }).is_ok());
+        .is_some_and(|tx| tx.send(ExecCall { request: request.clone(), session, slot: Arc::clone(&slot) }).is_ok());
     let fail = |status| CmdResponse { tag: request.tag, status, payload: vec![] };
     if !sent {
         return fail(LinkStatus::NO_DEVICE);

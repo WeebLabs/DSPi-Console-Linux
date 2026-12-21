@@ -546,7 +546,14 @@ fn a_taken_port_is_reported_in_use() {
 #[test]
 fn a_restart_rebinds_the_same_port() {
     let r = rig(AuthMode::None);
-    let port = r.port;
+    // The rig's port is ephemeral: between the stop and the restart, another
+    // test's outgoing connection may take that number as its own local port
+    // and the restart would fail for a reason that is not the server's. A
+    // port below the ephemeral range cannot be taken that way.
+    r.server.stop();
+    let port = (20_000..20_200)
+        .find(|&p| r.server.start(p).is_ok())
+        .expect("a free port below the ephemeral range");
     r.server.stop();
     assert_eq!(r.server.start(port).unwrap(), port, "the port is free again at once");
     r.rt.block_on(async {

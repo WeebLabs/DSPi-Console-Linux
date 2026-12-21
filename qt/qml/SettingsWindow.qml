@@ -52,7 +52,9 @@ AppWindow {
             { id: "softwareUpdate", title: "Software Update", icon: "arrow-down-circle", tint: "#5d6a7a",
               source: "settings/pages/SoftwareUpdatePage.qml", keywords: "update upgrade new version release beta check download install appimage" },
             { id: "advanced", title: "Advanced", icon: isMacOS ? "gears" : "wrench", tint: isMacOS ? "#727880" : "#636366",
-              source: "settings/pages/AdvancedPage.qml", keywords: "channel names reset device serial firmware" }
+              source: "settings/pages/AdvancedPage.qml", keywords: "channel names reset device serial firmware" },
+            { id: "networking", title: "Networking", icon: "network", tint: "#4a7499",
+              source: "settings/pages/NetworkingPage.qml", keywords: "link hub share sharing network pairing pin clients web browser remote port" }
         ]},
         { title: "Display", pages: [
             { id: "graphing", title: "Graphing", icon: isMacOS ? "ecg" : "chart", tint: isMacOS ? "#587a89" : "#30b0c7",

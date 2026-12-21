@@ -145,6 +145,11 @@ PopoverWindow {
                 bottomPadding: 12
                 spacing: 10
 
+                // Another console drives the analyser (macOS RtaFollowingRow)
+                RtaFollowingRow {
+                    visible: rta.supported && bridge.connected && dspiLink.rtaSharing.following === true
+                }
+
                 RowLayout {
                     width: parent.width
                     visible: rta.supported && bridge.connected

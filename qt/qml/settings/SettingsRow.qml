@@ -8,6 +8,8 @@ Item {
     property string title: ""
     property string detail: ""
     property string icon: ""           // macOS: a 16 pt icon column before the text
+    property bool iconAlways: false    // show the icon on every platform (a row whose icon says what it is)
+    readonly property bool showsIcon: icon !== "" && (isMacOS || iconAlways)
     property int extraPadding: 0       // macOS: a row's own .padding(.vertical)
     property bool trailingAtTop: false // macOS: the control on the first line (Toggle)
     property real detailTracking: 0    // macOS: letter spacing of the detail (.caption is tighter than .caption2)
@@ -34,7 +36,7 @@ Item {
     // macOS: the native grouped form's rows: 10 pt inset, 10.5 pt above and
     // below the content (37 pt for one line of text)
     readonly property int inset: isMacOS ? 10 : 14
-    readonly property real textX: isMacOS && icon !== "" ? inset + 24 : inset
+    readonly property real textX: showsIcon ? inset + (isMacOS ? 24 : 28) : inset
     height: isMacOS ? Math.max(37, labels.height + 21 + 2 * extraPadding, trailing.height + 21) : Math.max(40, labels.height + 16)
     opacity: enabled ? 1.0 : 0.45
 
@@ -64,13 +66,13 @@ Item {
     }
 
     Icon {
-        visible: isMacOS && row.icon !== ""
+        visible: row.showsIcon
         x: row.inset
         anchors.verticalCenter: labels.verticalCenter
-        width: 16; height: 16
-        size: 16
+        width: isMacOS ? 16 : 18; height: width
+        size: width
         name: row.icon
-        color: MacColors.secondaryLabel
+        color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
     }
 
     Column {

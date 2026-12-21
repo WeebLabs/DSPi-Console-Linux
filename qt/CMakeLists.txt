@@ -25,6 +25,7 @@ add_executable(DSPiConsole
     src/FirmwareUpdater.cpp
     src/AutoEqLibrary.cpp
     src/StatsController.cpp
+    src/LinkController.cpp
     src/MonitorModel.cpp
     src/ConfigFiles.cpp
     src/MeterItem.cpp

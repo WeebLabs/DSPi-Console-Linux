@@ -319,6 +319,82 @@ fn attribution_follows_write_order_not_the_latest_writer() {
     assert_eq!(origins, vec![a.id(), b.id()]);
 }
 
+/// A board that works out its own attribution (the shared USB board, whose
+/// queue also holds the local UI's writes).
+struct SelfAttributing {
+    inner: Arc<FakeHubDevice>,
+    sessions: Mutex<Vec<SessionId>>,
+}
+
+impl device::HubDevice for SelfAttributing {
+    fn info(&self) -> device::HubDeviceInfo {
+        self.inner.info()
+    }
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+    fn control(&self, request: &CmdRequest) -> crate::link::frames::CmdResponse {
+        self.inner.control(request)
+    }
+    fn execute_as(&self, request: &CmdRequest, session: SessionId) -> crate::link::frames::CmdResponse {
+        self.sessions.lock().unwrap().push(session);
+        self.inner.execute(request)
+    }
+    fn attributes_writes(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_device_that_attributes_itself_gets_the_session_and_its_origins_are_relayed() {
+    let r = rig();
+    let d = Arc::new(SelfAttributing { inner: device("E46058388B1A2E2C"), sessions: Mutex::new(vec![]) });
+    r.hub.attach_device(d.clone());
+    let remote = open(&r.hub, Role::Control);
+    let other = open(&r.hub, Role::Control);
+    assert_eq!(r.hub.run(user_volume(0, 0), remote.id(), WAIT).status, LinkStatus::OK);
+    assert!(d.sessions.lock().unwrap().contains(&remote.id()), "the device is told who writes");
+    let (router, _) = r.hub.current_router();
+    assert!(router.unwrap().pending_writers().is_empty(), "the router keeps no queue for it");
+    // The board's own verdict is relayed as is: the local UI's write (1),
+    // and a remote one.
+    r.hub.ingest_attributed(&param_changed(1, 16, &[0; 4], 1), LOCAL);
+    r.hub.ingest_attributed(&param_changed(2, 16, &[0; 4], 1), remote.id());
+    let origins: Vec<_> = notifies(&other).iter().map(|n| n.origin).collect();
+    assert_eq!(origins, vec![LOCAL, remote.id()]);
+}
+
+#[test]
+fn the_local_ui_on_a_shared_board_meets_the_lock_and_the_analyser_arbitration() {
+    let r = rig();
+    r.hub.attach_device(device("E46058388B1A2E2C"));
+    let remote = open(&r.hub, Role::Control);
+    let set = user_volume(0, 1);
+    assert_eq!(r.hub.admit_local(&set), LocalAdmission::Run);
+    // Another console's lock refuses the local UI, reads included (macOS:
+    // the local session goes through the router's check).
+    assert_eq!(r.hub.acquire_lock(remote.id(), 0, Duration::from_secs(30)), LinkStatus::OK);
+    assert_eq!(r.hub.admit_local(&set), LocalAdmission::Locked);
+    assert_eq!(r.hub.admit_local(&get_levels(0)), LocalAdmission::Locked);
+    assert!(!r.hub.acquire_local_lock(Duration::from_secs(5)), "the lock is taken");
+    r.hub.release_lock(remote.id(), 0);
+    assert_eq!(r.hub.admit_local(&set), LocalAdmission::Run);
+    // The local UI's own lock keeps the remote out, not itself.
+    assert!(r.hub.acquire_local_lock(Duration::from_secs(5)));
+    assert_eq!(r.hub.admit_local(&set), LocalAdmission::Run);
+    assert_eq!(r.hub.run(user_volume(0, 2), remote.id(), WAIT).status, LinkStatus::LOCKED);
+    r.hub.release_local_lock();
+    assert_eq!(r.hub.run(user_volume(0, 2), remote.id(), WAIT).status, LinkStatus::OK);
+    // An analyser STOP while another console watches is answered, not sent.
+    let bands = CmdRequest::for_command(1, 0, cmd::MEAS_RTA_BANDS, Direction::Get, 0, 64, vec![]);
+    r.hub.run(bands, remote.id(), WAIT);
+    let stop = CmdRequest::for_command(1, 0, cmd::MEAS_RTA_STOP, Direction::Set, 0, 0, vec![]);
+    assert_eq!(r.hub.admit_local(&stop), LocalAdmission::AnswerOk);
+}
+
 #[test]
 fn host_sourced_follows_each_events_source_byte() {
     assert!(is_host_sourced(&param_changed(1, 0, &[0], 1)));
@@ -761,13 +837,19 @@ fn a_cold_cache_is_read_on_demand_as_the_asking_session() {
     let snap = snapshot_of(&r.hub, 0, s.id()).unwrap();
     assert_eq!(snap.wire_version, 32);
     assert!(r.hub.current_snapshot().is_some(), "the on-demand read warms the cache");
-    // As the asking session: a lock applies.
-    r.hub.detach_device();
-    r.hub.attach_device(d.clone());
-    let holder = open(&r.hub, Role::Control);
-    r.hub.acquire_lock(holder.id(), 0, Duration::from_secs(30));
+    // As the asking session: a lock applies. The warm read the re-attach
+    // starts is refused before the attach, so it cannot land a snapshot
+    // first (it runs as the hub, which a lock does not stop).
     d.refuse(cmd::STORE_ALL_PARAMS_CHUNK, Direction::Get, LinkStatus::TIMEOUT);
-    assert!(wait_until(|| r.hub.current_snapshot().is_none()));
+    r.hub.detach_device();
+    let before = chunk_reads(&d);
+    r.hub.attach_device(d.clone());
+    assert!(wait_until(|| chunk_reads(&d) > before), "the warm read ran");
+    let holder = open(&r.hub, Role::Control);
+    assert_eq!(r.hub.acquire_lock(holder.id(), 0, Duration::from_secs(30)), LinkStatus::OK);
+    assert!(r.hub.current_snapshot().is_none());
+    // The board would answer now: only the lock stops the read.
+    d.clear_refusals();
     assert_eq!(snapshot_of(&r.hub, 0, s.id()).unwrap_err(), LinkStatus::LOCKED);
 }
 

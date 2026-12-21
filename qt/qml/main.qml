@@ -652,7 +652,7 @@ ApplicationWindow {
             spacing: 5
             Icon {
                 anchors.verticalCenter: parent.verticalCenter
-                name: "warning"
+                name: bridge.noticeIcon !== "" ? bridge.noticeIcon : "warning"
                 size: 12
                 color: notice.tint
             }
@@ -852,6 +852,9 @@ ApplicationWindow {
 
     // ── A DSPi this user can't open (no udev rule, e.g. the bare AppImage) ──
     // Offered once a session by itself, and from the footer's "No Permission"
+    // A hub asks for its pairing PIN (DSPi Link client)
+    PairingDialog {}
+
     property bool udevOffered: false
     function showUdevHelp() { udevOffered = true; udevDialog.open() }
     readonly property bool deviceNoAccess: !bridge.connected && bridge.availableSerials.length === 0 && bridge.inaccessibleDevices > 0
@@ -933,7 +936,7 @@ ApplicationWindow {
     // The sidebar's Save: straight to the active preset, reporting only a failure
     function quickSavePreset() {
         var status = saveActivePreset()
-        if (status !== 0) showFileResult("Error", ["Failed to save preset (error " + status + ")"], false)
+        if (status !== 0) showFileResult("Error", ["Failed to save preset (" + presetFailureText(status) + ")"], false)
     }
     function switchPreset(slot) {
         withUnsaved(function (choice) {
@@ -944,17 +947,42 @@ ApplicationWindow {
     }
     // Switching devices: staged Settings edits belong to this device, and the
     // preset may have unsaved changes (as on macOS)
-    function switchDevice(serial) {
-        if (settingsWindow.hasPendingChanges) {
+    // routeId: "local" or a hub id (DSPi Link); "" picks the board's default
+    // route. The same board over another route keeps its state on the board,
+    // so it switches without the prompts; picking the board in use again
+    // while it is not connected is a retry (macOS switchToDevice).
+    function switchDevice(serial, routeId) {
+        routeId = routeId || ""
+        var sameBoard = serial === bridge.selectedSerial
+        var currentRoute = bridge.isRemote ? (dspiLink.selection.hub_id || "") : "local"
+        if (sameBoard && routeId !== "" && routeId !== currentRoute) { openRoute(serial, routeId); return }
+        if (sameBoard && bridge.connected) return
+        if (sameBoard) { openRoute(serial, routeId); return }
+        if (bridge.connected && settingsWindow.hasPendingChanges) {
             settingsDiscard.serial = serial
+            settingsDiscard.routeId = routeId
             settingsDiscard.open()
             return
         }
-        withUnsaved(function (choice) { bridge.selectDevice(serial) })
+        withUnsaved(function (choice) { root.openRoute(serial, routeId) })
+    }
+    // Through DSPi Link when it is up (it also knows the boards on other
+    // hubs), else straight to the USB board
+    function openRoute(serial, routeId) {
+        if (dspiLink.available && (routeId !== "" || dspiLink.devices.length > 0))
+            dspiLink.selectRoute(serial, routeId)
+        else
+            bridge.selectDevice(serial)
+    }
+    // Text for a failed preset operation: the device lock gets the shared
+    // wording, anything else its status code (macOS presetFailureText)
+    function presetFailureText(status) {
+        return status === 0xFE ? dspiLink.lockRefusal() : "error " + status
     }
     AppDialog {
         id: settingsDiscard
         property string serial: ""
+        property string routeId: ""
         icon: "warning"
         iconTint: "#ff9f0a"
         title: "Unsaved Settings Changes"
@@ -962,8 +990,8 @@ ApplicationWindow {
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "switch", text: "Discard and Switch", role: "destructive" }]
         onChosen: if (key === "switch") {
             settingsWindow.discardPending()
-            var s = serial
-            root.withUnsaved(function (choice) { bridge.selectDevice(s) })
+            var s = serial, r = routeId
+            root.withUnsaved(function (choice) { root.openRoute(s, r) })
         }
     }
     AppDialog {
@@ -983,7 +1011,7 @@ ApplicationWindow {
                 var status = root.saveActivePreset()
                 if (status !== 0) {
                     if (onSaveFailed) onSaveFailed(status)
-                    else root.showFileResult("Save Failed", ["Failed to save preset (error " + status + ")."], false)
+                    else root.showFileResult("Save Failed", ["Failed to save preset (" + root.presetFailureText(status) + ")."], false)
                     return
                 }
             }
@@ -999,7 +1027,7 @@ ApplicationWindow {
         close.accepted = false
         withUnsaved(function (choice) { root.closeConfirmed = true; root.close() },
                     function (status) {
-                        quitAnyway.message = "Failed to save preset (error " + status + "). Quit anyway?"
+                        quitAnyway.message = "Failed to save preset (" + root.presetFailureText(status) + "). Quit anyway?"
                         quitAnyway.open()
                     })
     }
@@ -1064,7 +1092,7 @@ ApplicationWindow {
             if (key !== "save") return
             var status = root.saveActivePreset()
             root.showFileResult(status === 0 ? "Success" : "Error",
-                                [status === 0 ? "Preset saved successfully" : "Failed to save preset (error " + status + ")"], status === 0)
+                                [status === 0 ? "Preset saved successfully" : "Failed to save preset (" + root.presetFailureText(status) + ")"], status === 0)
         }
     }
     AppDialog {

@@ -506,6 +506,33 @@ pub trait NotificationSink: Send + Sync {
     fn record(&self, packet: &[u8]);
 }
 
+/// What the local UI's direct command to a shared board may do (the hub
+/// router's checks for session 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalAdmission {
+    Run,
+    /// Another console holds the hub's device lock.
+    Locked,
+    /// Answered OK without reaching the board (an analyser STOP while
+    /// another console watches).
+    AnswerOk,
+}
+
+/// The DSPi Link hub sharing a USB board, as the board's transport sees it
+/// (macOS: the local UI is session 1 on its own hub). The local UI keeps
+/// its direct path to the board; the hub gets every notification with the
+/// session that caused it, and has its say over the local UI's commands and
+/// lock.
+pub trait LinkTap: Send + Sync {
+    /// One v2 notification packet and its origin (0: nobody's write).
+    fn notification(&self, packet: &[u8], origin: SessionId);
+    /// Checks a command of the local UI before it goes to the board.
+    fn admit_local(&self, req: &CmdRequest) -> LocalAdmission;
+    /// Takes / releases the hub's device lock as the local UI.
+    fn acquire_local_lock(&self, timeout: Duration) -> bool;
+    fn release_local_lock(&self);
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // The transport
 // ═══════════════════════════════════════════════════════════════════
@@ -542,6 +569,34 @@ pub trait Transport: Send + Sync {
 
     /// Write a whole bulk image.
     fn write_bulk(&self, blob: &[u8]) -> VcStatus;
+
+    /// [`Transport::exec`] for a DSPi Link hub session reaching this board
+    /// through the hub. A link that attributes its own notifications (USB)
+    /// records the session as the writer of a SET; others ignore it.
+    fn exec_as(&self, req: &CmdRequest, _session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        self.exec(req)
+    }
+
+    /// [`Transport::read_bulk`] for a hub session (no local-UI checks).
+    fn read_bulk_as(&self, len: usize, _session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        self.read_bulk(len)
+    }
+
+    /// [`Transport::write_bulk`] for a hub session, as [`Transport::exec_as`].
+    fn write_bulk_as(&self, blob: &[u8], _session: SessionId) -> VcStatus {
+        self.write_bulk(blob)
+    }
+
+    /// Hand this board's notifications and the local UI's commands to a
+    /// DSPi Link hub that shares it (`None` stops). Only a USB board takes
+    /// one; others ignore it.
+    fn set_link_tap(&self, _tap: Option<Arc<dyn LinkTap>>) {}
+
+    /// Whether this link records writers and attributes notifications
+    /// itself (`set_link_tap` then carries each packet's origin).
+    fn attributes_writes(&self) -> bool {
+        false
+    }
 
     /// The board's protocol generation on this connection.
     fn protocol(&self) -> ProtocolState;

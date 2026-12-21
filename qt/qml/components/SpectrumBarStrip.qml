@@ -24,7 +24,7 @@ Item {
     Rectangle {
         id: card
         width: parent.width
-        height: grid.height + 20
+        height: grid.y + grid.height + 10
         radius: 10
         color: isMacOS ? MacColors.opacity(MacColors.controlBackground, 0.6) : nativeAltBaseColor
         border.color: {
@@ -35,10 +35,18 @@ Item {
 
         PointerTracker { id: cardHover; anchors.fill: parent }
 
+        // Another console drives the analyser: say so above the bars
+        RtaFollowingRow {
+            id: following
+            x: 10
+            y: 8
+            visible: dspiLink.rtaSharing.following === true
+        }
+
         Grid {
             id: grid
             x: 10
-            y: 10
+            y: following.visible ? following.y + following.height + 6 : 10
             width: parent.width - 20
             columns: strip.columns
             columnSpacing: 12

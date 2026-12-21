@@ -223,6 +223,9 @@ pub const PRESET_ERR_INVALID_SLOT: u8 = 0x01;
 pub const PRESET_ERR_SLOT_EMPTY: u8 = 0x02;
 pub const PRESET_ERR_CRC: u8 = 0x03;
 pub const PRESET_ERR_FLASH_WRITE: u8 = 0x04;
+/// Not a device code: the flow was refused the device lock (another console
+/// holds it) and sent nothing (macOS `PRESET_STATUS_LOCKED`).
+pub const PRESET_STATUS_LOCKED: u8 = 0xFE;
 
 pub const FLASH_OK: u8 = 0;
 pub const FLASH_ERR_WRITE: u8 = 1;

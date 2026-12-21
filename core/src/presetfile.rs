@@ -348,12 +348,15 @@ pub const IMPORT_HARDWARE: u32 = 2;
 
 /// What an import did, as lines for the user, and the input-pair links to
 /// restore (app state, not the device's).
+#[derive(Default)]
 pub struct ImportReport {
     pub lines: Vec<String>,
     pub clean: bool,
     pub links: Option<u8>,
     /// Hardware I/O was written outside a preset (save it as the output config).
     pub hardware_written: bool,
+    /// Another console held the device lock: nothing was applied.
+    pub locked_out: bool,
 }
 
 impl DspiCore {
@@ -369,7 +372,18 @@ impl DspiCore {
     /// types and master volume whatever the mode, and switches on the block of
     /// the source the bulk names. Those go through their own pin-checked SETs
     /// once the bulk has landed.
+    ///
+    /// The whole apply holds the device lock (spec 7.7, macOS
+    /// `PresetDocumentApply`) so no other session interleaves its writes
+    /// with the document's; refused, nothing is written and the report is
+    /// `locked_out`.
     pub fn import_preset(&mut self, v: &Value, options: u32) -> Result<ImportReport> {
+        let timeout = crate::link::client::notices::MAX_LOCK_TIMEOUT;
+        self.with_device_lock("Applying configuration", timeout, |c| c.import_preset_unlocked(v, options))
+            .unwrap_or_else(|| Ok(ImportReport { locked_out: true, ..ImportReport::default() }))
+    }
+
+    fn import_preset_unlocked(&mut self, v: &Value, options: u32) -> Result<ImportReport> {
         let old = self.state.clone();
         let mut ns = self.state.clone();
         let rp2350 = ns.platform_id == 1;
@@ -803,7 +817,7 @@ impl DspiCore {
         }
         let clean = missing.is_empty() && skipped.is_empty();
         lines.push("These changes are live but not yet stored on the device. Save them to a preset slot to keep them.".into());
-        ImportReport { lines, clean, links, hardware_written }
+        ImportReport { lines, clean, links, hardware_written, locked_out: false }
     }
 }
 
