@@ -206,7 +206,7 @@ SettingsPage {
         SettingsRow {
             title: "Name"
             TextEntry {
-                width: 220
+                width: 150
                 text: page.st.hub_name || ""
                 placeholder: "Hub name"
                 alignment: Text.AlignRight
