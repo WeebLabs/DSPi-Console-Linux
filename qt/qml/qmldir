@@ -2,3 +2,4 @@ module qml
 singleton Theme 1.0 Theme.qml
 SoftwareUpdatePrompts 1.0 SoftwareUpdatePrompts.qml
 SoftwareUpdateWindow 1.0 SoftwareUpdateWindow.qml
+SpatializerWindow 1.0 SpatializerWindow.qml

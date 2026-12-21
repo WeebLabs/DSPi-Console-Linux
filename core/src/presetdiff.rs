@@ -268,6 +268,18 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
         }
     }
 
+    // AC-3 / DTS decode settings: output_config_mode, as the limiter above
+    // (macOS PresetSnapshot "Decode")
+    if n.output_config_mode == 1 && o.decode_config() != n.decode_config() {
+        let ((oe, od, on_), (ne, nd, nn)) = (o.decode_config(), n.decode_config());
+        let drc = |v: u8| ["Off", "Full", "Half"][v.min(2) as usize];
+        let dn = |v: u8| if v == 1 { "apply" } else { "ignore" };
+        let onoff = |b: bool| if b { "on" } else { "off" };
+        if oe != ne { c.push(format!("AC-3 / DTS decoding: {} → {}", onoff(oe), onoff(ne))); }
+        if od != nd { c.push(format!("AC-3 dynamic range control: {} → {}", drc(od), drc(nd))); }
+        if on_ != nn { c.push(format!("Dialogue normalisation: {} → {}", dn(on_), dn(nn))); }
+    }
+
     // Stereo upmixer, both profiles; then the spatializer (macOS
     // `upmixProfileChanges`, `spatialChanges`)
     let (po, pn) = (crate::upmix::profiles(o), crate::upmix::profiles(n));
@@ -374,7 +386,6 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
         if o.spdif_rx_count.clamp(1, 4) != n.spdif_rx_count.clamp(1, 4) {
             c.push(format!("S/PDIF inputs: {} → {}", o.spdif_rx_count.clamp(1, 4), n.spdif_rx_count.clamp(1, 4)));
         }
-        if o.decode_config_p1 != n.decode_config_p1 { c.push("AC-3 / DTS decode settings changed".into()); }
         if o.i2s_bck_pin != n.i2s_bck_pin { c.push(format!("BCK pin: GPIO {} → GPIO {}", o.i2s_bck_pin, n.i2s_bck_pin)); }
         if o.mck_enabled != n.mck_enabled { c.push(format!("MCK: {}", on(n.mck_enabled))); }
         if o.mck_pin != n.mck_pin { c.push(format!("MCK pin: GPIO {} → GPIO {}", o.mck_pin, n.mck_pin)); }
@@ -514,5 +525,24 @@ mod tests {
         assert!(has(&format!("Upmixer profile 1: back offset {} ms → 5 ms", val(a.upmix_v2[4..8].try_into().map(f32::from_le_bytes).unwrap()))), "{lines:?}");
         assert!(has("Spatializer mode: Width → Crosstalk Cancellation"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Spatializer speaker span: ") && l.ends_with("→ 20°")), "{lines:?}");
+    }
+
+    /// Decode settings travel with the preset only with the hardware config
+    /// (macOS PresetSnapshot "Decode" lines).
+    #[test]
+    fn decode_lines_follow_output_config_mode() {
+        let mut a = DspState::default();
+        decode_bulk(include_bytes!("testdata/v38_rp2350.bin"), &mut a).unwrap();
+        a.decode_config_p1 = [2, 2, 2]; // on, full, apply
+        let mut b = a.clone();
+        b.decode_config_p1 = [1, 3, 1]; // off, half, ignore
+        b.output_config_mode = 0;
+        assert!(!diff(&a, &b).iter().any(|l| l.contains("AC-3") || l.contains("Dialogue")));
+        b.output_config_mode = 1;
+        a.output_config_mode = 1;
+        let lines = diff(&a, &b);
+        for want in ["AC-3 / DTS decoding: on → off", "AC-3 dynamic range control: Full → Half", "Dialogue normalisation: apply → ignore"] {
+            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        }
     }
 }

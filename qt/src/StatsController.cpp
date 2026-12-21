@@ -193,6 +193,25 @@ void StatsController::pollSlow() {
             s["category"] = categoryName(cs[1]);
             s["wordLength"] = wordLengthName(cs[4]);
         }
+        // IEC 61937 bitstream (AC-3 / DTS), once a burst has been seen;
+        // skipped where the build lacks the command (macOS StatsView)
+        SpdifBitstreamStatus bs {};
+        if (m_bridge->decode().value("supported").toBool() && dspi_fetch_bitstream_status(m_core, &bs)) {
+            m_bridge->bitstreamFetched();
+            if (bs.format != SPDIF_FORMAT_PCM || bs.muted || bs.burst_count > 0) {
+                QVariantMap d = m_bridge->decode();
+                QVariantMap b;
+                b["badge"] = d.value("badge");
+                b["dataType"] = bs.data_type;
+                b["burstPeriod"] = bs.burst_period;
+                b["burstCount"] = qulonglong(bs.burst_count);
+                b["pcError"] = (bs.flags & SPDIF_BS_FLAG_PC_ERROR) != 0;
+                b["decoding"] = (bs.flags & SPDIF_BS_FLAG_DECODE_ACTIVE) != 0;
+                b["cpuPct"] = bs.decode_cpu_pct;
+                b["lateBlocks"] = bs.late_blocks;
+                s["bitstream"] = b;
+            }
+        }
         m["spdifRx"] = s;
     }
 

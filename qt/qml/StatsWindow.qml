@@ -484,7 +484,21 @@ AppWindow {
                         InfoRow { title: "Word Length"; value: parent.parent.r.wordLength || win.dash }
                         InfoRow { title: "Copy"; value: parent.parent.r.copyPermitted ? "Permitted" : "Prohibited" }
                     }
-                    // (Phase 4: the BITSTREAM subsection goes here, as on macOS)
+                    // IEC 61937 bitstream (AC-3 / DTS), once one has been seen
+                    Column {
+                        readonly property var b: parent.r.bitstream
+                        visible: !!b
+                        width: parent.width
+                        Item { width: 1; height: 6 }
+                        SectionLabel { text: "BITSTREAM" }
+                        InfoRow { title: "Format"; value: parent.b ? parent.b.badge : win.dash }
+                        InfoRow { title: "Data Type"; value: parent.b && parent.b.dataType !== 0xFF ? String(parent.b.dataType) : win.dash }
+                        InfoRow { title: "Burst Period"; value: parent.b && parent.b.burstPeriod > 0 ? parent.b.burstPeriod + " frames" : win.dash }
+                        InfoRow { title: "Bursts"; value: parent.b ? win.num(parent.b.burstCount) : win.dash }
+                        InfoRow { title: "Pc Error"; value: parent.b && parent.b.pcError ? "Yes" : "No" }
+                        InfoRow { visible: !!parent.b && parent.b.decoding; title: "Decode Load"; value: parent.b ? parent.b.cpuPct + "%" : win.dash }
+                        InfoRow { visible: !!parent.b && parent.b.decoding; title: "Late Blocks"; value: parent.b ? (parent.b.lateBlocks >= 255 ? "255+" : String(parent.b.lateBlocks)) : win.dash }
+                    }
                     Column {
                         visible: (parent.r.state || 0) !== 0
                         width: parent.width

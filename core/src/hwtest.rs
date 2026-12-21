@@ -1038,3 +1038,303 @@ fn hw_pwm_slot() {
     eprintln!("restored: types {:?} pins {:?} R {:?} levels {:?}", got.output_types, got.output_pins, got.output_pins_r, got.pwm_levels);
     assert_eq!(&got.output_types[..types.len()], &types[..]);
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// Phase 4: upmixer v2, spatializer, AC-3 / DTS decode
+// ═══════════════════════════════════════════════════════════════════
+
+/// Drain the notification queue and apply every PARAM_CHANGED (our own
+/// echoes included) to `img`, the way another console would see our writes.
+/// Returns (params patched, other events, queue overflowed).
+fn drain_patches(core: &DspiCore, img: &mut [u8]) -> (usize, Vec<u8>, bool) {
+    let (packets, overflow) = core.device_manager.notify_hub().drain();
+    let (mut n, mut other) = (0, Vec::new());
+    for p in packets.iter().map(|n| &n.packet) {
+        if p.len() >= 12 && p[1] == 0x02 {
+            let off = u16::from_le_bytes([p[4], p[5]]) as usize;
+            let size = u16::from_le_bytes([p[6], p[7]]) as usize;
+            if off + size <= img.len() && 12 + size <= p.len() {
+                img[off..off + size].copy_from_slice(&p[12..12 + size]);
+                n += 1;
+            }
+        } else if p.len() > 1 {
+            other.push(p[1]);
+        }
+    }
+    (n, other, overflow)
+}
+
+/// Wait for the device's echoes of our writes and fold them into `img`.
+fn pump(core: &DspiCore, img: &mut [u8], what: &str) -> usize {
+    thread::sleep(Duration::from_millis(40));
+    let (n, other, overflow) = drain_patches(core, img);
+    assert!(!overflow, "{what}: notification queue overflowed");
+    assert!(!other.contains(&0x03), "{what}: the device invalidated the bulk image instead of notifying ({other:x?})");
+    n
+}
+
+/// A test value for upmix parameter `id` of profile `p`, away from the defaults.
+fn upmix_test_value(p: u8, id: u8) -> f32 {
+    let k = p as f32;
+    match id {
+        UPMIX_PARAM_ENABLED => 1.0 - k,
+        UPMIX_PARAM_CENTER_MODE => k,        // passive, adaptive
+        UPMIX_PARAM_SURROUND_MODE => 1.0 + k, // passive, adaptive
+        UPMIX_PARAM_STRENGTH => 63.0 + k,
+        UPMIX_PARAM_WIDTH => 37.0 + k,
+        UPMIX_PARAM_THRESHOLD => 41.0 + k,
+        UPMIX_PARAM_ATTACK => 17.0 + k,
+        UPMIX_PARAM_RELEASE => 333.0 + k,
+        UPMIX_PARAM_DETECTOR_HPF => 250.0 + k,
+        UPMIX_PARAM_SURROUND_DELAY => 15.0 + k,
+        UPMIX_PARAM_SURROUND_HPF => 400.0 + k,
+        UPMIX_PARAM_SURROUND_LPF => 8000.0 + k,
+        UPMIX_PARAM_DECORRELATION => 55.0 + k,
+        UPMIX_PARAM_PRESENCE => 2.5 - 5.0 * k,
+        UPMIX_PARAM_SOURCE_A => 2.0 + 2.0 * k,
+        UPMIX_PARAM_SOURCE_B => 3.0 + 2.0 * k,
+        UPMIX_PARAM_ACTIVE_COUNTS => if p == 0 { 5.0 } else { 2.0 },
+        UPMIX_PARAM_BACK_OFFSET => 4.5 + k,
+        _ => unreachable!(),
+    }
+}
+
+/// Every upmixer v2 parameter of both profiles, the routes, a whole-profile
+/// write, profile switching and the 32-byte status: set, read back through
+/// each command and the config reads, and seen through the notifications.
+#[test]
+#[ignore]
+fn hw_upmix_v2() {
+    use crate::upmix::{profiles, UpmixProfile, UpmixRoute};
+    let mut core = paged();
+    let dev = core.device_manager.device().unwrap();
+    if core.state.platform_id != 1 {
+        assert_eq!(dev.implements(&vc::FX::UPMIX_STATUS), Some(false), "RP2040 builds have no upmixer");
+        eprintln!("RP2040: upmixer absent, as expected");
+        return;
+    }
+    let original = profiles(&core.state);
+    let num_out = core.state.num_output_channels;
+    settle(&core);
+    thread::sleep(Duration::from_millis(300));
+    drain_patches(&core, &mut vec![0u8; BULK_PARAMS_SIZE]);
+    let mut img = encode_bulk(&core.state);
+    let mut patched = 0;
+
+    // Every parameter of both profiles
+    for p in 0..2u8 {
+        for id in 0..UPMIX_PROFILE_PARAM_COUNT as u8 {
+            let v = upmix_test_value(p, id);
+            core.set_upmix_profile_param(p, id, v).unwrap();
+            let back = dev.get_f32(&crate::protocol::UPMIX_COMMANDS[id as usize], p as u16).unwrap();
+            assert!(close(back, v, 1e-4), "profile {p} param {id}: sent {v}, device holds {back}");
+            patched += pump(&core, &mut img, &format!("profile {p} param {id}"));
+        }
+    }
+    // Routes: each generated channel of each profile to its own output
+    for p in 0..2u8 {
+        for g in 0..7u8 {
+            let mask = 1u16 << ((g + 3 * p) % num_out);
+            let trim = -(g as f32) * 1.5 - p as f32 * 0.5;
+            core.set_upmix_route(p, g, mask, trim, g % 2 == 1).unwrap();
+            let d = dev.get(&vc::FX::UPMIX_ROUTE, (p as u16) << 8 | g as u16).unwrap();
+            assert_eq!(u16::from_le_bytes([d[0], d[1]]), mask, "profile {p} gen {g} mask");
+            assert_eq!(d[2] as i8 as i32, UpmixRoute::q1_from_db(trim), "profile {p} gen {g} trim");
+            assert_eq!(d[3] & 1, (g % 2) as u8, "profile {p} gen {g} invert");
+            patched += pump(&core, &mut img, &format!("profile {p} route {g}"));
+        }
+    }
+    let want = profiles(&core.state);
+    // The config reads agree, and so does what another console would have
+    // rebuilt from the notifications
+    core.state.upmix = [0.0; UPMIX_PARAM_COUNT];
+    core.state.upmix_v2 = [0; UPMIX2_SIZE];
+    core.fetch_upmix_config().unwrap();
+    assert_eq!(profiles(&core.state), want, "FX.UPMIX_CONFIG / CONFIG_EXT read back");
+    let mut seen = core.state.clone();
+    decode_bulk(&img, &mut seen).unwrap();
+    assert_eq!(profiles(&seen), want, "the notifications rebuild both profiles");
+    eprintln!("upmix: 36 params and 14 routes read back; {patched} notifications patched both profiles");
+    // And the bulk image says the same
+    let got = reread(&mut core);
+    assert_eq!(profiles(&got), want, "bulk image");
+
+    // Status: decode, then profile switching on whatever input is running
+    let st = core.fetch_upmix_status().unwrap();
+    eprintln!("status: {st:?}");
+    assert!((-1..=1).contains(&st.active_profile));
+    assert!(st.parked_reason <= 6 && (-1.0..=1.0).contains(&st.correlation));
+    assert!(st.gen_peak.iter().all(|&g| (0.0..=1.01).contains(&g)));
+    let inputs = core.fetch_status().map(|s| s.active_input_channels).unwrap_or(2).max(2);
+    let count_bit = 1u8 << ((inputs / 2).clamp(1, 4) - 1);
+    // Route to outputs that are on: the engine parks with nothing routed to an enabled output
+    let on: Vec<usize> = (0..num_out as usize).filter(|&o| core.state.output_enabled[o]).collect();
+    eprintln!("enabled outputs {on:?}");
+    let mut both = want;
+    for (k, prof) in both.iter_mut().enumerate() {
+        let out = on.get(k).or(on.first()).copied().unwrap_or(0);
+        prof.base[UPMIX_PARAM_ENABLED as usize] = 1.0;
+        prof.src_a = 0;
+        prof.src_b = 1;
+        prof.active_counts = count_bit;
+        prof.routes = [UpmixRoute::default(); 7];
+        prof.routes[2] = UpmixRoute { out_mask: 1 << out, trim_q1: 0, invert: false };
+    }
+    core.apply_upmix_profile(0, &both[0]).unwrap();
+    core.apply_upmix_profile(1, &both[1]).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let s0 = core.fetch_upmix_status().unwrap();
+    core.set_upmix_profile_param(0, UPMIX_PARAM_ENABLED, 0.0).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let s1 = core.fetch_upmix_status().unwrap();
+    eprintln!("{inputs}-channel input: both on -> profile {} (parked {}); profile 1 alone -> profile {} (parked {})",
+              s0.active_profile, s0.parked_reason, s1.active_profile, s1.parked_reason);
+    // The lowest enabled profile serving the input runs
+    if !on.is_empty() {
+        assert!(s0.active && s1.active, "a routed, enabled profile serving the input runs");
+    }
+    if s0.active {
+        assert_eq!(s0.active_profile, 0);
+    }
+    if s1.active {
+        assert_eq!(s1.active_profile, 1);
+    }
+    let got = reread(&mut core);
+    assert_eq!(profiles(&got)[1], both[1], "whole profile 1 written");
+
+    // A default profile, then back to what the board had
+    core.apply_upmix_profile(1, &UpmixProfile::default()).unwrap();
+    assert_eq!(profiles(&reread(&mut core))[1].routes, [UpmixRoute::default(); 7]);
+    for (p, prof) in original.iter().enumerate() {
+        core.apply_upmix_profile(p as u8, prof).unwrap();
+    }
+    thread::sleep(Duration::from_millis(200));
+    core.process_notifications();
+    assert_eq!(profiles(&reread(&mut core)), original, "restored");
+}
+
+/// The spatializer: every parameter in both modes, read back through its
+/// own command, the config read and the notifications; the whole-config write.
+#[test]
+#[ignore]
+fn hw_spatializer() {
+    let mut core = paged();
+    let dev = core.device_manager.device().unwrap();
+    let original = core.state.clone();
+    settle(&core);
+    thread::sleep(Duration::from_millis(300));
+    drain_patches(&core, &mut vec![0u8; BULK_PARAMS_SIZE]);
+    let mut img = encode_bulk(&core.state);
+    let all = (1u8 << core.spatial_pair_count()) - 1;
+    let floats = [
+        (SPATIAL_PARAM_WIDTH, 140.0), (SPATIAL_PARAM_BASS_WIDTH, 90.0), (SPATIAL_PARAM_SHELF, 520.0),
+        (SPATIAL_PARAM_SPAN, 22.5), (SPATIAL_PARAM_ATTEN, 7.5), (SPATIAL_PARAM_MID, 35.0), (SPATIAL_PARAM_TRIM, -4.5),
+    ];
+    let mut patched = 0;
+    for mode in [1u8, 0] {
+        core.set_spatial_param(SPATIAL_PARAM_MODE, mode as f32).unwrap();
+        assert_eq!(dev.get_u8(&vc::FX::SPATIAL_MODE, 0).unwrap(), mode);
+        core.set_spatial_param(SPATIAL_PARAM_ENABLED, 1.0).unwrap();
+        assert_eq!(dev.get_u8(&vc::FX::SPATIAL_ENABLE, 0).unwrap(), 1);
+        core.set_spatial_param(SPATIAL_PARAM_PAIRS, (0x0A & all) as f32).unwrap();
+        assert_eq!(dev.get_u8(&vc::FX::SPATIAL_PAIRS, 0).unwrap(), 0x0A & all);
+        for (id, v) in floats {
+            let v = v - mode as f32 * 0.5;
+            core.set_spatial_param(id, v).unwrap();
+            let cmd = &SPATIAL_FLOAT_COMMANDS[(id - SPATIAL_PARAM_WIDTH) as usize];
+            let back = dev.get_f32(cmd, 0).unwrap();
+            assert!(close(back, v, 1e-4), "mode {mode} param {id}: sent {v}, device holds {back}");
+        }
+        patched += pump(&core, &mut img, &format!("spatial mode {mode}"));
+        // Clamped as the firmware clamps
+        core.set_spatial_param(SPATIAL_PARAM_SPAN, 90.0).unwrap();
+        assert!(close(dev.get_f32(&vc::FX::SPATIAL_SPAN, 0).unwrap(), 30.0, 1e-4));
+        core.set_spatial_param(SPATIAL_PARAM_SPAN, 22.5 - mode as f32 * 0.5).unwrap();
+        patched += pump(&core, &mut img, "spatial span");
+        let want = core.state.clone();
+        let mut seen = original.clone();
+        decode_bulk(&img, &mut seen).unwrap();
+        assert_eq!((seen.spatial_enabled, seen.spatial_mode, seen.spatial_pair_mask, seen.spatial),
+                   (want.spatial_enabled, want.spatial_mode, want.spatial_pair_mask, want.spatial), "notifications, mode {mode}");
+        core.state.spatial = [0.0; 7];
+        core.fetch_spatial_config().unwrap();
+        assert_eq!(core.state.spatial, want.spatial, "FX.SPATIAL_CONFIG, mode {mode}");
+    }
+    eprintln!("spatializer: both modes read back; {patched} notifications");
+
+    // Whole config, then restore
+    core.apply_spatial_config(true, 1, all, &[100.0, 100.0, 300.0, 10.0, 3.0, 100.0, -2.0]).unwrap();
+    let got = reread(&mut core);
+    assert_eq!((got.spatial_enabled, got.spatial_mode, got.spatial_pair_mask), (true, 1, all));
+    assert_eq!(got.spatial, [100.0, 100.0, 300.0, 10.0, 3.0, 100.0, -2.0]);
+    let o = &original;
+    core.apply_spatial_config(o.spatial_enabled, o.spatial_mode, o.spatial_pair_mask, &o.spatial).unwrap();
+    let got = reread(&mut core);
+    assert_eq!((got.spatial_enabled, got.spatial_mode, got.spatial_pair_mask, got.spatial),
+               (o.spatial_enabled, o.spatial_mode, o.spatial_pair_mask, o.spatial), "restored");
+}
+
+/// AC-3 / DTS decode settings and the bitstream view.
+#[test]
+#[ignore]
+fn hw_decode_config() {
+    let mut core = paged();
+    assert!(core.state.decode_supported, "INPUT.DECODE_CONFIG answers on 1.1.7");
+    let original = core.state.decode_config();
+    settle(&core);
+    thread::sleep(Duration::from_millis(300));
+    drain_patches(&core, &mut vec![0u8; BULK_PARAMS_SIZE]);
+    let mut img = encode_bulk(&core.state);
+    for (en, drc, dn) in [(false, 0, 0), (true, 2, 1), (true, 0, 0), (false, 1, 1)] {
+        core.set_decode_config(en, drc, dn).unwrap();
+        let n = pump(&core, &mut img, "decode config");
+        let mut seen = core.state.clone();
+        seen.decode_config_p1 = [0; 3];
+        decode_bulk(&img, &mut seen).unwrap();
+        assert_eq!(seen.decode_config(), (en, drc, dn), "notifications ({n} patches)");
+        core.state.decode_config_p1 = [0; 3];
+        core.fetch_decode_config().unwrap();
+        assert_eq!(core.state.decode_config(), (en, drc, dn), "INPUT.DECODE_CONFIG");
+        assert_eq!(reread(&mut core).decode_config(), (en, drc, dn), "bulk image");
+    }
+    let st = core.fetch_bitstream_status().unwrap();
+    eprintln!("bitstream status: {st:?} (decoding {})", st.is_decoding());
+    assert!(core.state.bitstream_supported);
+    assert!(st.format <= SPDIF_FORMAT_OTHER);
+    assert!(st.data_type == 0xFF || st.data_type < 32);
+    let (en, drc, dn) = original;
+    core.set_decode_config(en, drc, dn).unwrap();
+    assert_eq!(reread(&mut core).decode_config(), original, "restored");
+}
+
+/// The whole bulk image goes out and comes back byte for byte, with the new
+/// sections changed and then restored.
+#[test]
+#[ignore]
+fn hw_bulk_round_trip_new_sections() {
+    let mut core = paged();
+    let original = reread(&mut core);
+    let mut p = crate::upmix::profiles(&core.state);
+    p[1].base[UPMIX_PARAM_STRENGTH as usize] = 44.0;
+    p[1].routes[4].out_mask = 0x0010 & ((1u16 << core.state.num_output_channels) - 1);
+    p[0].back_offset_ms = 6.0;
+    crate::upmix::set_profiles(&mut core.state, &p);
+    core.state.spatial_mode = 1;
+    core.state.spatial[3] = 17.0;
+    let (en, _, _) = core.state.decode_config();
+    core.state.decode_config_p1 = [(!en) as u8 + 1, 3, 1];
+    let sent = encode_bulk(&core.state);
+    core.apply_all_params().expect("apply_all_params");
+    let got = reread(&mut core);
+    let r = OFF_UPMIX..OFF_UPMIX + 44;
+    assert_eq!(&got.bulk_raw[r.clone()], &sent[r], "upmix section");
+    let r = OFF_UPMIX2..BULK_PARAMS_SIZE;
+    assert_eq!(&got.bulk_raw[r.clone()], &sent[r], "upmix v2, spatial and decode sections");
+    // Back, and the image is the one we started from
+    core.state = original.clone();
+    core.apply_all_params().expect("restore");
+    let back = reread(&mut core);
+    let diff: Vec<usize> = (0..BULK_PARAMS_SIZE).filter(|&i| back.bulk_raw[i] != original.bulk_raw[i]).collect();
+    eprintln!("bytes differing after the round trip: {diff:?}");
+    assert!(diff.is_empty(), "bulk image not byte-identical at {diff:?}");
+}

@@ -60,6 +60,10 @@
         <file>icons/subwave.svg</file>
         <file>icons/tube.svg</file>
         <file>icons/upmix.svg</file>
+        <file>icons/hifispeaker2.svg</file>
+        <file>icons/bubble.svg</file>
+        <file>icons/spatial.svg</file>
+        <file>icons/cursor-click.svg</file>
         <file>icons/gauge.svg</file>
         <file>icons/gear.svg</file>
         <file>icons/spectrum.svg</file>
@@ -119,6 +123,9 @@
         <file>qml/SubharmonicSynthWindow.qml</file>
         <file>qml/TubeModellerWindow.qml</file>
         <file>qml/UpmixerWindow.qml</file>
+        <file>qml/SpatializerWindow.qml</file>
+        <file>qml/upmix.js</file>
+        <file>qml/stage.js</file>
         <file>qml/components/AppMenu.qml</file>
         <file>qml/settings/SettingsPinRow.qml</file>
         <file>qml/settings/SettingsSegmentedRow.qml</file>

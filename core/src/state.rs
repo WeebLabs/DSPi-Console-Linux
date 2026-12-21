@@ -176,6 +176,12 @@ pub struct DspState {
     // ── AC-3 / DTS decode ───────────────────────────────────────────
     /// Enable, DRC mode, dialnorm mode, each plus one (0 = absent).
     pub decode_config_p1: [u8; 3],
+    /// INPUT.DECODE_CONFIG answered (macOS `decodeConfigSupported`).
+    pub decode_supported: bool,
+    /// INPUT.SPDIF_RX_BITSTREAM_STATUS answered; `bitstream` is its last view,
+    /// kept current by the SPDIF_FORMAT notification.
+    pub bitstream_supported: bool,
+    pub bitstream: SpdifBitstreamStatus,
 
     // ── Subharmonic synthesizer ─────────────────────────────────────
     /// By `SUBHARM_PARAM_*` id; flags, mask and mode as whole numbers.
@@ -338,6 +344,9 @@ impl Default for DspState {
             spatial_pair_mask: 0x01,
             spatial: [0.0; SPATIAL_PARAM_COUNT],
             decode_config_p1: [0; 3],
+            decode_supported: false,
+            bitstream_supported: false,
+            bitstream: SpdifBitstreamStatus::default(),
             subharm: SUBHARM_DEFAULTS,
             subharm_solo: false,
             tube: TUBE_DEFAULTS,
@@ -410,6 +419,24 @@ impl DspState {
         } else {
             None
         }
+    }
+
+    /// The decode settings (enabled, DRC mode, dialnorm mode) from the
+    /// plus-one bulk section; an absent or out-of-range field takes its
+    /// default (macOS `DecodeConfig.fromBulk`: on, full, apply).
+    pub fn decode_config(&self) -> (bool, u8, u8) {
+        let [en, drc, dn] = self.decode_config_p1;
+        (
+            if en == 1 || en == 2 { en == 2 } else { true },
+            if (1..=3).contains(&drc) { drc - 1 } else { 1 },
+            if dn == 1 || dn == 2 { dn - 1 } else { 1 },
+        )
+    }
+
+    /// The active input is an S/PDIF receiver whose bitstream is being
+    /// decoded: inputs 1-6 carry L, R, C, LFE, Ls, Rs (macOS `spdifDecodeActive`).
+    pub fn spdif_decode_active(&self) -> bool {
+        matches!(self.input_source, 1 | 4 | 5 | 6) && self.bitstream_supported && self.bitstream.is_decoding()
     }
 
     /// The name a source shows: the user's name when set, else the built-in

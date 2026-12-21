@@ -102,6 +102,16 @@ class DSPiBridge : public QObject
     // core's UPMIX_PARAM_* / SUBHARM_PARAM_* / TUBE_PARAM_* ids
     Q_PROPERTY(bool upmixSupported READ upmixSupported NOTIFY stateChanged)
     Q_PROPERTY(QVariantList upmixParams READ upmixParams NOTIFY stateChanged)
+    // Both upmixer profiles: [{params: [18 by UPMIX_PARAM_*], routes: [7 x
+    // {mask, trimDb, invert}]}]
+    Q_PROPERTY(QVariantList upmixProfiles READ upmixProfiles NOTIFY stateChanged)
+    // Stereo spatializer (both platforms): values by SPATIAL_PARAM_* id
+    Q_PROPERTY(bool spatialSupported READ spatialSupported NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList spatialParams READ spatialParams NOTIFY stateChanged)
+    Q_PROPERTY(int spatialPairCount READ spatialPairCount NOTIFY stateChanged)
+    // AC-3 / DTS decoding on the S/PDIF input: settings, the live bitstream
+    // view and the strings the Inputs page and Stats show
+    Q_PROPERTY(QVariantMap decode READ decode NOTIFY stateChanged)
     Q_PROPERTY(QVariantList subharmParams READ subharmParams NOTIFY stateChanged)
     Q_PROPERTY(bool subharmSolo READ subharmSolo NOTIFY stateChanged)
     Q_PROPERTY(QVariantList tubeParams READ tubeParams NOTIFY stateChanged)
@@ -226,8 +236,21 @@ public:
     bool levellerLookahead() const { return state()->leveller_lookahead; }
     int levellerDetectorMask() const { return state()->leveller_detector_mask; }
     int levellerApplyMask() const { return state()->leveller_apply_mask; }
-    bool upmixSupported() const { return usable() && state()->platform_id == 1; }
+    // Upmixer v2 (two profiles, routes) on RP2350 from wire V35, the
+    // spatializer on both platforms from V36 (macOS firmwareSupports*)
+    bool upmixSupported() const { return usable() && state()->platform_id == 1 && state()->format_version >= 35; }
     QVariantList upmixParams() const { return floatList(state()->upmix, UPMIX_PARAM_COUNT); }
+    QVariantList upmixProfiles() const;
+    bool spatialSupported() const { return usable() && state()->format_version >= 36; }
+    QVariantList spatialParams() const;
+    int spatialPairCount() const;
+    QVariantMap decode() const;
+    // A decoded stream fills inputs 1-6 (L R C LFE Ls Rs)
+    bool decodeActive() const {
+        const auto *s = state();
+        bool spdif = s->input_source == 1 || (s->input_source >= 4 && s->input_source <= 6);
+        return usable() && spdif && s->bitstream_supported && (s->bitstream.flags & SPDIF_BS_FLAG_DECODE_ACTIVE);
+    }
     QVariantList subharmParams() const { return floatList(state()->subharm, SUBHARM_PARAM_COUNT); }
     bool subharmSolo() const { return state()->subharm_solo; }
     QVariantList tubeParams() const { return floatList(state()->tube, TUBE_PARAM_COUNT); }
@@ -458,6 +481,21 @@ public:
     Q_INVOKABLE int fetchInputRate();
 
     Q_INVOKABLE void setUpmixParam(int id, float value, bool sendOnly = false);
+    // Upmixer v2: any of the 18 parameters of either profile, one route,
+    // a whole profile (a layout), and a fresh read when the window opens
+    Q_INVOKABLE void setUpmixProfileParam(int profile, int id, float value, bool sendOnly = false);
+    Q_INVOKABLE void setUpmixRoute(int profile, int gen, int mask, float trimDb, bool invert);
+    Q_INVOKABLE void applyUpmixProfile(int profile, const QVariantMap &p);
+    Q_INVOKABLE void refreshUpmixConfig();
+    Q_INVOKABLE void refreshSpatialConfig();
+    // Stereo spatializer
+    Q_INVOKABLE void setSpatialParam(int id, float value, bool sendOnly = false);
+    Q_INVOKABLE void applySpatialConfig(bool enabled, int mode, int pairs, const QVariantList &floats);
+    // AC-3 / DTS decode settings (follow output_config_mode like the limiter)
+    Q_INVOKABLE void setDecodeConfig(bool enabled, int drc, int dialnorm);
+    Q_INVOKABLE void refreshBitstreamStatus();
+    // After anyone read the bitstream view into the core (Stats does)
+    void bitstreamFetched();
     Q_INVOKABLE void setSubharmParam(int id, float value, bool sendOnly = false);
     Q_INVOKABLE void setSubharmSolo(bool solo);
     Q_INVOKABLE void setTubeParam(int idx, float value, bool sendOnly = false);
@@ -616,6 +654,9 @@ private:
     float m_limiterGR[MAX_OUTPUTS] = {};
     qint64 m_lastClipMs[MAX_CHANNELS] = {};      // per wire channel, 0 = never
     int m_pollTick = 0;
+    int m_decodeTick = 0;      // decimates the bitstream re-read (16 polls)
+    bool m_wasDecoding = false;
+    QByteArray m_bitstreamShown;  // the bitstream fields the pages last showed
 
     struct ChannelClip {
         bool valid = false;

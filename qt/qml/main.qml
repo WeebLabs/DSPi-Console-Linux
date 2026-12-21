@@ -716,6 +716,7 @@ ApplicationWindow {
     SubharmonicSynthWindow { id: subharmWindow }
     TubeModellerWindow { id: tubeWindow }
     UpmixerWindow { id: upmixWindow }
+    SpatializerWindow { id: spatialWindow }
     FirmwareUpdateWindow { id: firmwareWindow; onExportRequested: root.fileAction("exportConfig") }
     AutoEqBrowserWindow { id: autoeqWindow }
     AutoEqRebuildWindow { id: autoeqRebuildWindow }
@@ -728,7 +729,7 @@ ApplicationWindow {
         if (name === "gettingStarted") { setupRequested = true; return }
         var w = { matrix: matrixWindow, loudness: loudnessWindow, crossfeed: crossfeedWindow,
                   leveller: levellerWindow, psybass: psybassWindow, subharm: subharmWindow,
-                  tube: tubeWindow, upmix: upmixWindow, stats: statsWindow,
+                  tube: tubeWindow, upmix: upmixWindow, spatial: spatialWindow, stats: statsWindow,
                   spectrum: spectrumWindow, graph: graphWindow, siggen: siggenWindow, monitor: monitorWindow,
                   settings: settingsWindow, firmware: firmwareWindow, whatsNew: whatsNewWindow,
                   autoeq: autoeqWindow, autoeqRebuild: autoeqRebuildWindow }[name]
@@ -1110,6 +1111,7 @@ ApplicationWindow {
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+S"; enabled: !root.showWizard; onActivated: root.openToolWindow("subharm") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+D"; enabled: !root.showWizard; onActivated: root.openToolWindow("tube") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+U"; enabled: !root.showWizard; onActivated: root.openToolWindow("upmix") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+R"; enabled: !root.showWizard; onActivated: root.openToolWindow("spatial") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+T"; enabled: !root.showWizard; onActivated: root.openToolWindow("stats") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+A"; enabled: !root.showWizard; onActivated: root.openToolWindow("spectrum") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+G"; enabled: !root.showWizard; onActivated: root.openToolWindow("siggen") }

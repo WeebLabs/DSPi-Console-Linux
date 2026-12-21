@@ -82,7 +82,8 @@ Popup {
             { icon: "bassclef", text: "Psychoacoustic Bass", shortcut: "Ctrl+Shift+P", window: "psybass" },
             { icon: "subwave", text: "Subharmonic Synthesizer", shortcut: "Ctrl+Shift+S", window: "subharm" },
             { icon: "tube", text: "Tube Modeller", shortcut: "Ctrl+Shift+D", window: "tube" },
-            { icon: "upmix", text: "Stereo Upmixer", shortcut: "Ctrl+Shift+U", window: "upmix" }
+            { icon: "upmix", text: "Stereo Upmixer", shortcut: "Ctrl+Shift+U", window: "upmix" },
+            { icon: "spatial", text: "Stereo Spatializer", shortcut: "Ctrl+Shift+R", window: "spatial" }
         ]},
         { text: "Tools", icon: "wrench", items: [
             { icon: "sliders", text: "Matrix Mixer", shortcut: "Ctrl+Shift+M", window: "matrix" },

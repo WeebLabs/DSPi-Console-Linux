@@ -133,6 +133,38 @@ impl UpmixProfile {
         }
     }
 
+    /// A profile from the GUI's view of it.
+    pub fn from_info(i: &crate::types::UpmixProfileInfo) -> Self {
+        let mut p = Self::default();
+        p.base.copy_from_slice(&i.params[..UPMIX_PARAM_COUNT]);
+        p.src_a = i.params[UPMIX_PARAM_SOURCE_A as usize].round().clamp(0.0, 7.0) as u8;
+        p.src_b = i.params[UPMIX_PARAM_SOURCE_B as usize].round().clamp(0.0, 7.0) as u8;
+        p.active_counts = i.params[UPMIX_PARAM_ACTIVE_COUNTS as usize].round().clamp(0.0, 15.0) as u8;
+        p.back_offset_ms = i.params[UPMIX_PARAM_BACK_OFFSET as usize];
+        for g in 0..UPMIX_NUM_GEN {
+            p.routes[g] = UpmixRoute {
+                out_mask: i.route_mask[g],
+                trim_q1: UpmixRoute::q1_from_db(i.route_trim_db[g]),
+                invert: i.route_invert[g],
+            };
+        }
+        p
+    }
+
+    /// The FX.UPMIX_CONFIG (44 bytes) and UPMIX_CONFIG_EXT (36 bytes) payloads.
+    pub fn packets(&self) -> ([u8; BASE_SIZE], [u8; EXT_SIZE]) {
+        let (mut base, mut ext) = ([0u8; BASE_SIZE], [0u8; EXT_SIZE]);
+        self.encode_base(&mut base);
+        self.encode_ext(&mut ext);
+        (base, ext)
+    }
+
+    /// A profile from its FX.UPMIX_CONFIG and UPMIX_CONFIG_EXT replies.
+    pub fn decode_packets(&mut self, base: &[u8], ext: &[u8]) {
+        self.decode_base(base);
+        self.decode_ext(ext);
+    }
+
     /// The JSON block macOS writes (`UpmixBlock(profile)`), without
     /// `additionalProfiles`.
     pub fn to_json(&self) -> Value {

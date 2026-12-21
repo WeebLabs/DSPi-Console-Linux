@@ -174,7 +174,7 @@ AppWindow {
         id: sidebar
         width: settingsWindow.sidebarWidth
         height: parent.height
-        color: isMacOS ? "transparent" : windowEffects.blurAvailable ? Qt.rgba(0.13, 0.13, 0.14, 0.35) : "#262628"
+        color: isMacOS ? "transparent" : windowEffects && windowEffects.blurAvailable ? Qt.rgba(0.13, 0.13, 0.14, 0.35) : "#262628"
 
         Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: isMacOS ? "black" : Qt.rgba(0, 0, 0, 0.6) }
 

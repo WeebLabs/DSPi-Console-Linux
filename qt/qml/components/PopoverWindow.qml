@@ -62,7 +62,7 @@ Window {
     // Translucent over a blurred backdrop where the desktop can blur (KDE),
     // solid elsewhere. The surface is new each time it shows, and the window
     // changes size with its content (Graph Setup is taller).
-    readonly property bool translucent: windowEffects.blurAvailable
+    readonly property bool translucent: !!windowEffects && windowEffects.blurAvailable
     function blurCard() {
         if (visible && translucent)
             windowEffects.blurBehind(pw, Qt.rect(shadow, shadow, contentWidth, contentHeight), radius)

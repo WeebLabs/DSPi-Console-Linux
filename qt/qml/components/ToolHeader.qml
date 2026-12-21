@@ -10,6 +10,7 @@ Rectangle {
     property string subtitle: ""
     property bool checked: false
     property bool showSwitch: true
+    property string switchTip: ""     // tooltip on the switch
     // Extra controls left of the switch (a SOLO latch, a view picker)
     property alias accessories: accessoryRow.data
     signal toggled(bool enable)
@@ -56,6 +57,9 @@ Rectangle {
         checked: hdr.checked
         enabled: bridge.connected
         onToggled: hdr.toggled(checked)
+        ToolTip.visible: hovered && hdr.switchTip !== ""
+        ToolTip.delay: 500
+        ToolTip.text: hdr.switchTip
     }
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.08) }
 }

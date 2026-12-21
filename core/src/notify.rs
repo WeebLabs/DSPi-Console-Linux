@@ -164,7 +164,7 @@ impl NotifyHub {
         }
     }
 
-    fn drain(&self) -> (Vec<Notification>, bool) {
+    pub(crate) fn drain(&self) -> (Vec<Notification>, bool) {
         let packets = self.queue.lock().unwrap().drain(..).collect();
         (packets, self.overflow.swap(false, Ordering::SeqCst))
     }
@@ -266,7 +266,24 @@ impl DspiCore {
                         r.flags |= NOTIFY_RTA_CONFIG;
                     }
                 }
-                EVT_SPDIF_FORMAT => r.flags |= NOTIFY_SPDIF_FORMAT,
+                // Format, data type, mute and flags; the burst fields are one
+                // read away (the GUI re-reads on the flag). A muted OTHER while
+                // nothing was a bitstream is the receiver probing a new
+                // stream: keep the last view until that read (macOS
+                // `onSpdifFormat`).
+                EVT_SPDIF_FORMAT if p.len() >= 8 => {
+                    let bs = &mut self.state.bitstream;
+                    let was_bitstream = bs.format != SPDIF_FORMAT_PCM || bs.muted;
+                    let probing = p[4] == SPDIF_FORMAT_OTHER && p[6] != 0 && !was_bitstream;
+                    if !probing {
+                        let decoding = bs.is_decoding();
+                        bs.apply(p[4], p[5], p[6] != 0, p[7]);
+                        if bs.is_decoding() != decoding {
+                            r.flags |= NOTIFY_STATE;
+                        }
+                    }
+                    r.flags |= NOTIFY_SPDIF_FORMAT;
+                }
                 // Whoever set it (macOS applies these regardless of origin:
                 // the stored name is idempotent, and our own echo confirms
                 // the sanitized name the device kept)
@@ -469,6 +486,49 @@ mod tests {
         deliver(&c, vec![0x02, EVT_BULK_INVALIDATED, 0, 4, 0, 0, 0, 0]);
         let r = c.process_notifications();
         assert_eq!(r.flags & (NOTIFY_PIN_RESYNC | NOTIFY_PIN_RESTORED), NOTIFY_PIN_RESYNC);
+    }
+
+    #[test]
+    fn spdif_format_updates_the_bitstream_view() {
+        let mut c = core();
+        // AC-3, decoding: the decode state changed, so the UI re-evaluates
+        deliver(&c, vec![0x02, EVT_SPDIF_FORMAT, 0, 1, SPDIF_FORMAT_AC3, 1, 0, SPDIF_BS_FLAG_DECODE_ACTIVE]);
+        let r = c.process_notifications();
+        assert_eq!(r.flags & (NOTIFY_SPDIF_FORMAT | NOTIFY_STATE), NOTIFY_SPDIF_FORMAT | NOTIFY_STATE);
+        assert!(c.state.bitstream.is_decoding());
+        assert_eq!(c.state.bitstream.data_type, 1);
+        // Back to PCM
+        c.state.bitstream.decode_cpu_pct = 40;
+        deliver(&c, vec![0x02, EVT_SPDIF_FORMAT, 0, 2, SPDIF_FORMAT_PCM, 0xFF, 0, 0]);
+        c.process_notifications();
+        assert!(!c.state.bitstream.is_decoding());
+        assert_eq!(c.state.bitstream.decode_cpu_pct, 0);
+        // A muted OTHER from PCM is the receiver probing: the view stays
+        deliver(&c, vec![0x02, EVT_SPDIF_FORMAT, 0, 3, SPDIF_FORMAT_OTHER, 0xFF, 1, 0]);
+        let r = c.process_notifications();
+        assert_eq!(r.flags & NOTIFY_SPDIF_FORMAT, NOTIFY_SPDIF_FORMAT);
+        assert_eq!(c.state.bitstream.format, SPDIF_FORMAT_PCM);
+        // A decode config change from another console patches the section
+        deliver(&c, param(4, OFF_DECODE, 3, &[1, 3, 1]));
+        c.process_notifications();
+        assert_eq!(c.state.decode_config(), (false, DECODE_DRC_HALF, DECODE_DIALNORM_IGNORE));
+    }
+
+    #[test]
+    fn upmix_profile_notifications_patch_both_profiles() {
+        let mut c = core();
+        // Profile 1's base (strength at +4) and its Back A route (ext +8 + 4*5)
+        let p1_base = OFF_UPMIX2 + 36;
+        let p1_ext = OFF_UPMIX2 + 36 + 44;
+        deliver(&c, param(1, p1_base + 4, 5, &60.0f32.to_le_bytes()));
+        deliver(&c, param(2, p1_ext + 8 + 20, 5, &[0x30, 0x00, 0xFA, 0x01]));
+        deliver(&c, param(3, OFF_UPMIX2, 5, &[4, 5]));
+        let r = c.process_notifications();
+        assert_ne!(r.flags & NOTIFY_STATE, 0);
+        let p = crate::upmix::profiles(&c.state);
+        assert_eq!(p[1].base[UPMIX_PARAM_STRENGTH as usize], 60.0);
+        assert_eq!((p[1].routes[5].out_mask, p[1].routes[5].trim_db(), p[1].routes[5].invert), (0x30, -3.0, true));
+        assert_eq!((p[0].src_a, p[0].src_b), (4, 5));
     }
 
     #[test]

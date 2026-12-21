@@ -130,13 +130,71 @@ pub(crate) const UPMIX_LIMITS: [(f32, f32); UPMIX_PARAM_COUNT] = [
 pub(crate) const UPMIX_DEFAULTS: [f32; UPMIX_PARAM_COUNT] =
     [0.0, 1.0, 2.0, 100.0, 25.0, 30.0, 10.0, 100.0, 200.0, 12.0, 300.0, 7000.0, 90.0, 0.0];
 
-/// The FX.UPMIX_* command of each `UPMIX_PARAM_*` id.
-pub(crate) const UPMIX_COMMANDS: [VendorCommand; UPMIX_PARAM_COUNT] = [
+/// The v2 parameters of a profile (wire V35+), after the v1 ids: the two
+/// source input channels, the input counts it serves (bit k = 2(k+1)
+/// channels) and the back pair's arrival after the sides in ms.
+pub const UPMIX_PARAM_SOURCE_A: u8 = 14;
+pub const UPMIX_PARAM_SOURCE_B: u8 = 15;
+pub const UPMIX_PARAM_ACTIVE_COUNTS: u8 = 16;
+pub const UPMIX_PARAM_BACK_OFFSET: u8 = 17;
+/// Every per-profile parameter id, v1 and v2.
+pub const UPMIX_PROFILE_PARAM_COUNT: usize = 18;
+/// Limits of ids 14-17 (macOS `UPMIX_BACK_OFFSET_MIN/MAX`; sources are input channels).
+pub(crate) const UPMIX_EXT_LIMITS: [(f32, f32); 4] = [(0.0, 7.0), (0.0, 7.0), (0.0, 15.0), (0.0, 10.0)];
+
+/// The FX.UPMIX_* command of each `UPMIX_PARAM_*` id (wValue = profile).
+pub(crate) const UPMIX_COMMANDS: [VendorCommand; UPMIX_PROFILE_PARAM_COUNT] = [
     vc::FX::UPMIX_ENABLE, vc::FX::UPMIX_CENTER_MODE, vc::FX::UPMIX_SURROUND_MODE, vc::FX::UPMIX_STRENGTH,
     vc::FX::UPMIX_CENTER_WIDTH, vc::FX::UPMIX_THRESHOLD, vc::FX::UPMIX_ATTACK, vc::FX::UPMIX_RELEASE,
     vc::FX::UPMIX_DET_HPF, vc::FX::UPMIX_SUR_DELAY, vc::FX::UPMIX_SUR_HPF, vc::FX::UPMIX_SUR_LPF,
-    vc::FX::UPMIX_DECORR, vc::FX::UPMIX_PRESENCE,
+    vc::FX::UPMIX_DECORR, vc::FX::UPMIX_PRESENCE, vc::FX::UPMIX_SOURCE_A, vc::FX::UPMIX_SOURCE_B,
+    vc::FX::UPMIX_ACTIVE_COUNTS, vc::FX::UPMIX_BACK_OFFSET,
 ];
+/// Clamp range of any per-profile parameter id.
+pub(crate) fn upmix_param_limits(id: usize) -> (f32, f32) {
+    if id < UPMIX_PARAM_COUNT { UPMIX_LIMITS[id] } else { UPMIX_EXT_LIMITS[id - UPMIX_PARAM_COUNT] }
+}
+
+/// Stereo spatializer parameter ids (`set_spatial_param`); 3.. index
+/// `DspState::spatial`. Mode: 0 width, 1 crosstalk cancellation.
+pub const SPATIAL_PARAM_ENABLED: u8 = 0;
+pub const SPATIAL_PARAM_MODE: u8 = 1;
+pub const SPATIAL_PARAM_PAIRS: u8 = 2;
+pub const SPATIAL_PARAM_WIDTH: u8 = 3;
+pub const SPATIAL_PARAM_BASS_WIDTH: u8 = 4;
+pub const SPATIAL_PARAM_SHELF: u8 = 5;
+pub const SPATIAL_PARAM_SPAN: u8 = 6;
+pub const SPATIAL_PARAM_ATTEN: u8 = 7;
+pub const SPATIAL_PARAM_MID: u8 = 8;
+pub const SPATIAL_PARAM_TRIM: u8 = 9;
+/// Limits and defaults of the floats, by `DspState::spatial` index (macOS `SPATIAL_*`).
+pub(crate) const SPATIAL_LIMITS: [(f32, f32); SPATIAL_PARAM_COUNT] =
+    [(0.0, 200.0), (0.0, 200.0), (100.0, 1500.0), (5.0, 30.0), (2.5, 20.0), (0.0, 100.0), (-12.0, 0.0)];
+pub const SPATIAL_DEFAULTS: [f32; SPATIAL_PARAM_COUNT] = [125.0, 150.0, 700.0, 10.0, 3.0, 100.0, 0.0];
+pub(crate) const SPATIAL_FLOAT_COMMANDS: [VendorCommand; SPATIAL_PARAM_COUNT] = [
+    vc::FX::SPATIAL_WIDTH, vc::FX::SPATIAL_BASS_WIDTH, vc::FX::SPATIAL_SHELF, vc::FX::SPATIAL_SPAN,
+    vc::FX::SPATIAL_ATTEN, vc::FX::SPATIAL_MID, vc::FX::SPATIAL_TRIM,
+];
+pub const SPATIAL_CONFIG_SIZE: usize = 32;
+
+/// AC-3 / DTS decode modes (INPUT.DECODE_CONFIG).
+pub const DECODE_DRC_OFF: u8 = 0;
+pub const DECODE_DRC_FULL: u8 = 1;
+pub const DECODE_DRC_HALF: u8 = 2;
+pub const DECODE_DIALNORM_IGNORE: u8 = 0;
+pub const DECODE_DIALNORM_APPLY: u8 = 1;
+
+/// IEC 61937 bitstream view (INPUT.SPDIF_RX_BITSTREAM_STATUS, 16 bytes).
+pub const SPDIF_BITSTREAM_STATUS_SIZE: usize = 16;
+/// `SpdifBitstreamStatus::format`.
+pub const SPDIF_FORMAT_PCM: u8 = 0;
+pub const SPDIF_FORMAT_AC3: u8 = 1;
+pub const SPDIF_FORMAT_DTS: u8 = 2;
+pub const SPDIF_FORMAT_OTHER: u8 = 3;
+/// `SpdifBitstreamStatus::flags`.
+pub const SPDIF_BS_FLAG_NON_AUDIO: u8 = 0x01;
+pub const SPDIF_BS_FLAG_PC_ERROR: u8 = 0x02;
+pub const SPDIF_BS_FLAG_DECODE_ACTIVE: u8 = 0x04;
 
 /// Limiter parameter ids for `set_limiter_param` (one DYN.LIMITER_* command each).
 pub const LIMITER_PARAM_ENABLED: u8 = 0;

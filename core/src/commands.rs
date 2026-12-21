@@ -101,6 +101,9 @@ impl DspiCore {
         s.source_names_supported = false;
         s.source_names = [[0; NAME_LEN]; SOURCE_NAME_SLOTS];
         s.latency_supported = false;
+        s.decode_supported = false;
+        s.bitstream_supported = false;
+        s.bitstream = SpdifBitstreamStatus::default();
         let mut protocol = self.device_manager.protocol();
         if protocol == ProtocolState::Unknown {
             if let Some(t) = self.device_manager.transport() {
@@ -186,6 +189,8 @@ impl DspiCore {
         let _ = self.fetch_output_latency();
         let _ = self.fetch_source_names();
         let _ = self.fetch_device_name();
+        let _ = self.fetch_decode_config();
+        let _ = self.fetch_bitstream_status();
         self.fetch_preset_directory_internal();
         // Only occupied slots have a name; an empty one is refused.
         for slot in 0..MAX_PRESETS as u8 {
@@ -585,41 +590,208 @@ impl DspiCore {
     // Stereo upmixer, subharmonic synth, tube modeller
     // ═══════════════════════════════════════════════════════════════
 
-    /// Set upmixer parameter `id` (`UPMIX_PARAM_*`) of profile 0. The
-    /// firmware stores the raw value, so it is clamped here.
+    /// Set upmixer parameter `id` (`UPMIX_PARAM_*`) of profile 0.
     pub fn set_upmix_param(&mut self, id: u8, value: f32) -> Result<()> {
-        let i = id as usize;
-        if i >= UPMIX_PARAM_COUNT {
-            return Err(DeviceError::InvalidArgument);
-        }
-        let (lo, hi) = UPMIX_LIMITS[i];
-        let mut v = value.clamp(lo, hi);
-        if id <= UPMIX_PARAM_SURROUND_MODE {
-            v = v.round();
-        } else if id == UPMIX_PARAM_PRESENCE {
-            v = (v * 2.0).round() / 2.0; // stored in half-dB steps
-        }
-        self.state.upmix[i] = v;
-        self.send(&UPMIX_COMMANDS[i], 0, &v.to_le_bytes())
+        self.set_upmix_profile_param(0, id, value)
     }
 
-    /// FX.UPMIX_STATUS (32 bytes; the first 12 are the v1 telemetry).
+    /// Set parameter `id` (`UPMIX_PARAM_*`, 0..17) of upmixer profile
+    /// `profile` (macOS `setUpmixParam(profile:)`). The firmware stores the
+    /// raw float and refuses an out-of-range source or count, so the value is
+    /// clamped here; enable, modes, sources and counts are whole numbers and
+    /// presence travels in half-dB steps.
+    pub fn set_upmix_profile_param(&mut self, profile: u8, id: u8, value: f32) -> Result<()> {
+        let i = id as usize;
+        if i >= UPMIX_PROFILE_PARAM_COUNT || profile as usize >= crate::upmix::UPMIX_NUM_PROFILES || !value.is_finite() {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let (lo, hi) = upmix_param_limits(i);
+        let mut v = value.clamp(lo, hi);
+        if id <= UPMIX_PARAM_SURROUND_MODE || (UPMIX_PARAM_SOURCE_A..=UPMIX_PARAM_ACTIVE_COUNTS).contains(&id) {
+            v = v.round();
+        } else if id == UPMIX_PARAM_PRESENCE {
+            v = (v * 2.0).round() / 2.0;
+        }
+        let mut p = crate::upmix::profiles(&self.state);
+        let prof = &mut p[profile as usize];
+        match id {
+            UPMIX_PARAM_SOURCE_A => prof.src_a = v as u8,
+            UPMIX_PARAM_SOURCE_B => prof.src_b = v as u8,
+            UPMIX_PARAM_ACTIVE_COUNTS => prof.active_counts = v as u8 & crate::upmix::UPMIX_COUNTS_MASK,
+            UPMIX_PARAM_BACK_OFFSET => prof.back_offset_ms = v,
+            _ => prof.base[i] = v,
+        }
+        crate::upmix::set_profiles(&mut self.state, &p);
+        self.send(&UPMIX_COMMANDS[i], profile as u16, &v.to_le_bytes())
+    }
+
+    /// Route generated channel `g` (Front A .. Back B) of `profile` to the
+    /// outputs in `mask`, with a trim (dB, half-dB steps, -40..+6) and
+    /// polarity (FX.UPMIX_ROUTE, wValue = profile << 8 | g). The mask is cut
+    /// to the outputs this board has (macOS `setUpmixRoute`).
+    pub fn set_upmix_route(&mut self, profile: u8, g: u8, mask: u16, trim_db: f32, invert: bool) -> Result<()> {
+        use crate::upmix::{UpmixRoute, UPMIX_NUM_GEN, UPMIX_NUM_PROFILES};
+        if profile as usize >= UPMIX_NUM_PROFILES || g as usize >= UPMIX_NUM_GEN || !trim_db.is_finite() {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let outputs = ((1u32 << self.state.num_output_channels.min(16)) - 1) as u16;
+        let r = UpmixRoute { out_mask: mask & outputs, trim_q1: UpmixRoute::q1_from_db(trim_db), invert };
+        let mut p = crate::upmix::profiles(&self.state);
+        p[profile as usize].routes[g as usize] = r;
+        crate::upmix::set_profiles(&mut self.state, &p);
+        let m = r.out_mask.to_le_bytes();
+        self.send(&vc::FX::UPMIX_ROUTE, (profile as u16) << 8 | g as u16, &[m[0], m[1], r.trim_q1 as i8 as u8, r.invert as u8])
+    }
+
+    /// Replace a whole profile (a layout template, a reset): the routing
+    /// tail first, then the v1 part, so the engine never runs the new modes
+    /// with the old routes (macOS `applyUpmixProfile`).
+    pub fn apply_upmix_profile(&mut self, profile: u8, prof: &crate::upmix::UpmixProfile) -> Result<()> {
+        if profile as usize >= crate::upmix::UPMIX_NUM_PROFILES {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let mut p = crate::upmix::profiles(&self.state);
+        let mut q = *prof;
+        for (i, b) in q.base.iter_mut().enumerate() {
+            let (lo, hi) = UPMIX_LIMITS[i];
+            *b = if b.is_finite() { b.clamp(lo, hi) } else { UPMIX_DEFAULTS[i] };
+        }
+        q.src_a = q.src_a.min(7);
+        q.src_b = q.src_b.min(7);
+        q.back_offset_ms = if q.back_offset_ms.is_finite() { q.back_offset_ms.clamp(0.0, 10.0) } else { 2.0 };
+        p[profile as usize] = q;
+        crate::upmix::set_profiles(&mut self.state, &p);
+        let q = crate::upmix::profiles(&self.state)[profile as usize];
+        let (base, ext) = q.packets();
+        self.send(&vc::FX::UPMIX_CONFIG_EXT, profile as u16, &ext)?;
+        self.send(&vc::FX::UPMIX_CONFIG, profile as u16, &base)
+    }
+
+    /// Read both profiles from the device (FX.UPMIX_CONFIG and
+    /// UPMIX_CONFIG_EXT of each), e.g. when the upmixer window opens.
+    pub fn fetch_upmix_config(&mut self) -> Result<()> {
+        let dev = self.dev()?;
+        let mut p = crate::upmix::profiles(&self.state);
+        for (k, prof) in p.iter_mut().enumerate() {
+            let base = dev.get_min(&vc::FX::UPMIX_CONFIG, k as u16, 44)?;
+            let ext = dev.get_min(&vc::FX::UPMIX_CONFIG_EXT, k as u16, 36)?;
+            prof.decode_packets(&base, &ext);
+        }
+        crate::upmix::set_profiles(&mut self.state, &p);
+        Ok(())
+    }
+
+    /// One profile as the GUI sees it.
+    pub fn upmix_profile_info(&self, profile: u8) -> Option<UpmixProfileInfo> {
+        let p = crate::upmix::profiles(&self.state).get(profile as usize).copied()?;
+        let mut info = UpmixProfileInfo::default();
+        info.params[..UPMIX_PARAM_COUNT].copy_from_slice(&p.base);
+        info.params[UPMIX_PARAM_SOURCE_A as usize] = p.src_a as f32;
+        info.params[UPMIX_PARAM_SOURCE_B as usize] = p.src_b as f32;
+        info.params[UPMIX_PARAM_ACTIVE_COUNTS as usize] = p.active_counts as f32;
+        info.params[UPMIX_PARAM_BACK_OFFSET as usize] = p.back_offset_ms;
+        for (g, r) in p.routes.iter().enumerate() {
+            info.route_mask[g] = r.out_mask;
+            info.route_trim_db[g] = r.trim_db();
+            info.route_invert[g] = r.invert;
+        }
+        Some(info)
+    }
+
+    /// FX.UPMIX_STATUS (32 bytes): the v1 telemetry, then the running
+    /// profile, clip bits and the generated channels' peaks.
     pub fn fetch_upmix_status(&self) -> Result<UpmixStatus> {
         let d = self.dev()?.poll(&vc::FX::UPMIX_STATUS, 0, 32)?;
-        if d.len() < 12 {
-            return Err(DeviceError::ShortRead { expected: 12, actual: d.len() });
+        parse_upmix_status(&d)
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Stereo spatializer
+    // ═══════════════════════════════════════════════════════════════
+
+    /// Output pairs the spatializer can run on (2 on RP2040, 4 on RP2350).
+    pub fn spatial_pair_count(&self) -> u8 {
+        (self.state.num_output_channels / 2).clamp(1, 4)
+    }
+
+    /// Set spatializer parameter `id` (`SPATIAL_PARAM_*`): the switch, the
+    /// mode (0 width, 1 crosstalk cancellation), the pair mask (cut to the
+    /// pairs this board has) or one of the floats, clamped as the firmware
+    /// does (macOS `setSpatial*`).
+    pub fn set_spatial_param(&mut self, id: u8, value: f32) -> Result<()> {
+        if !value.is_finite() {
+            return Err(DeviceError::InvalidArgument);
         }
-        let q14 = |o: usize| i16::from_le_bytes([d[o], d[o + 1]]) as f32 / 16384.0;
-        let q15 = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as f32 / 32767.0;
-        Ok(UpmixStatus {
-            active: d[0] != 0,
-            parked_reason: d[1],
-            correlation: q14(2),
-            balance: q14(4),
-            center_gain: q15(6),
-            ls_gain: q15(8),
-            rs_gain: q15(10),
-        })
+        match id {
+            SPATIAL_PARAM_ENABLED => {
+                self.state.spatial_enabled = value != 0.0;
+                self.send(&vc::FX::SPATIAL_ENABLE, 0, &[self.state.spatial_enabled as u8])
+            }
+            SPATIAL_PARAM_MODE => {
+                self.state.spatial_mode = value.round().clamp(0.0, 1.0) as u8;
+                self.send(&vc::FX::SPATIAL_MODE, 0, &[self.state.spatial_mode])
+            }
+            SPATIAL_PARAM_PAIRS => {
+                let all = (1u8 << self.spatial_pair_count()) - 1;
+                self.state.spatial_pair_mask = (value.round().clamp(0.0, 255.0) as u8) & all;
+                self.send(&vc::FX::SPATIAL_PAIRS, 0, &[self.state.spatial_pair_mask])
+            }
+            SPATIAL_PARAM_WIDTH..=SPATIAL_PARAM_TRIM => {
+                let k = (id - SPATIAL_PARAM_WIDTH) as usize;
+                let (lo, hi) = SPATIAL_LIMITS[k];
+                let v = value.clamp(lo, hi);
+                self.state.spatial[k] = v;
+                self.send(&SPATIAL_FLOAT_COMMANDS[k], 0, &v.to_le_bytes())
+            }
+            _ => Err(DeviceError::InvalidArgument),
+        }
+    }
+
+    /// Current value of spatializer parameter `id`.
+    pub fn spatial_param(&self, id: u8) -> f32 {
+        let s = &self.state;
+        match id {
+            SPATIAL_PARAM_ENABLED => s.spatial_enabled as u8 as f32,
+            SPATIAL_PARAM_MODE => s.spatial_mode as f32,
+            SPATIAL_PARAM_PAIRS => s.spatial_pair_mask as f32,
+            SPATIAL_PARAM_WIDTH..=SPATIAL_PARAM_TRIM => s.spatial[(id - SPATIAL_PARAM_WIDTH) as usize],
+            _ => 0.0,
+        }
+    }
+
+    /// The whole spatializer config in one write (FX.SPATIAL_CONFIG):
+    /// a starting point, or a reset (macOS `applySpatialConfig`).
+    pub fn apply_spatial_config(&mut self, enabled: bool, mode: u8, pairs: u8, floats: &[f32; SPATIAL_PARAM_COUNT]) -> Result<()> {
+        let all = (1u8 << self.spatial_pair_count()) - 1;
+        let s = &mut self.state;
+        s.spatial_enabled = enabled;
+        s.spatial_mode = mode.min(1);
+        s.spatial_pair_mask = pairs & all;
+        for k in 0..SPATIAL_PARAM_COUNT {
+            let (lo, hi) = SPATIAL_LIMITS[k];
+            s.spatial[k] = if floats[k].is_finite() { floats[k].clamp(lo, hi) } else { SPATIAL_DEFAULTS[k] };
+        }
+        let mut d = [0u8; SPATIAL_CONFIG_SIZE];
+        d[0] = s.spatial_enabled as u8;
+        d[1] = s.spatial_mode;
+        d[2] = s.spatial_pair_mask;
+        for k in 0..SPATIAL_PARAM_COUNT {
+            d[4 + 4 * k..8 + 4 * k].copy_from_slice(&s.spatial[k].to_le_bytes());
+        }
+        self.send(&vc::FX::SPATIAL_CONFIG, 0, &d)
+    }
+
+    /// Read the spatializer config from the device (FX.SPATIAL_CONFIG).
+    pub fn fetch_spatial_config(&mut self) -> Result<()> {
+        let d = self.get_min(&vc::FX::SPATIAL_CONFIG, 0, SPATIAL_CONFIG_SIZE)?;
+        let s = &mut self.state;
+        s.spatial_enabled = d[0] != 0;
+        s.spatial_mode = d[1].min(1);
+        s.spatial_pair_mask = d[2];
+        for k in 0..SPATIAL_PARAM_COUNT {
+            s.spatial[k] = f32::from_le_bytes([d[4 + 4 * k], d[5 + 4 * k], d[6 + 4 * k], d[7 + 4 * k]]);
+        }
+        Ok(())
     }
 
     /// Set subharmonic synth parameter `id` (`SUBHARM_PARAM_*`), clamped.
@@ -1388,6 +1560,45 @@ impl DspiCore {
         self.send(&vc::INPUT::DECODE_CONFIG, 0, &[enabled as u8, drc, dialnorm, 0])
     }
 
+    /// Read the decode settings (INPUT.DECODE_CONFIG). It answers on both
+    /// platforms from 1.1.7 (only RP2350 decodes); a board that refuses it
+    /// has no decoding section (macOS `fetchDecodeConfig`).
+    pub fn fetch_decode_config(&mut self) -> Result<()> {
+        let r = self.get_min(&vc::INPUT::DECODE_CONFIG, 0, 4);
+        // On V37+ the bulk image already proved the feature: a failed read
+        // is transient there (macOS `fetchDecodeConfig`)
+        self.state.decode_supported = r.is_ok() || self.state.format_version >= 37;
+        let d = r?;
+        // Out-of-range fields read as the defaults (macOS `DecodeConfig.fromData`)
+        let drc = if d[1] <= DECODE_DRC_HALF { d[1] } else { DECODE_DRC_FULL };
+        let dn = if d[2] <= DECODE_DIALNORM_APPLY { d[2] } else { DECODE_DIALNORM_APPLY };
+        self.state.decode_config_p1 = [(d[0] != 0) as u8 + 1, drc + 1, dn + 1];
+        Ok(())
+    }
+
+    /// Read the S/PDIF receiver's bitstream view
+    /// (INPUT.SPDIF_RX_BITSTREAM_STATUS); a build without it is not asked.
+    pub fn fetch_bitstream_status(&mut self) -> Result<SpdifBitstreamStatus> {
+        let dev = self.dev()?;
+        if dev.implements(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS) == Some(false) {
+            self.state.bitstream_supported = false;
+            return Err(DeviceError::Status(VcStatus::VcUnknown));
+        }
+        let r = dev.poll(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS, 0, SPDIF_BITSTREAM_STATUS_SIZE as u16);
+        match r.as_deref().ok().and_then(SpdifBitstreamStatus::parse) {
+            Some(st) => {
+                self.state.bitstream_supported = true;
+                self.state.bitstream = st;
+                Ok(st)
+            }
+            None => {
+                self.state.bitstream_supported = false;
+                self.state.bitstream = SpdifBitstreamStatus::default();
+                Err(r.err().unwrap_or(DeviceError::ShortRead { expected: SPDIF_BITSTREAM_STATUS_SIZE, actual: 0 }))
+            }
+        }
+    }
+
     /// Master-mode rate for I2S and ADAT: 0 = 44.1k, 1 = 48k, 2 = 96k.
     pub fn set_input_rate(&mut self, index: u8) -> Result<()> {
         let index = if index > 2 { 1 } else { index };
@@ -1585,6 +1796,37 @@ impl DspiCore {
 }
 
 /// macOS `roundMasterVolume` (Commands.swift).
+/// FX.UPMIX_STATUS bytes (macOS `fetchUpmixStatus`): Q14 correlation and
+/// balance, Q15 gains, the running profile (0xFF none), clip bits and the
+/// seven Q15 peaks. A 12-byte v1 reply leaves the v2 fields empty.
+pub(crate) fn parse_upmix_status(d: &[u8]) -> Result<UpmixStatus> {
+    if d.len() < 12 {
+        return Err(DeviceError::ShortRead { expected: 12, actual: d.len() });
+    }
+    let q14 = |o: usize| i16::from_le_bytes([d[o], d[o + 1]]) as f32 / 16384.0;
+    let q15 = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as f32 / 32767.0;
+    let mut st = UpmixStatus {
+        active: d[0] != 0,
+        parked_reason: d[1],
+        correlation: q14(2),
+        balance: q14(4),
+        center_gain: q15(6),
+        ls_gain: q15(8),
+        rs_gain: q15(10),
+        active_profile: -1,
+        gen_clip: 0,
+        gen_peak: [0.0; 7],
+    };
+    if d.len() >= 32 {
+        st.active_profile = if d[16] == 0xFF { -1 } else { d[16].min(1) as i8 };
+        st.gen_clip = d[17];
+        for g in 0..7 {
+            st.gen_peak[g] = q15(18 + 2 * g);
+        }
+    }
+    Ok(st)
+}
+
 pub(crate) fn round_master_volume(db: f32) -> f32 {
     if db.is_nan() || db <= MASTER_VOL_MUTE_DB {
         return MASTER_VOL_MUTE_DB;
@@ -1690,6 +1932,202 @@ mod tests {
         assert_eq!(&sets[0].payload[..13], b"  Desk mixer ");
         assert_eq!((sets[1].payload[30], sets[1].payload[31]), (b'N', 0));
         assert_eq!(&c.state.source_names[2][..6], b"  Desk");
+    }
+
+    #[test]
+    fn upmix_profile_params_routes_and_whole_profiles() {
+        use crate::transport::Dir;
+        let (mut c, t) = mock_core(|_| Ok(vec![]));
+        decode_bulk(&crate::protocol::tests::v38_image(), &mut c.state).unwrap();
+        c.state.num_output_channels = 8;
+        // Profile 1's source, counts and back offset: rounded, clamped, addressed by profile
+        c.set_upmix_profile_param(1, UPMIX_PARAM_SOURCE_A, 4.4).unwrap();
+        c.set_upmix_profile_param(1, UPMIX_PARAM_ACTIVE_COUNTS, 99.0).unwrap();
+        c.set_upmix_profile_param(1, UPMIX_PARAM_BACK_OFFSET, 25.0).unwrap();
+        c.set_upmix_profile_param(1, UPMIX_PARAM_STRENGTH, 60.0).unwrap();
+        assert!(c.set_upmix_profile_param(2, UPMIX_PARAM_STRENGTH, 1.0).is_err());
+        assert!(c.set_upmix_profile_param(0, 18, 1.0).is_err());
+        let p1 = c.upmix_profile_info(1).unwrap();
+        assert_eq!(p1.params[14], 4.0);
+        assert_eq!(p1.params[16], 15.0);
+        assert_eq!(p1.params[17], 10.0);
+        assert_eq!(p1.params[UPMIX_PARAM_STRENGTH as usize], 60.0);
+        // Profile 0 untouched by profile 1's edits
+        let before = c.upmix_profile_info(0).unwrap();
+        assert_eq!(before.params[UPMIX_PARAM_STRENGTH as usize], c.state.upmix[UPMIX_PARAM_STRENGTH as usize]);
+        let sets: Vec<_> = t.requests().into_iter().filter(|r| r.dir == Dir::Set).collect();
+        assert_eq!((sets[0].id(), sets[0].w_value), (vc::FX::UPMIX_SOURCE_A.id, 1));
+        assert_eq!(sets[0].payload, 4.0f32.to_le_bytes());
+        assert_eq!(sets[2].id(), vc::FX::UPMIX_BACK_OFFSET.id);
+
+        // A route: mask cut to the outputs, trim to half-dB and -40..+6
+        c.set_upmix_route(1, 5, 0xFFFF, -50.2, true).unwrap();
+        let p1 = c.upmix_profile_info(1).unwrap();
+        assert_eq!((p1.route_mask[5], p1.route_trim_db[5], p1.route_invert[5]), (0x00FF, -40.0, true));
+        let r = t.requests().into_iter().filter(|r| r.dir == Dir::Set).last().unwrap();
+        assert_eq!((r.id(), r.w_value), (vc::FX::UPMIX_ROUTE.id, 0x0105));
+        assert_eq!(r.payload, vec![0xFF, 0x00, (-80i8) as u8, 1]);
+
+        // A whole profile: EXT first, then CONFIG, and it reads back the same
+        let mut info = c.upmix_profile_info(0).unwrap();
+        info.params[..UPMIX_PARAM_COUNT].copy_from_slice(&UPMIX_DEFAULTS);
+        info.params[UPMIX_PARAM_ENABLED as usize] = 1.0;
+        info.params[UPMIX_PARAM_CENTER_MODE as usize] = 0.0;
+        info.route_mask[2] = 0x0004;
+        info.route_trim_db[2] = -3.0;
+        c.apply_upmix_profile(0, &crate::upmix::UpmixProfile::from_info(&info)).unwrap();
+        assert_eq!(c.upmix_profile_info(0).unwrap(), info);
+        let sets: Vec<_> = t.requests().into_iter().filter(|r| r.dir == Dir::Set).collect();
+        let n = sets.len();
+        assert_eq!((sets[n - 2].id(), sets[n - 2].payload.len()), (vc::FX::UPMIX_CONFIG_EXT.id, 36));
+        assert_eq!((sets[n - 1].id(), sets[n - 1].payload.len()), (vc::FX::UPMIX_CONFIG.id, 44));
+        assert_eq!(&sets[n - 2].payload[8 + 8..8 + 12], &[0x04, 0x00, (-6i8) as u8, 0]);
+        // Profile 0's v1 part sits in `upmix`, so the bulk image carries it
+        assert_eq!(c.state.upmix[UPMIX_PARAM_ENABLED as usize], 1.0);
+    }
+
+    #[test]
+    fn upmix_config_is_read_back_from_both_profiles() {
+        let (mut c, t) = mock_core(|r| {
+            let p = r.w_value as u8;
+            if r.id() == vc::FX::UPMIX_CONFIG.id {
+                let mut d = vec![0u8; 44];
+                d[0] = 1;
+                d[1] = p;
+                d[4..8].copy_from_slice(&(50.0f32 + p as f32).to_le_bytes());
+                Ok(d)
+            } else {
+                let mut d = vec![0u8; 36];
+                d[0] = 2 + p;
+                d[1] = 3;
+                d[2] = 0x02;
+                d[4..8].copy_from_slice(&4.0f32.to_le_bytes());
+                d[8 + 4 * 6] = 0x80; // Back B on output 8
+                Ok(d)
+            }
+        });
+        c.state.num_output_channels = 8;
+        c.fetch_upmix_config().unwrap();
+        assert_eq!(t.requests().len(), 4);
+        for p in 0..2u8 {
+            let i = c.upmix_profile_info(p).unwrap();
+            assert_eq!((i.params[0], i.params[1], i.params[3]), (1.0, p as f32, 50.0 + p as f32));
+            assert_eq!((i.params[14], i.params[15], i.params[16], i.params[17]), (2.0 + p as f32, 3.0, 2.0, 4.0));
+            assert_eq!(i.route_mask[6], 0x80);
+        }
+    }
+
+    #[test]
+    fn upmix_status_v2_fields() {
+        let mut d = vec![0u8; 32];
+        d[0] = 1;
+        d[2..4].copy_from_slice(&8192i16.to_le_bytes());
+        d[16] = 1;
+        d[17] = 0x05;
+        d[18 + 4..18 + 6].copy_from_slice(&32767u16.to_le_bytes());
+        let st = parse_upmix_status(&d).unwrap();
+        assert!(st.active);
+        assert_eq!((st.correlation, st.active_profile, st.gen_clip), (0.5, 1, 0x05));
+        assert_eq!(st.gen_peak[2], 1.0);
+        d[16] = 0xFF;
+        assert_eq!(parse_upmix_status(&d).unwrap().active_profile, -1);
+        // A v1 reply: no running profile
+        assert_eq!(parse_upmix_status(&d[..12]).unwrap().active_profile, -1);
+        assert!(parse_upmix_status(&d[..8]).is_err());
+    }
+
+    #[test]
+    fn spatial_params_clamped_masked_and_sent() {
+        use crate::transport::Dir;
+        let (mut c, t) = mock_core(|r| {
+            if r.dir == Dir::Set {
+                return Ok(vec![]);
+            }
+            let mut d = vec![0u8; 32];
+            d[0] = 1;
+            d[1] = 1;
+            d[2] = 0x03;
+            for k in 0..7 {
+                d[4 + 4 * k..8 + 4 * k].copy_from_slice(&(k as f32 + 1.0).to_le_bytes());
+            }
+            Ok(d)
+        });
+        c.state.num_output_channels = 4; // RP2040: two pairs
+        c.set_spatial_param(SPATIAL_PARAM_PAIRS, 15.0).unwrap();
+        assert_eq!(c.state.spatial_pair_mask, 0x03);
+        c.set_spatial_param(SPATIAL_PARAM_MODE, 5.0).unwrap();
+        assert_eq!(c.state.spatial_mode, 1);
+        c.set_spatial_param(SPATIAL_PARAM_ATTEN, 1.0).unwrap();
+        assert_eq!(c.spatial_param(SPATIAL_PARAM_ATTEN), 2.5);
+        c.set_spatial_param(SPATIAL_PARAM_TRIM, 3.0).unwrap();
+        assert_eq!(c.state.spatial[6], 0.0);
+        assert!(c.set_spatial_param(10, 0.0).is_err());
+        let sets: Vec<_> = t.requests().into_iter().filter(|r| r.dir == Dir::Set).collect();
+        assert_eq!((sets[0].id(), sets[0].payload.clone()), (vc::FX::SPATIAL_PAIRS.id, vec![0x03]));
+        assert_eq!((sets[2].id(), sets[2].payload.clone()), (vc::FX::SPATIAL_ATTEN.id, 2.5f32.to_le_bytes().to_vec()));
+
+        c.apply_spatial_config(true, 0, 0xFF, &[300.0, 50.0, 10.0, 12.0, 4.0, 50.0, -1.0]).unwrap();
+        let r = t.requests().into_iter().filter(|r| r.dir == Dir::Set).last().unwrap();
+        assert_eq!((r.id(), r.payload.len(), r.payload[2]), (vc::FX::SPATIAL_CONFIG.id, 32, 0x03));
+        assert_eq!(c.state.spatial[..3], [200.0, 50.0, 100.0]);
+
+        c.fetch_spatial_config().unwrap();
+        assert!(c.state.spatial_enabled);
+        assert_eq!(c.state.spatial, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn decode_config_and_bitstream_status() {
+        use crate::transport::Dir;
+        let (mut c, _t) = mock_core(|r| {
+            if r.dir == Dir::Set {
+                return Ok(vec![]);
+            }
+            if r.id() == vc::INPUT::DECODE_CONFIG.id {
+                return Ok(vec![0, 7, 0, 0]);
+            }
+            let mut d = vec![0u8; 16];
+            d[0] = SPDIF_FORMAT_AC3;
+            d[1] = 1;
+            d[3] = SPDIF_BS_FLAG_DECODE_ACTIVE;
+            d[6..8].copy_from_slice(&1536u16.to_le_bytes());
+            d[8..12].copy_from_slice(&70000u32.to_le_bytes());
+            d[12] = 41;
+            d[14] = 0x17;
+            Ok(d)
+        });
+        assert_eq!(c.state.decode_config(), (true, 1, 1), "absent section: on, full, apply");
+        c.fetch_decode_config().unwrap();
+        assert!(c.state.decode_supported);
+        assert_eq!(c.state.decode_config(), (false, DECODE_DRC_FULL, DECODE_DIALNORM_IGNORE));
+        c.set_decode_config(true, 9, 9).unwrap();
+        assert_eq!(c.state.decode_config(), (true, DECODE_DRC_HALF, DECODE_DIALNORM_APPLY));
+
+        let st = c.fetch_bitstream_status().unwrap();
+        assert!(c.state.bitstream_supported && st.is_decoding());
+        assert_eq!((st.burst_period, st.burst_count, st.decode_cpu_pct, st.acmod_flags), (1536, 70000, 41, 0x17));
+        c.state.input_source = INPUT_SOURCE_SPDIF;
+        assert!(c.state.spdif_decode_active());
+        c.state.input_source = INPUT_SOURCE_USB;
+        assert!(!c.state.spdif_decode_active());
+        // A return to PCM clears the codec fields
+        let mut s = st;
+        s.apply(SPDIF_FORMAT_PCM, 0xFF, false, 0);
+        assert_eq!((s.decode_cpu_pct, s.acmod_flags, s.burst_count), (0, 0, 70000));
+    }
+
+    #[test]
+    fn decode_config_refused_means_unsupported() {
+        let (mut c, _t) = mock_core(|_| Err(VcStatus::VcUnknown));
+        c.state.format_version = 36;
+        assert!(c.fetch_decode_config().is_err());
+        assert!(!c.state.decode_supported);
+        // V37+: the bulk image proved it, a failed read changes nothing
+        c.state.format_version = 38;
+        assert!(c.fetch_decode_config().is_err());
+        assert!(c.state.decode_supported);
+        assert!(c.fetch_bitstream_status().is_err());
+        assert!(!c.state.bitstream_supported);
     }
 
     #[test]

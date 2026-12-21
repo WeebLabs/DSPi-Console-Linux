@@ -895,6 +895,85 @@ pub extern "C" fn dspi_fetch_upmix_status(core: *mut FfiCore, out: *mut UpmixSta
     })
 }
 
+/// Set parameter `id` (UPMIX_PARAM_*, 0..17) of upmixer profile `profile`.
+#[no_mangle]
+pub extern "C" fn dspi_set_upmix_profile_param(core: *mut FfiCore, profile: u8, id: u8, value: f32) -> bool {
+    with_core(core, |c| c.set_upmix_profile_param(profile, id, value).is_ok())
+}
+
+/// Route generated channel `g` of `profile` to the outputs in `mask`.
+#[no_mangle]
+pub extern "C" fn dspi_set_upmix_route(core: *mut FfiCore, profile: u8, g: u8, mask: u16, trim_db: f32, invert: bool) -> bool {
+    with_core(core, |c| c.set_upmix_route(profile, g, mask, trim_db, invert).is_ok())
+}
+
+/// One upmixer profile from the state.
+#[no_mangle]
+pub extern "C" fn dspi_upmix_profile(core: *mut FfiCore, profile: u8, out: *mut UpmixProfileInfo) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    with_core(core, |c| match c.upmix_profile_info(profile) {
+        Some(p) => {
+            unsafe { *out = p };
+            true
+        }
+        None => false,
+    })
+}
+
+/// Replace a whole upmixer profile (routes first, then the rest).
+#[no_mangle]
+pub extern "C" fn dspi_apply_upmix_profile(core: *mut FfiCore, profile: u8, info: *const UpmixProfileInfo) -> bool {
+    if info.is_null() {
+        return false;
+    }
+    let info = unsafe { *info };
+    with_core(core, |c| c.apply_upmix_profile(profile, &upmix::UpmixProfile::from_info(&info)).is_ok())
+}
+
+/// Re-read both upmixer profiles from the device.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_upmix_config(core: *mut FfiCore) -> bool {
+    with_core(core, |c| c.fetch_upmix_config().is_ok())
+}
+
+/// Set spatializer parameter `id` (SPATIAL_PARAM_*).
+#[no_mangle]
+pub extern "C" fn dspi_set_spatial_param(core: *mut FfiCore, id: u8, value: f32) -> bool {
+    with_core(core, |c| c.set_spatial_param(id, value).is_ok())
+}
+
+/// Current value of spatializer parameter `id` (SPATIAL_PARAM_*).
+#[no_mangle]
+pub extern "C" fn dspi_spatial_param(core: *mut FfiCore, id: u8) -> f32 {
+    with_core(core, |c| c.spatial_param(id))
+}
+
+/// The whole spatializer config in one write; `floats` holds the seven
+/// parameters from SPATIAL_PARAM_WIDTH on.
+#[no_mangle]
+pub extern "C" fn dspi_apply_spatial_config(core: *mut FfiCore, enabled: bool, mode: u8, pairs: u8, floats: *const f32) -> bool {
+    if floats.is_null() {
+        return false;
+    }
+    let mut f = [0.0f32; protocol::SPATIAL_PARAM_COUNT];
+    f.copy_from_slice(unsafe { std::slice::from_raw_parts(floats, protocol::SPATIAL_PARAM_COUNT) });
+    with_core(core, |c| c.apply_spatial_config(enabled, mode, pairs, &f).is_ok())
+}
+
+/// Re-read the spatializer config from the device.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_spatial_config(core: *mut FfiCore) -> bool {
+    with_core(core, |c| c.fetch_spatial_config().is_ok())
+}
+
+/// Output pairs the spatializer can run on.
+#[no_mangle]
+pub extern "C" fn dspi_spatial_pair_count(core: *mut FfiCore) -> u8 {
+    with_core(core, |c| c.spatial_pair_count())
+}
+
 /// Set subharmonic synth parameter `id` (SUBHARM_PARAM_*).
 #[no_mangle]
 pub extern "C" fn dspi_set_subharm_param(core: *mut FfiCore, id: u8, value: f32) -> bool {
@@ -1067,6 +1146,26 @@ pub extern "C" fn dspi_set_pwm_level(core: *mut FfiCore, slot: u8, level: u8) ->
 #[no_mangle]
 pub extern "C" fn dspi_set_decode_config(core: *mut FfiCore, enabled: bool, drc: u8, dialnorm: u8) -> bool {
     with_core(core, |c| c.set_decode_config(enabled, drc, dialnorm).is_ok())
+}
+
+/// Re-read the decode settings (sets `decode_supported`).
+#[no_mangle]
+pub extern "C" fn dspi_fetch_decode_config(core: *mut FfiCore) -> bool {
+    with_core(core, |c| c.fetch_decode_config().is_ok())
+}
+
+/// Read the S/PDIF bitstream view into the state (and `out`, when given).
+#[no_mangle]
+pub extern "C" fn dspi_fetch_bitstream_status(core: *mut FfiCore, out: *mut SpdifBitstreamStatus) -> bool {
+    with_core(core, |c| match c.fetch_bitstream_status() {
+        Ok(st) => {
+            if !out.is_null() {
+                unsafe { *out = st };
+            }
+            true
+        }
+        Err(_) => false,
+    })
 }
 
 /// ADAT input data pin; 0xFF clears it.

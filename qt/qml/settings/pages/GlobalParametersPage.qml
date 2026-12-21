@@ -60,6 +60,8 @@ SettingsPage {
             if (sel && (sel.flags & 0x02))
                 text += " The selected value is kept but runs as " + latencyMs(lat.effectiveUs) + " until no slot is PWM."
         }
+        if (bridge.decode.isDecoding)
+            text += " While an AC-3 or DTS stream decodes, values below 4 ms run as 4 ms."
         return text
     }
     // What the options run as follows the source and the slot types: read

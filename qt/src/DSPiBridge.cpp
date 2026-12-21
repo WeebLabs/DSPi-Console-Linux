@@ -1,5 +1,6 @@
 #include "DSPiBridge.h"
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QCoreApplication>
@@ -435,6 +436,13 @@ void DSPiBridge::processNotifications()
     dspi_process_notifications(m_core, &r);
     emit notificationsArrived();
     if (r.flags & NOTIFY_SIGGEN) emit siggenNotified();
+    // The S/PDIF format or decode state moved: the event carries four bytes,
+    // the burst and stream fields are one read away (a probing receiver's
+    // view settles within ~50 ms, macOS `onSpdifFormat`)
+    if (r.flags & NOTIFY_SPDIF_FORMAT) {
+        bitstreamFetched();
+        QTimer::singleShot(50, this, [this]() { refreshBitstreamStatus(); });
+    }
     if (r.flags & (NOTIFY_CS_AUX | NOTIFY_IR_LEARN))
         emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN);
     // A board or source name was stored (by anyone): its labels follow
@@ -502,6 +510,21 @@ void DSPiBridge::pollStatus()
             memset(m_limiterGR, 0, sizeof(m_limiterGR));
         }
         if (changed) emit statusChanged();
+
+        // Decode state: SPDIF_FORMAT events drive it, but a lost event would
+        // leave the 2/6 input layout stuck, so re-read whenever the live input
+        // count disagrees; while decoding also at the slow cadence, as the
+        // firmware pushes nothing when a stream's layout or dialnorm changes
+        // (macOS `pollStatus`)
+        m_decodeTick = (m_decodeTick + 1) & 0x0F;
+        const auto *s = state();
+        bool spdif = s->input_source == 1 || (s->input_source >= 4 && s->input_source <= 6);
+        if (s->decode_supported && spdif) {
+            bool decoding = s->bitstream.flags & SPDIF_BS_FLAG_DECODE_ACTIVE;
+            bool mismatch = (m_status.active_input_channels >= 6) != decoding;
+            if ((mismatch && (m_decodeTick & 3) == 0) || (decoding && m_decodeTick == 0))
+                refreshBitstreamStatus();
+        }
     }
 }
 
@@ -638,8 +661,19 @@ QString DSPiBridge::channelName(int ch) const {
     int w = wire(ch);
     if (w < 0) return "";
     QString name = QString::fromUtf8(reinterpret_cast<const char *>(state()->channel_names[w]));
-    if (!name.isEmpty()) return name;
     int in = inputOf(ch);
+    // The firmware's S/PDIF defaults alternate "SPDIF L" / "SPDIF R" across
+    // every input, which reads wrong once a decoded 5.1 stream fills inputs
+    // 1-6: relabel only those defaults, a name the user chose is kept
+    // (macOS `inputChannelName`)
+    if (in >= 0 && in < 6 && decodeActive() && (name.endsWith(" L") || name.endsWith(" R"))) {
+        static const char *const labels[6] = { "L", "R", "C", "LFE", "Ls", "Rs" };
+        const QString prefix = name.left(name.size() - 2);
+        static const QRegularExpression numbered("^SPDIF [2-4]$");
+        if (prefix == "SPDIF" || numbered.match(prefix).hasMatch())
+            return prefix + " " + labels[in];
+    }
+    if (!name.isEmpty()) return name;
     if (in >= 0) return in < 2 ? (in == 0 ? "USB L" : "USB R") : QString("Input %1").arg(in + 1);
     int out = outputOf(ch);
     return QString("Output %1").arg(out + 1);
@@ -1707,6 +1741,14 @@ void DSPiBridge::setLevellerMaxGain(float db, bool sendOnly) { LIVE(dspi_set_lev
 void DSPiBridge::setLevellerGate(float db, bool sendOnly) { LIVE(dspi_set_leveller_gate(m_core, db)); }
 void DSPiBridge::setPsybassParam(int param, float value, bool sendOnly) { LIVE(dspi_set_psybass_param(m_core, param, value)); }
 void DSPiBridge::setUpmixParam(int id, float value, bool sendOnly) { LIVE(dspi_set_upmix_param(m_core, id, value)); }
+void DSPiBridge::setUpmixProfileParam(int profile, int id, float value, bool sendOnly) {
+    if (!upmixSupported()) return;
+    LIVE(dspi_set_upmix_profile_param(m_core, profile, id, value));
+}
+void DSPiBridge::setSpatialParam(int id, float value, bool sendOnly) {
+    if (!spatialSupported()) return;
+    LIVE(dspi_set_spatial_param(m_core, id, value));
+}
 void DSPiBridge::setSubharmParam(int id, float value, bool sendOnly) { LIVE(dspi_set_subharm_param(m_core, id, value)); }
 void DSPiBridge::setTubeParam(int idx, float value, bool sendOnly) { LIVE(dspi_set_tube_param(m_core, idx, value)); }
 
@@ -1749,7 +1791,231 @@ QVariantMap DSPiBridge::fetchUpmixStatus() {
     m["centerGain"] = st.center_gain;
     m["lsGain"] = st.ls_gain;
     m["rsGain"] = st.rs_gain;
+    m["activeProfile"] = int(st.active_profile);
+    m["genClip"] = st.gen_clip;
+    m["genPeak"] = floatList(st.gen_peak, 7);
     return m;
+}
+
+// ── Upmixer v2 ──
+
+QVariantList DSPiBridge::upmixProfiles() const {
+    QVariantList list;
+    if (!upmixSupported()) return list;
+    for (int p = 0; p < 2; p++) {
+        UpmixProfileInfo info = {};
+        if (!dspi_upmix_profile(m_core, p, &info)) return QVariantList();
+        QVariantList routes;
+        for (int g = 0; g < 7; g++)
+            routes.append(QVariantMap{ { "mask", int(info.route_mask[g]) }, { "trimDb", info.route_trim_db[g] },
+                                       { "invert", info.route_invert[g] } });
+        list.append(QVariantMap{ { "params", floatList(info.params, 18) }, { "routes", routes } });
+    }
+    return list;
+}
+
+void DSPiBridge::setUpmixRoute(int profile, int gen, int mask, float trimDb, bool invert) {
+    if (!upmixSupported()) return;
+    dspi_set_upmix_route(m_core, profile, gen, quint16(mask), trimDb, invert);
+    emit stateChanged();
+}
+
+void DSPiBridge::applyUpmixProfile(int profile, const QVariantMap &p) {
+    if (!upmixSupported()) return;
+    UpmixProfileInfo info = {};
+    const QVariantList params = p.value("params").toList();
+    const QVariantList routes = p.value("routes").toList();
+    if (params.size() < 18 || routes.size() < 7) return;
+    for (int i = 0; i < 18; i++) info.params[i] = params[i].toFloat();
+    for (int g = 0; g < 7; g++) {
+        const QVariantMap r = routes[g].toMap();
+        info.route_mask[g] = quint16(r.value("mask").toInt());
+        info.route_trim_db[g] = r.value("trimDb").toFloat();
+        info.route_invert[g] = r.value("invert").toBool();
+    }
+    dspi_apply_upmix_profile(m_core, profile, &info);
+    emit stateChanged();
+}
+
+// Re-read on opening the window; the app redraws only if the device had
+// something different
+void DSPiBridge::refreshUpmixConfig() {
+    if (!upmixSupported()) return;
+    const QVariantList before = upmixProfiles();
+    if (dspi_fetch_upmix_config(m_core) && upmixProfiles() != before) emit stateChanged();
+}
+
+void DSPiBridge::refreshSpatialConfig() {
+    if (!spatialSupported()) return;
+    const QVariantList before = spatialParams();
+    if (dspi_fetch_spatial_config(m_core) && spatialParams() != before) emit stateChanged();
+}
+
+// ── Stereo spatializer ──
+
+QVariantList DSPiBridge::spatialParams() const {
+    QVariantList list;
+    for (int id = SPATIAL_PARAM_ENABLED; id <= SPATIAL_PARAM_TRIM; id++) list.append(dspi_spatial_param(m_core, id));
+    return list;
+}
+
+int DSPiBridge::spatialPairCount() const { return usable() ? dspi_spatial_pair_count(m_core) : 0; }
+
+void DSPiBridge::applySpatialConfig(bool enabled, int mode, int pairs, const QVariantList &floats) {
+    if (!spatialSupported() || floats.size() < SPATIAL_PARAM_COUNT) return;
+    float f[SPATIAL_PARAM_COUNT];
+    for (int k = 0; k < SPATIAL_PARAM_COUNT; k++) f[k] = floats[k].toFloat();
+    dspi_apply_spatial_config(m_core, enabled, quint8(mode), quint8(pairs), f);
+    emit stateChanged();
+}
+
+// ── AC-3 / DTS decoding ──
+
+namespace {
+QString codecName(const SpdifBitstreamStatus &b) {
+    switch (b.format) {
+    case SPDIF_FORMAT_AC3: return "AC-3";
+    case SPDIF_FORMAT_DTS: return "DTS";
+    case SPDIF_FORMAT_OTHER: return "Bitstream";
+    default: return "PCM";
+    }
+}
+
+// "5.1", "2.0", "3/1 + LFE" from liba52's acmod (DTS maps to the same codes);
+// empty before the first decoded frame (macOS `layoutString`)
+QString layoutString(const SpdifBitstreamStatus &b) {
+    if (!(b.flags & SPDIF_BS_FLAG_DECODE_ACTIVE)) return QString();
+    bool lfe = b.acmod_flags & 0x10;
+    QString base;
+    switch (b.acmod_flags & 0x0F) {
+    case 0: base = "Dual Mono"; break;
+    case 1: base = "1.0"; break;
+    case 2: base = "2.0"; break;
+    case 3: base = "3/0"; break;
+    case 4: base = "2/1"; break;
+    case 5: base = "3/1"; break;
+    case 6: base = "2/2"; break;
+    case 7: return lfe ? "5.1" : "5.0";
+    case 10: base = "2.0 Matrix Surround"; break;
+    default: return QString();
+    }
+    if (!lfe) return base;
+    switch (b.acmod_flags & 0x0F) {
+    case 1: return "1.1";
+    case 2: return "2.1";
+    default: return base + " + LFE";
+    }
+}
+
+// Why a stream is silent, or empty when nothing is muted (macOS `muteReason`)
+QString muteReason(const SpdifBitstreamStatus &b, bool decodeEnabled, bool canDecode) {
+    if (!b.muted) return QString();
+    QString codec = codecName(b);
+    bool decodable = b.format == SPDIF_FORMAT_AC3
+                     || (b.format == SPDIF_FORMAT_DTS && b.data_type != 12 && b.data_type != 13);
+    if (decodable && !canDecode) return codec + " is detected and muted. Decoding needs an RP2350 device.";
+    if (decodable && !decodeEnabled) return codec + " is muted because decoding is switched off.";
+    if (b.format == SPDIF_FORMAT_DTS)
+        return "This DTS stream is a type the device does not decode (only DTS core with 512-sample frames is), so it plays as silence.";
+    if (b.format == SPDIF_FORMAT_OTHER)
+        return "An encoded stream the device does not decode is muted so it never plays as noise.";
+    return codec + " is muted.";
+}
+}
+
+QVariantMap DSPiBridge::decode() const {
+    QVariantMap m;
+    const auto *s = state();
+    bool supported = usable() && s->decode_supported;
+    m["supported"] = supported;
+    // RP2040 detects and mutes; only RP2350 decodes
+    bool capable = supported && s->platform_id == 1;
+    m["capable"] = capable;
+    // Plus-one bulk fields; absent ones take the defaults (on, full, apply)
+    auto field = [&](int k, int lo, int hi, int def) {
+        int v = s->decode_config_p1[k];
+        return v >= lo && v <= hi ? v - 1 : def;
+    };
+    bool enabled = field(0, 1, 2, 1) == 1;
+    int drc = field(1, 1, 3, DECODE_DRC_FULL), dialnorm = field(2, 1, 2, DECODE_DIALNORM_APPLY);
+    m["enabled"] = enabled;
+    m["drc"] = drc;
+    m["dialnorm"] = dialnorm;
+    m["decoding"] = decodeActive();
+    const SpdifBitstreamStatus b = s->bitstream;
+    bool have = usable() && s->bitstream_supported;
+    bool isDecoding = have && (b.flags & SPDIF_BS_FLAG_DECODE_ACTIVE);
+    bool isBitstream = have && (b.format != SPDIF_FORMAT_PCM || b.muted);
+    m["bitstreamSupported"] = have;
+    m["isDecoding"] = isDecoding;
+    m["isBitstream"] = isBitstream;
+    m["muted"] = have && b.muted;
+    QString codec = codecName(b), layout = layoutString(b);
+    m["codec"] = codec;
+    m["layout"] = layout;
+    // Short badge: "PCM", "AC-3 5.1", "DTS (muted)"
+    QString badge = !have ? "PCM" : isDecoding ? (layout.isEmpty() ? codec : codec + " " + layout)
+                  : b.muted ? codec + " (muted)" : codec;
+    m["badge"] = badge;
+    m["dataType"] = int(b.data_type);
+    m["burstPeriod"] = int(b.burst_period);
+    m["burstCount"] = qulonglong(b.burst_count);
+    m["pcError"] = bool(b.flags & SPDIF_BS_FLAG_PC_ERROR);
+    m["cpuPct"] = int(b.decode_cpu_pct);
+    m["lateBlocks"] = int(b.late_blocks);
+    // The caption under the badge: what is decoding, or why it is silent
+    QString detail;
+    if (isDecoding) {
+        detail = "Decoding " + codec + (layout.isEmpty() ? "" : " " + layout) + " into inputs 1-6.";
+        if (dialnorm == DECODE_DIALNORM_APPLY && b.dialnorm > 0) {
+            int db = b.format == SPDIF_FORMAT_AC3 ? 31 - int(b.dialnorm) : int(b.dialnorm);
+            if (db > 0) detail += QString(" Dialogue normalisation: -%1 dB.").arg(db);
+        }
+    } else if (have && !muteReason(b, enabled, capable).isEmpty()) {
+        detail = muteReason(b, enabled, capable);
+    } else if (!(s->input_enable_mask & INPUT_ENABLE_SPDIF)) {
+        detail = "The S/PDIF input is switched off.";
+    } else {
+        detail = "No encoded stream on the S/PDIF input.";
+    }
+    m["detail"] = detail;
+    return m;
+}
+
+void DSPiBridge::setDecodeConfig(bool enabled, int drc, int dialnorm) {
+    if (!usable() || !state()->decode_supported) return;
+    if (!dspi_set_decode_config(m_core, enabled, quint8(qBound(0, drc, 2)), quint8(qBound(0, dialnorm, 1)))) {
+        emit stateChanged();
+        return;
+    }
+    // Like the limiter it follows output_config_mode: in independent mode the
+    // edit is kept by Save Output Config (macOS `beginOutputEdit`)
+    if (state()->output_config_mode == 0) m_hardwareUnsaved = true;
+    emit stateChanged();
+}
+
+void DSPiBridge::refreshBitstreamStatus() {
+    if (!usable()) return;
+    dspi_fetch_bitstream_status(m_core, nullptr);
+    bitstreamFetched();
+}
+
+// The burst counters move with every read while a stream plays; the app
+// re-evaluates only when what the pages show (format, mute, decode state,
+// stream layout and dialnorm) changed
+void DSPiBridge::bitstreamFetched() {
+    const SpdifBitstreamStatus &b = state()->bitstream;
+    QByteArray shown(8, 0);
+    shown[0] = char(b.format); shown[1] = char(b.data_type); shown[2] = char(b.muted); shown[3] = char(b.flags);
+    shown[4] = char(b.dialnorm); shown[5] = char(b.acmod_flags); shown[6] = char(state()->bitstream_supported);
+    if (shown == m_bitstreamShown) return;
+    m_bitstreamShown = shown;
+    // Decoding sets a 4 ms floor on the output latency
+    if (decodeActive() != m_wasDecoding) {
+        m_wasDecoding = decodeActive();
+        refreshOutputLatency();
+    }
+    emit stateChanged();
 }
 
 QVariant DSPiBridge::fetchSubharmHeadroom() {

@@ -2,6 +2,7 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Window 2.15
 import "components"
+import "upmix.js" as Upmix
 
 // Matrix Mixer: inputs (rows) to outputs (columns), plus each output's
 // enable, gain, delay and mute. Laid out as on the macOS Console, styled
@@ -22,14 +23,12 @@ AppWindow {
     readonly property int labelWidth: 96
     readonly property int rowHeight: 78
     readonly property int numOut: bridge.numOutputChannels
-    // On a stereo input the upmixer's Centre / Surround outputs are source
-    // rows 3-5 (3 only with surround off); otherwise the inputs carrying
-    // audio right now (at least the stereo pair)
-    readonly property bool upmixRows: bridge.upmixSupported && bridge.upmixParams[0] > 0
-                                      && Math.max(2, bridge.activeInputChannels) === 2
-    readonly property int inputCount: upmixRows ? (bridge.upmixParams[2] === 0 ? 3 : 5)
-                                    : Math.min(bridge.numInputChannels, Math.max(2, bridge.activeInputChannels))
-    readonly property bool multichannel: !upmixRows && inputCount > 2
+    // The inputs carrying audio right now (at least the stereo pair). The
+    // upmixer takes outputs in place of its source rows (UPMIX marks); it no
+    // longer adds rows of its own.
+    readonly property int inputCount: Math.min(bridge.numInputChannels, Math.max(2, bridge.activeInputChannels))
+    readonly property bool multichannel: inputCount > 2
+    readonly property var upmixProfiles: bridge.upmixSupported ? bridge.upmixProfiles : []
     readonly property int gridWidth: labelWidth + numOut * colWidth + 12
 
     property int rev: 0
@@ -45,13 +44,8 @@ AppWindow {
     onContentWChanged: width = Math.min(contentW, Screen.desktopAvailableWidth - 40)
     onContentHChanged: height = Math.min(contentH, Screen.desktopAvailableHeight - 80)
 
-    function inName(i) { return upmixRows && i >= 2 ? ["Upmix C", "Upmix Ls", "Upmix Rs"][i - 2] : bridge.channelName(bridge.inputAppId(i)) }
-    function inColor(i) {
-        if (upmixRows && i >= 2)
-            return isMacOS ? [Qt.rgba(0.45, 0.78, 0.55, 1), Qt.rgba(0.93, 0.70, 0.30, 1), Qt.rgba(0.60, 0.55, 0.92, 1)][i - 2] : i === 2 && bridge.upmixParams[1] === 2 ? Qt.rgba(1, 1, 1, 0.35)   // centre off: silent row
-                 : ["#32d74b", "#bf5af2", "#ff375f"][i - 2]
-        return bridge.channelColor(bridge.inputAppId(i))
-    }
+    function inName(i) { return bridge.channelName(bridge.inputAppId(i)) }
+    function inColor(i) { return bridge.channelColor(bridge.inputAppId(i)) }
     function outEnabled(o) { rev; return bridge.outputEnabled(o) }
     function toggleEnable(o) { bridge.setOutputEnable(o, !outEnabled(o)) }
 
@@ -286,6 +280,37 @@ AppWindow {
                                             onClicked: bridge.setMatrixRoute(inputIndex, o, !parent.parent.connected,
                                                                              parent.parent.gain, parent.parent.inverted)
                                         }
+                                    }
+                                    // Taken by the upmixer while it runs (the crosspoint
+                                    // stays as the fallback mix)
+                                    Rectangle {
+                                        readonly property var gens: Upmix.claims(upmixProfiles, inputCount, inputIndex, parent.o)
+                                        visible: gens.length > 0
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        y: -3
+                                        z: 2
+                                        width: upmixText.implicitWidth + 8
+                                        height: 11
+                                        radius: 5.5
+                                        color: Qt.rgba(0.75, 0.35, 0.95, 0.85)
+                                        Text {
+                                            id: upmixText
+                                            anchors.centerIn: parent
+                                            text: "UPMIX"
+                                            font.pixelSize: 8
+                                            font.weight: Font.Bold
+                                            color: "white"
+                                        }
+                                        MouseArea {
+                                            id: upmixHover
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            acceptedButtons: Qt.NoButton
+                                        }
+                                        ToolTip.visible: upmixHover.containsMouse
+                                        ToolTip.delay: 400
+                                        ToolTip.text: "Taken by the Upmixer: while it runs, this output carries " + Upmix.claimText(gens)
+                                                      + " in place of this input. The crosspoint stays as the mix used when the upmixer is idle."
                                     }
                                     Text {
                                         visible: parent.connected

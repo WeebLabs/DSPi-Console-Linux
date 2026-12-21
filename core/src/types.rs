@@ -243,6 +243,98 @@ pub struct UpmixStatus {
     pub center_gain: f32,
     pub ls_gain: f32,
     pub rs_gain: f32,
+    /// The profile running (wire V35+), -1 for none.
+    pub active_profile: i8,
+    /// Bit g: generated channel g clipped since the last read.
+    pub gen_clip: u8,
+    /// Peak of each generated channel since the last read, 0..1.
+    pub gen_peak: [f32; 7],
+}
+
+/// One upmixer profile as the GUI sees it (both v1 and v2 parts).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UpmixProfileInfo {
+    /// By `UPMIX_PARAM_*` id, 0..17 (14/15 sources, 16 counts mask, 17 back offset ms).
+    pub params: [f32; 18],
+    /// Per generated channel (Front A, Front B, Centre, Side A, Side B, Back A, Back B).
+    pub route_mask: [u16; 7],
+    pub route_trim_db: [f32; 7],
+    pub route_invert: [bool; 7],
+}
+
+/// INPUT.SPDIF_RX_BITSTREAM_STATUS: the S/PDIF receiver's IEC 61937 view.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpdifBitstreamStatus {
+    /// `SPDIF_FORMAT_*`.
+    pub format: u8,
+    /// IEC 61937 data type, 0xFF none.
+    pub data_type: u8,
+    pub muted: bool,
+    /// `SPDIF_BS_FLAG_*`.
+    pub flags: u8,
+    pub burst_length: u16,
+    pub burst_period: u16,
+    pub burst_count: u32,
+    pub decode_cpu_pct: u8,
+    /// AC-3: the stream's dialnorm field (0 = -31 dB, n = -n dB); DTS: attenuation in dB.
+    pub dialnorm: u8,
+    /// liba52 acmod (low nibble) plus 0x10 for LFE.
+    pub acmod_flags: u8,
+    pub late_blocks: u8,
+}
+
+impl Default for SpdifBitstreamStatus {
+    fn default() -> Self {
+        Self {
+            format: 0, data_type: 0xFF, muted: false, flags: 0, burst_length: 0, burst_period: 0,
+            burst_count: 0, decode_cpu_pct: 0, dialnorm: 0, acmod_flags: 0, late_blocks: 0,
+        }
+    }
+}
+
+impl SpdifBitstreamStatus {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        if d.len() < 16 {
+            return None;
+        }
+        let u16_at = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+        Some(Self {
+            format: d[0],
+            data_type: d[1],
+            muted: d[2] != 0,
+            flags: d[3],
+            burst_length: u16_at(4),
+            burst_period: u16_at(6),
+            burst_count: u32::from_le_bytes([d[8], d[9], d[10], d[11]]),
+            decode_cpu_pct: d[12],
+            dialnorm: d[13],
+            acmod_flags: d[14],
+            late_blocks: d[15],
+        })
+    }
+
+    /// Fold in a SPDIF_FORMAT notification's four state bytes. A return to
+    /// PCM also clears the codec fields, which the firmware zeroes when the
+    /// decoder resets (macOS `SpdifBitstreamStatus.apply`).
+    pub fn apply(&mut self, format: u8, data_type: u8, muted: bool, flags: u8) {
+        self.format = format;
+        self.data_type = data_type;
+        self.muted = muted;
+        self.flags = flags;
+        if format == 0 && !muted {
+            self.decode_cpu_pct = 0;
+            self.dialnorm = 0;
+            self.acmod_flags = 0;
+            self.late_blocks = 0;
+        }
+    }
+
+    /// Inputs 1-6 carry decoded audio.
+    pub fn is_decoding(&self) -> bool {
+        self.flags & 0x04 != 0
+    }
 }
 
 /// System status from the device (MEAS.LEVELS).

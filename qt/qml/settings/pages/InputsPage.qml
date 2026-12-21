@@ -271,6 +271,73 @@ SettingsPage {
         }
     }
 
+    // ── AC-3 / DTS decoding (macOS bitstreamDecodeSection) ──
+    // The settings follow output_config_mode like the output limiter; RP2040
+    // only detects and mutes, so it shows the stream alone
+    readonly property var dec: bridge.decode
+    onVisibleChanged: if (visible && dec.supported) bridge.refreshBitstreamStatus()
+    SettingsSection {
+        visible: page.dec.supported === true
+        title: "AC-3 / DTS Decoding"
+        icon: "hifispeaker2"
+        enabled: bridge.connected
+        footnote: page.dec.capable
+                  ? "Decoding adds a delay inherent to each format: 32 ms for AC-3 and 16 ms for DTS. Output latency below 4 ms runs as 4 ms while decoding."
+                  : "This device detects AC-3 and DTS on the S/PDIF input and mutes them so they never play as noise. Decoding needs an RP2350 device."
+
+        SettingsRow {
+            title: "Stream"
+            icon: "wave-search"
+            detail: page.dec.detail || ""
+            Row {
+                spacing: 6
+                Rectangle {
+                    width: 6; height: 6; radius: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: page.dec.isDecoding ? (isMacOS ? MacColors.green : "#32d74b")
+                         : page.dec.muted ? (isMacOS ? MacColors.orange : "#ff9f0a")
+                         : (isMacOS ? MacColors.gray : Qt.rgba(1, 1, 1, 0.35))
+                }
+                Text {
+                    text: page.dec.badge || "PCM"
+                    font.pixelSize: 13
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.75)
+                }
+            }
+        }
+        SettingsSwitchRow {
+            visible: page.dec.capable === true
+            title: "Decode AC-3 and DTS"
+            icon: "power"
+            detail: "Decodes AC-3 and DTS to six channels: L, R, C, LFE, Ls, Rs. When off, these streams are muted."
+            checked: page.dec.enabled === true
+            onToggled: bridge.setDecodeConfig(checked, page.dec.drc, page.dec.dialnorm)
+        }
+        // Off, Half, Full in that order (DRC wire values 0, 2, 1)
+        SettingsSegmentedRow {
+            visible: page.dec.capable === true
+            enabled: page.dec.enabled === true
+            title: "Dynamic Range Control"
+            icon: "dial"
+            detail: "AC-3 only. Applies the stream's built-in compression. Off keeps full dynamic range."
+            options: ["Off", "Half", "Full"]
+            value: [0, 2, 1].indexOf(page.dec.drc)
+            controlWidth: 156
+            onChosen: bridge.setDecodeConfig(page.dec.enabled, [0, 2, 1][index], page.dec.dialnorm)
+        }
+        SettingsSegmentedRow {
+            visible: page.dec.capable === true
+            enabled: page.dec.enabled === true
+            title: "Dialogue Normalisation"
+            icon: "bubble"
+            detail: "Apply levels dialogue across programmes, like an AV receiver. Ignore plays the stream as coded."
+            options: ["Ignore", "Apply"]
+            value: page.dec.dialnorm === 1 ? 1 : 0
+            controlWidth: 120
+            onChosen: bridge.setDecodeConfig(page.dec.enabled, page.dec.drc, index)
+        }
+    }
+
     // ── I2S ──
     SettingsSection {
         title: "I2S Input"
