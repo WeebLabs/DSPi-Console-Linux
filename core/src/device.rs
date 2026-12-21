@@ -40,6 +40,9 @@ pub struct DeviceManager {
     rta_hub: Arc<RtaHub>,
     /// Polls the analyser while connected, once started.
     rta_worker: Option<RtaWorker>,
+    /// A board reached through a DSPi Link hub, and its serial; while set
+    /// it is the open board and no USB board is open.
+    remote: Option<(Arc<dyn Transport>, String)>,
     /// A scripted board for the command-layer tests.
     #[cfg(test)]
     test_transport: Option<Arc<dyn Transport>>,
@@ -72,6 +75,7 @@ impl DeviceManager {
             band_writer: Arc::new(BandWriter::new()),
             rta_hub: Arc::new(RtaHub::default()),
             rta_worker: None,
+            remote: None,
             #[cfg(test)]
             test_transport: None,
         }
@@ -125,7 +129,42 @@ impl DeviceManager {
         if let Some(t) = &self.test_transport {
             return Some(Arc::clone(t));
         }
+        if let Some((t, _)) = &self.remote {
+            return Some(Arc::clone(t));
+        }
         self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)
+    }
+
+    /// The open USB board's transport only: what a hub may share.
+    pub fn usb_transport(&self) -> Option<Arc<dyn Transport>> {
+        self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)
+    }
+
+    /// Make a board reached through a DSPi Link hub the open board (closing
+    /// any USB board). Notifications start afresh.
+    pub fn attach_remote(&mut self, transport: Arc<dyn Transport>, serial: &str) {
+        self.disconnect();
+        self.notify_hub.reset();
+        info!("Using DSPi device {serial} through a DSPi Link hub");
+        self.remote = Some((transport, serial.to_owned()));
+        self.selected_serial = Some(serial.to_owned());
+    }
+
+    /// Let go of the remote board, if one is open. True when one was.
+    pub fn detach_remote(&mut self) -> bool {
+        let Some((_, serial)) = self.remote.take() else { return false };
+        info!("Stopped using DSPi device {serial} through a DSPi Link hub");
+        self.rta_worker = None;
+        self.notify_hub.reset();
+        if self.selected_serial.as_deref() == Some(serial.as_str()) {
+            self.selected_serial = None;
+        }
+        true
+    }
+
+    /// The serial of the remote board in use, if any.
+    pub fn remote_serial(&self) -> Option<&str> {
+        self.remote.as_ref().map(|(_, s)| s.as_str())
     }
 
     /// What the open board speaks (Unknown when none is open).
@@ -135,6 +174,9 @@ impl DeviceManager {
 
     /// This console's session on the open link, for echo suppression.
     pub fn session(&self) -> SessionId {
+        if let Some((t, _)) = &self.remote {
+            return t.session();
+        }
         self.transport.as_ref().map(|t| t.session()).unwrap_or(USB_SESSION)
     }
 
@@ -250,6 +292,7 @@ impl DeviceManager {
             info!("Disconnected from DSPi device: {serial}");
         }
         self.rta_worker = None;
+        self.remote = None;
         if let Some(t) = self.transport.take() {
             t.close();
         }
@@ -311,7 +354,7 @@ impl DeviceManager {
 
         // Handle auto-reconnect on arrival
         let should_reconnect = match &self.selected_serial {
-            Some(sel) => self.transport.is_none() && arrivals.contains(sel),
+            Some(sel) => self.transport.is_none() && self.remote.is_none() && arrivals.contains(sel),
             None => false,
         };
         if should_reconnect {

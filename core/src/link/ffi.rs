@@ -222,9 +222,26 @@ pub extern "C" fn dspi_link_set_keep_awake(core: *mut FfiCore, on: bool) {
 /// unplug.
 #[no_mangle]
 pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
+    if core.is_null() {
+        return;
+    }
+    // The client side's device list follows the local boards too.
+    super::client_ffi::local_changed(core);
     let Some(s) = service(core) else { return };
-    let (transport, serial) = with_core(core, |c| (c.device_manager.transport(), c.device_manager.selected_serial().map(str::to_owned)));
+    // Only a USB board is shared, never one reached through another hub.
+    let (transport, serial) = with_core(core, |c| {
+        let dm = &c.device_manager;
+        let serial = if dm.remote_serial().is_some() { None } else { dm.selected_serial().map(str::to_owned) };
+        (dm.usb_transport(), serial)
+    });
     s.usb_changed(transport, serial.as_deref());
+}
+
+/// This Console's hub id while its sharing service exists, so the client
+/// side leaves its own hub out of the list.
+pub(crate) fn own_hub_id(core: usize) -> Option<String> {
+    let svc = SERVICES.lock().unwrap().iter().find(|(k, _)| *k == core).map(|(_, s)| Arc::clone(s))?;
+    Some(svc.hub().auth.hub_id())
 }
 
 /// A notification packet read from the board's interrupt endpoint, for the
@@ -235,6 +252,10 @@ pub extern "C" fn dspi_link_usb_notification(core: *mut FfiCore, data: *const u8
         return;
     }
     let Some(s) = service(core) else { return };
+    // A board reached through another hub is not ours to relay.
+    if with_core(core, |c| c.device_manager.remote_serial().is_some()) {
+        return;
+    }
     let packet = unsafe { std::slice::from_raw_parts(data, len as usize) };
     s.usb_notification(packet);
 }

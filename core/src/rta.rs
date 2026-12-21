@@ -710,6 +710,23 @@ pub struct RtaHub {
     snapshot: Mutex<RtaSnapshot>,
     waker: Mutex<Option<Waker>>,
     sharing: Mutex<Sharing>,
+    /// Who sent the configuration being followed (0 when unknown), and the
+    /// sharing state last handed to the listener (DSPi Link).
+    sharing_view: Mutex<(crate::transport::SessionId, Option<RtaSharingState>)>,
+    sharing_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// Who drives the analyser, for the UI (macOS `RtaOwnership` and
+/// `effectiveSelection`). While following, the views draw `tap` / `mask`
+/// instead of their own selection, but keep stating their own request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RtaSharingState {
+    pub following: bool,
+    /// The DSPi Link session that pushed the followed configuration; 0 when
+    /// unknown (a USB host, or firmware without origins).
+    pub origin: crate::transport::SessionId,
+    pub tap: u8,
+    pub mask: u16,
 }
 
 impl RtaHub {
@@ -743,19 +760,89 @@ impl RtaHub {
     /// The device announced the configuration it applied
     /// (NOTIFY_EVT_RTA_CONFIG); `own_write` when this console sent it.
     pub fn announced(&self, config: RtaConfig, own_write: bool) {
-        self.sharing.lock().unwrap().announced(config, own_write);
+        self.announced_from(config, own_write, 0);
+    }
+
+    /// As `announced`, with the session that wrote it (0 when unknown):
+    /// shown as who the console follows.
+    pub fn announced_from(&self, config: RtaConfig, own_write: bool, origin: crate::transport::SessionId) {
+        {
+            let mut sh = self.sharing.lock().unwrap();
+            sh.announced(config, own_write);
+            if sh.following == Some(config) {
+                self.sharing_view.lock().unwrap().0 = origin;
+            }
+        }
         // A tick sooner shows the followed configuration
         let _g = self.request.lock().unwrap();
         self.request_changed.notify_all();
+        drop(_g);
+        self.publish_sharing();
+    }
+
+    /// Stop following another console and push our own configuration on the
+    /// next tick: the analyser's Take Control button.
+    pub fn take_control(&self) {
+        self.sharing.lock().unwrap().take_control();
+        let _g = self.request.lock().unwrap();
+        self.request_changed.notify_all();
+        drop(_g);
+        self.publish_sharing();
+    }
+
+    /// What our views ask for, as a poll tick would register it (tests).
+    #[cfg(test)]
+    pub(crate) fn own_for_test(&self, own: RtaConfig) {
+        self.sharing.lock().unwrap().own_is(own);
+        self.publish_sharing();
+    }
+
+    /// Who drives the analyser now.
+    pub fn sharing_state(&self) -> RtaSharingState {
+        let sh = self.sharing.lock().unwrap();
+        match sh.following {
+            Some(f) => RtaSharingState { following: true, origin: self.sharing_view.lock().unwrap().0, tap: f.tap, mask: f.mask },
+            None => RtaSharingState::default(),
+        }
+    }
+
+    /// Called (from any thread) when `sharing_state` changes; it must only
+    /// schedule work.
+    pub fn set_sharing_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.sharing_listener.lock().unwrap() = listener;
+    }
+
+    /// Tell the listener when who drives (or what is followed) changed, and
+    /// only then.
+    fn publish_sharing(&self) {
+        let now = self.sharing_state();
+        {
+            let mut view = self.sharing_view.lock().unwrap();
+            // Nothing published yet reads as driving, the default.
+            if view.1.unwrap_or_default() == now {
+                return;
+            }
+            view.1 = Some(now);
+            if !now.following {
+                view.0 = 0;
+            }
+        }
+        let listener = self.sharing_listener.lock().unwrap().clone();
+        if let Some(l) = listener {
+            l();
+        }
     }
 
     /// Forget the previous connection (keeps the request and waker).
     fn reset(&self) {
         *self.sharing.lock().unwrap() = Sharing::default();
         *self.caps.lock().unwrap() = RtaCapsInfo::default();
-        let mut s = self.snapshot.lock().unwrap();
-        let (v, t) = (s.version, s.telemetry_version);
-        *s = RtaSnapshot { version: v.wrapping_add(1), telemetry_version: t.wrapping_add(1), ..Default::default() };
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            let (v, t) = (s.version, s.telemetry_version);
+            *s = RtaSnapshot { version: v.wrapping_add(1), telemetry_version: t.wrapping_add(1), ..Default::default() };
+        }
+        self.publish_sharing();
     }
 
     /// Store `next`, bumping the versions that changed; true if any did.
@@ -1117,6 +1204,7 @@ impl Poller {
         if self.hub.publish(snapshot) {
             self.hub.wake();
         }
+        self.hub.publish_sharing();
         Ok(())
     }
 
