@@ -9,7 +9,8 @@ import "components"
 
 ApplicationWindow {
     id: root
-    visible: true
+    // Straight to the tray when Settings > Networking says so (background)
+    visible: !launchHidden
     width: 950
     height: 813
     minimumWidth: 950
@@ -176,6 +177,21 @@ ApplicationWindow {
         return rtaParse(onDashboard ? (rtaDashboardSource !== "" ? rtaDashboardSource : rtaDefaultSource()) : rtaPageSource)
     }
 
+    // While another console drives the analyser the views draw what the
+    // device runs, and the page's own selection stays what is asked for, so
+    // showing it never takes control (macOS `effectiveSelection`, `drawn`)
+    readonly property var rtaFollowed: {
+        var s = dspiLink.rtaSharing
+        if (s.following !== true) return null
+        var chans = []
+        for (var c = 0; c < 16; c++) if ((s.mask >> c) & 1) chans.push(c)
+        return { tap: s.tap, channels: chans }
+    }
+    readonly property var rtaDrawn: rtaFollowed !== null ? rtaFollowed : rtaSelection
+    // A choice made in the chips takes the analyser back, even one that
+    // leaves the page's own selection as it was (macOS `userChose`)
+    function rtaUserChose() { if (rtaFollowed !== null) dspiLink.takeRtaControl() }
+
     function rtaSetSource(src) {
         if (onDashboard) rtaDashboardSource = src
         else {
@@ -279,7 +295,8 @@ ApplicationWindow {
     }
     Shortcut {
         sequences: [StandardKey.Paste]
-        enabled: root.openChannelId >= 0 && !root.textFocused
+        // A device backup or restore owns the device until it ends
+        enabled: root.openChannelId >= 0 && !root.textFocused && !deviceBackup.running
         onActivated: bridge.pasteChannel(root.openChannelId)
     }
 
@@ -835,6 +852,8 @@ ApplicationWindow {
     property string pendingFileAction: ""
 
     function fileAction(name) {
+        if (name === "exportBackup") { backupFlow.exportBackup(); return }
+        if (name === "importBackup") { backupFlow.importBackup(); return }
         if (!bridge.connected) return
         pendingFileAction = name
         if (name === "exportConfig") {
@@ -924,6 +943,9 @@ ApplicationWindow {
             }
         }
     }
+
+    // ── Device backup and restore (File > Import / Export > Device Backup) ──
+    DeviceBackupFlow { id: backupFlow; folder: root.documentsFolder }
 
     // ── A DSPi this user can't open (no udev rule, e.g. the bare AppImage) ──
     // Offered once a session by itself, and from the footer's "No Permission"
@@ -1101,7 +1123,7 @@ ApplicationWindow {
         onChosen: {
             var action = pending
             pending = null
-            if (!action || key === "cancel") { updater.quitCancelled(); return }
+            if (!action || key === "cancel") { root.quitting = false; updater.quitCancelled(); return }
             if (key === "save") {
                 var status = root.saveActivePreset()
                 if (status !== 0) {
@@ -1114,9 +1136,30 @@ ApplicationWindow {
         }
     }
 
-    // Closing the main window quits: ask about unsaved changes first
+    // Closing the main window quits: ask about unsaved changes first. With
+    // the tray icon on it hides to the tray instead and nothing is lost, so
+    // no prompt (macOS windowShouldClose). quitApp() quits for real (the
+    // tray's Quit, Ctrl+Q, a Software Update relaunch).
     property bool closeConfirmed: false
+    property bool quitting: false
+    function quitApp() {
+        // A backup is walking the stored presets, or a restore is rewriting
+        // them: quitting now would leave the board on the wrong preset or with
+        // half of its slots written (Windows CanQuit)
+        if (deviceBackup.busy) { updater.quitCancelled(); return }
+        quitting = true
+        // The unsaved-changes prompt needs the window on screen
+        if (!root.visible && bridge.connected && bridge.presetDirty) backgroundMode.restore()
+        root.close()
+    }
+    Connections { target: backgroundMode; function onQuitRequested() { root.quitApp() } }
     onClosing: {
+        if (deviceBackup.busy) { close.accepted = false; if (quitting) { quitting = false; updater.quitCancelled() } return }
+        if (!quitting && backgroundMode.showInTray && backgroundMode.trayAvailable) {
+            close.accepted = false
+            backgroundMode.minimise()
+            return
+        }
         // Closing the main window quits, tool windows and all (as on macOS)
         if (closeConfirmed || !bridge.connected || !bridge.presetDirty) { Qt.quit(); return }
         close.accepted = false
@@ -1132,7 +1175,7 @@ ApplicationWindow {
         iconTint: "#ff9f0a"
         title: "Save Failed"
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "quit", text: "Quit", role: "destructive" }]
-        onChosen: if (key === "quit") { root.closeConfirmed = true; root.close() } else updater.quitCancelled()
+        onChosen: if (key === "quit") { root.closeConfirmed = true; root.close() } else { root.quitting = false; updater.quitCancelled() }
     }
 
     // ── AutoEQ database ──
@@ -1224,25 +1267,28 @@ ApplicationWindow {
     // open a window work from any window, as menu shortcuts do on macOS (so
     // Ctrl+Shift+M also closes the Matrix from its own window); the rest act
     // on the main window and stay with it
-    Shortcut { sequences: [StandardKey.Quit]; context: Qt.ApplicationShortcut; onActivated: root.close() }
-    Shortcut { sequence: "Ctrl+S"; enabled: !root.showWizard && bridge.connected; onActivated: commitDialog.open() }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+M"; enabled: !root.showWizard; onActivated: matrixWindow.visible = !matrixWindow.visible }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+L"; enabled: !root.showWizard; onActivated: root.openToolWindow("loudness") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+X"; enabled: !root.showWizard; onActivated: root.openToolWindow("crossfeed") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+V"; enabled: !root.showWizard; onActivated: root.openToolWindow("leveller") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+P"; enabled: !root.showWizard; onActivated: root.openToolWindow("psybass") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+S"; enabled: !root.showWizard; onActivated: root.openToolWindow("subharm") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+D"; enabled: !root.showWizard; onActivated: root.openToolWindow("tube") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+U"; enabled: !root.showWizard; onActivated: root.openToolWindow("upmix") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+R"; enabled: !root.showWizard; onActivated: root.openToolWindow("spatial") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+T"; enabled: !root.showWizard; onActivated: root.openToolWindow("stats") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+A"; enabled: !root.showWizard; onActivated: root.openToolWindow("spectrum") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+G"; enabled: !root.showWizard; onActivated: root.openToolWindow("siggen") }
-    Shortcut { sequence: "Ctrl+I"; enabled: !root.showWizard && bridge.connected && !root.textFocused; onActivated: root.fileAction("importFilters") }
-    Shortcut { sequence: "Ctrl+E"; enabled: !root.showWizard && bridge.connected && !root.textFocused; onActivated: root.fileAction("exportFilters") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+I"; enabled: !root.showWizard; onActivated: root.openToolWindow("monitor") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+,"; onActivated: root.openToolWindow("settings") }
-    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+B"; enabled: !root.showWizard; onActivated: root.openToolWindow("autoeq") }
+    // While a device backup or restore runs every shortcut is turned away
+    // (Windows DeviceFlowGate), and the app can't be quit
+    Shortcut { sequences: [StandardKey.Quit]; context: Qt.ApplicationShortcut; enabled: !deviceBackup.busy; onActivated: root.quitApp() }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Alt+M"; enabled: backgroundMode.trayAvailable && !deviceBackup.running; onActivated: backgroundMode.minimise() }
+    Shortcut { sequence: "Ctrl+S"; enabled: !root.showWizard && bridge.connected && !deviceBackup.running; onActivated: commitDialog.open() }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+M"; enabled: !root.showWizard && !deviceBackup.running; onActivated: matrixWindow.visible = !matrixWindow.visible }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+L"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("loudness") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+X"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("crossfeed") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+V"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("leveller") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+P"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("psybass") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+S"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("subharm") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+D"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("tube") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+U"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("upmix") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+R"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("spatial") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+T"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("stats") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+A"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("spectrum") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+G"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("siggen") }
+    Shortcut { sequence: "Ctrl+I"; enabled: !root.showWizard && bridge.connected && !root.textFocused && !deviceBackup.running; onActivated: root.fileAction("importFilters") }
+    Shortcut { sequence: "Ctrl+E"; enabled: !root.showWizard && bridge.connected && !root.textFocused && !deviceBackup.running; onActivated: root.fileAction("exportFilters") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+I"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("monitor") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+,"; enabled: !deviceBackup.running; onActivated: root.openToolWindow("settings") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+B"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("autoeq") }
     StatsWindow { id: statsWindow }
     SpectrumAnalyserWindow { id: spectrumWindow; app: root }
     GraphWindow { id: graphWindow }

@@ -433,8 +433,35 @@ SettingsPage {
     }
 
     // ── Running in the background ──
+    // macOS: Show in the menu bar / Start in the menu bar only / Open at
+    // login / Keep this Mac awake while sharing. Without a system tray
+    // (GNOME without an AppIndicator extension) nothing can hide the
+    // window, so the tray options are off.
     SettingsSection {
         title: "Running in the Background"
+        SettingsSwitchRow {
+            title: "Show in the system tray"
+            detail: backgroundMode.trayAvailable ? "Closing the window keeps Console running in the system tray."
+                                             : "This desktop has no system tray, so Console can't run in the background from it."
+            enabled: backgroundMode.trayAvailable
+            checked: backgroundMode.showInTray && backgroundMode.trayAvailable
+            onToggled: backgroundMode.showInTray = checked
+        }
+        SettingsSwitchRow {
+            title: "Start in the system tray only"
+            enabled: backgroundMode.trayAvailable && backgroundMode.showInTray
+            checked: backgroundMode.startHidden
+            onToggled: backgroundMode.startHidden = checked
+        }
+        SettingsSwitchRow {
+            title: "Open at login"
+            checked: backgroundMode.startsAtLogin
+            onToggled: backgroundMode.setStartsAtLogin(checked)
+        }
+        WarningLine {
+            visible: backgroundMode.loginError !== ""
+            text: backgroundMode.loginError
+        }
         SettingsSwitchRow {
             title: "Keep this computer awake while sharing"
             checked: page.st.keep_awake === true

@@ -281,6 +281,7 @@ mod tests {
     use crate::transport::mock::{device, MockTransport};
     use crate::transport::CmdRequest;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     fn record(gain: u8) -> [u8; 16] {
         let mut r = [0u8; 16];
@@ -297,22 +298,47 @@ mod tests {
         })
     }
 
+    /// A transport whose first call waits for `release` (a slow board), then
+    /// answers busy `busy` times in all, then OK: whatever the test queues
+    /// before releasing is queued while the first write is in flight, however
+    /// slowly the test thread runs.
+    fn held_then_busy(busy: usize) -> (Arc<MockTransport>, Arc<AtomicUsize>, mpsc::Sender<()>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let (release, held) = mpsc::channel::<()>();
+        let t = MockTransport::new(move |_| {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Released, or the test gave up (sender dropped).
+                let _ = held.recv();
+            }
+            if n < busy { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
+        });
+        (t, calls, release)
+    }
+
+    fn wait_for_first_call(calls: &AtomicUsize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first write never reached the transport");
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+
     #[test]
     fn coalesces_per_band_and_keeps_order() {
-        // Hold the first write busy long enough for the rest to queue up.
-        let gate = Arc::new(AtomicUsize::new(0));
-        let g = Arc::clone(&gate);
-        let t = MockTransport::new(move |_| {
-            if g.fetch_add(1, Ordering::SeqCst) < 3 { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
-        });
+        // The first write is held in flight until the rest have queued up.
+        let (t, calls, release) = held_then_busy(3);
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();
         w.write(&dev, 0x0300, record(1));
+        wait_for_first_call(&calls);
         for g in 2..=20 {
             w.write(&dev, 0x0300, record(g));
         }
         w.write(&dev, 0x0301, record(7));
         w.write_bypass(&dev, 0x0301, true);
+        release.send(()).unwrap();
         assert!(w.wait_idle(Duration::from_secs(2)));
         let sent: Vec<CmdRequest> = t.requests();
         // Band 0x0300: only a few sends despite 20 writes, the last one the newest
@@ -358,21 +384,15 @@ mod tests {
 
     #[test]
     fn a_bypass_during_a_busy_record_is_merged_into_it() {
-        // The record stays busy for a while; a bypass toggle arrives meanwhile.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
-        let t = MockTransport::new(move |_| {
-            if c.fetch_add(1, Ordering::SeqCst) < 4 { Err(VcStatus::VcBusy) } else { Ok(vec![]) }
-        });
+        // The record stays busy for a while; a bypass toggle arrives meanwhile
+        // (while its first send is held in flight, no longer pending).
+        let (t, calls, release) = held_then_busy(4);
         let (dev, q) = device(Arc::clone(&t));
         let w = fast();
         w.write(&dev, 0x0402, record(9));
-        // Wait until the record is in flight (no longer pending)
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_micros(50));
-        }
+        wait_for_first_call(&calls);
         w.write_bypass(&dev, 0x0402, true);
+        release.send(()).unwrap();
         assert!(w.wait_idle(Duration::from_secs(2)));
         let sent = t.requests();
         let last = sent.last().unwrap();

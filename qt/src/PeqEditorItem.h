@@ -47,6 +47,8 @@ class PeqEditorItem : public QQuickPaintedItem
     Q_PROPERTY(bool hudBoost READ hudBoost NOTIFY hudChanged)          // dot at or above 0 dB
     Q_PROPERTY(QVariantMap hudValues READ hudValues NOTIFY hudChanged)
     Q_PROPERTY(bool hudHold READ hudHold WRITE setHudHold NOTIFY hudChanged)
+    // The chip shows its shape page: a click on the graph or Escape closes it
+    Q_PROPERTY(bool hudShapePage MEMBER m_hudShapePage NOTIFY hudShapePageChanged)
 
 public:
     explicit PeqEditorItem(QQuickItem *parent = nullptr);
@@ -78,7 +80,9 @@ public:
     Q_INVOKABLE QVariantMap bandInfo(int band) const;
     Q_INVOKABLE void deleteSelection();
     Q_INVOKABLE void invertGainSelection();
-    Q_INVOKABLE void setOrderSelection(int order);      // 1 or 2
+    // Every band the menu acts on takes the clicked band's shape at this
+    // order (1 or 2)
+    Q_INVOKABLE void setOrderSelection(int band, int order);
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void deselectAll();
     Q_INVOKABLE void selectBand(int band, bool toggle, bool range);
@@ -87,7 +91,18 @@ public:
     Q_INVOKABLE void listClick(int band, bool toggle, bool range);
     // HUD edits on one band (field: "freq", "gain", "q"), committed at once
     Q_INVOKABLE void setBandValue(int band, const QString &field, double value);
-    Q_INVOKABLE void setBandType(int band, int type);
+    // A value typed on the chip: "2k", "2.5 kHz", "A4", "C#2+13"; "+3 dB";
+    // "q2". False (nothing changes) when the text can't be read
+    Q_INVOKABLE bool setBandText(int band, const QString &field, const QString &text);
+    // The chip's shape page: the band, or the selection it is part of, takes
+    // this shape; frequency kept, gain and Q carried over where they apply
+    Q_INVOKABLE void setShape(int band, int type);
+    // The wheel over the chip: over a value (field) it changes only that
+    // value; Ctrl, or anywhere else on the chip, acts as over its band
+    Q_INVOKABLE void chipWheel(const QString &field, qreal angleY, qreal pixelY, int modifiers);
+    // A vertical drag on a chip value: phase 0 begins, 1 moves (delta is the
+    // upward travel so far, fine scaling applied), 2 ends and commits
+    Q_INVOKABLE void chipAdjust(const QString &field, qreal delta, int phase);
     // Bypass (or enable) the selection when the band is in it, else the band
     // alone, all to the opposite of the first band (menu, chip, Alt-click)
     Q_INVOKABLE void toggleBypass(int band);
@@ -109,10 +124,14 @@ signals:
     void contextMenuRequested(qreal x, qreal y, int band, int selectionCount);
     void hudChanged();
     // Ctrl-click on empty graph: pick a shape for a new band at freq / gain.
-    // boost: the point is at or above 0 dB (the card goes above it)
+    // boost: the new band's gain is at or above 0 dB (the card goes above it,
+    // where its chip will be)
     void shapeCardRequested(qreal x, qreal y, double freq, double gain, bool boost);
     // Double-click on a dot: the chip's frequency field takes the keyboard
     void editFrequencyRequested();
+    void hudShapePageChanged();
+    // A click on the graph or Escape: the chip leaves its shape page
+    void closeShapePageRequested();
 
 protected:
     void mousePressEvent(QMouseEvent *e) override;
@@ -123,6 +142,7 @@ protected:
     void hoverLeaveEvent(QHoverEvent *e) override;
     void wheelEvent(QWheelEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
+    void keyReleaseEvent(QKeyEvent *e) override;
 
 private:
     enum Role { GainRole, QRole, FixedRole, LockedRole };
@@ -155,6 +175,17 @@ private:
     // Editing
     void beginEdit();                     // snapshot the selection's start values
     void applyDrag(const QPointF &pos, Qt::KeyboardModifiers mods);
+    void applyDragResult();               // the drag's bands from its offset
+    // Wheel: the band a gesture adjusts, -1 = none (the page scrolls)
+    int wheelTarget(const QPointF &p) const;
+    void wheelBand(int b, float delta, Qt::KeyboardModifiers mods);
+    void chipWheelField(const QString &field, float delta, bool fine);
+    bool graphWheelActive() const;
+    bool chipWheelActive() const;
+    bool anySelected() const;
+    // One chip value of p moved by delta; false when p has no such value
+    bool adjusted(FilterParams &p, const QString &field, float delta) const;
+    void commitTargets(const QVector<int> &bands, const QVector<FilterParams> &params);
     void markLive(int b);
     void flushLive();
     void commit();
@@ -206,7 +237,14 @@ private:
     int m_pressBand = -1;
     QPointF m_pressPos;
     Qt::KeyboardModifiers m_pressMods;
-    int m_axisLock = 0;                   // 0 undecided, 1 horizontal, 2 vertical
+    int m_axisLock = 0;                   // 0 free, 1 horizontal, 2 vertical
+    // Alt held before the drag shows a direction: movement gathers here
+    bool m_axisPendingOn = false;
+    QPointF m_axisPending;
+    QPointF m_dragOffset;                 // pointer travel applied, after fine and lock
+    QPointF m_dragLast;
+    bool m_scaleGains = false;            // Ctrl mid-drag: gains scale in proportion
+    bool m_inDrag[BANDS_PER_CHANNEL] = {};
     FilterParams m_start[BANDS_PER_CHANNEL];
     QRectF m_marquee;
     bool m_marqueeAdd = false;
@@ -218,6 +256,15 @@ private:
     QTimer m_liveTimer;                   // 30 ms throttle
     QElapsedTimer m_lastSend;
     QTimer m_wheelCommit;                 // commit after a pause in wheel/key edits
+    // A wheel gesture stays with its band, or its chip value, while events
+    // keep coming within 0.5 s
+    int m_wheelSession = -1;
+    QElapsedTimer m_wheelClock;
+    QString m_chipField;
+    QElapsedTimer m_chipClock;
+    int m_chipBand = -1;                  // a chip value being dragged
+    FilterParams m_chipStart;
+    bool m_hudShapePage = false;
 
     QString m_message;
     QTimer m_messageTimer;

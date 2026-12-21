@@ -114,6 +114,8 @@ private slots:
 private:
     static void wakeCallback(void *userData);
     void pushRequest();
+    void schedulePush();
+    bool m_pushPending = false;
 
     struct Sub { int tap; int mask; bool bins; quint64 seq; };
 
@@ -123,6 +125,9 @@ private:
     RtaSnapshot m_snap {};
     QHash<int, Sub> m_subs;
     quint64 m_seq = 0;
+    QHash<int, quint64> m_releasedSeq;   // per tap, released since the last push
+    QList<int> m_freshIds;               // subscribed since the last push
+    QHash<int, Sub> m_before;            // per id, as it was before an update since the last push
     int m_nextId = 1;
     QAtomicInt m_wakePending = 0;
     RtaRequest m_sent {};

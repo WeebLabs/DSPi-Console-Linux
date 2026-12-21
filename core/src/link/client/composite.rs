@@ -944,14 +944,18 @@ impl Composite {
     }
 }
 
-/// The prompt's text, worded from the hub's `pin_source` (spec 6.2). macOS
-/// PairingPrompt names the button "Allow a New Client", but the button on
-/// both Consoles' Networking page reads "Pair a New Client".
+/// The prompt's text, worded from the hub's `pin_source` (spec 6.2), in the
+/// words the hubs show: a Console hub's Networking page has the button "Pair
+/// a New Client" and shows "Enter this code on the new client"; its tray or
+/// menu bar shows "Pairing code 123456" (macOS PairingPrompt says "PIN" and
+/// "Allow a New Client", the tray item's name, which its Networking page does
+/// not have). A bridge has no screen: its fixed PIN is the one it was set up
+/// with.
 pub fn pairing_instructions(hub_name: &str, pin_source_fixed: bool) -> String {
     if pin_source_fixed {
         format!("Enter the PIN of {hub_name}, the one chosen when the hub was set up.")
     } else {
-        format!("Enter the PIN shown on {hub_name}. On a DSPi Console hub, open Settings > Networking and choose Pair a New Client to show one.")
+        format!("Enter the pairing code shown on {hub_name}. On a DSPi Console hub, open Settings > Networking and choose Pair a New Client to show one.")
     }
 }
 

@@ -67,6 +67,9 @@ pub struct DspiCore {
     /// the GUI can tell a new connection (read everything) from the same one
     /// continuing on another link (a Wi-Fi failover keeps the state).
     pub(crate) state_epoch: u64,
+    /// The device lock held for an IR learn, from arm to its result
+    /// (macOS dbbab79): another console cannot rewrite the IR setup mid-learn
+    pub(crate) ir_learn_lock: Option<link::client::lock::DeviceLockGuard>,
     hotplug_callback: Option<(DeviceEventCallback, *mut c_void)>,
 }
 
@@ -83,6 +86,7 @@ impl DspiCore {
             baseline: None,
             pin_map: pinmap::PinMapStore::default(),
             state_epoch: 0,
+            ir_learn_lock: None,
             hotplug_callback: None,
         }
     }
@@ -112,13 +116,25 @@ struct FfiCore {
 /// serial: NUL-terminated ASCII device serial.
 pub type DeviceEventCallback = extern "C" fn(event: u8, serial: *const c_char, user_data: *mut c_void);
 
+/// The core's lock. A panic on a core thread while it held the lock (a
+/// backup step, say) poisons the mutex; the state it left is still the
+/// core's best knowledge, so the lock is taken back rather than taking the
+/// whole app down with the next call from the UI (a panic in an `extern "C"`
+/// function aborts the process).
+fn lock_core(m: &Mutex<DspiCore>) -> std::sync::MutexGuard<'_, DspiCore> {
+    m.lock().unwrap_or_else(|poisoned| {
+        m.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 fn with_core<F, R>(ptr: *mut FfiCore, f: F) -> R
 where
     F: FnOnce(&mut DspiCore) -> R,
 {
     assert!(!ptr.is_null(), "DspiCore pointer is null");
     let ffi = unsafe { &*ptr };
-    let mut guard = ffi.inner.lock().expect("DspiCore mutex poisoned");
+    let mut guard = lock_core(&ffi.inner);
     f(&mut guard)
 }
 
@@ -134,7 +150,7 @@ where
 {
     assert!(!ptr.is_null(), "DspiCore pointer is null");
     let ffi = unsafe { &*ptr };
-    let guard = ffi.inner.lock().expect("DspiCore mutex poisoned");
+    let guard = lock_core(&ffi.inner);
     f(&guard)
 }
 
@@ -344,6 +360,13 @@ pub extern "C" fn dspi_is_connected(core: *const FfiCore) -> bool {
 #[no_mangle]
 pub extern "C" fn dspi_fetch_all(core: *mut FfiCore) -> bool {
     with_core(core, |c| c.fetch_all().is_ok())
+}
+
+/// Let the calling thread's reads over a hub or Wi-Fi wait a second at most,
+/// as the UI thread's do: for a worker that reads on the UI's behalf.
+#[no_mangle]
+pub extern "C" fn dspi_set_thread_reads_capped(on: bool) {
+    transport::set_reads_capped(on);
 }
 
 /// Re-read the bulk parameter image only.

@@ -24,6 +24,8 @@ pub mod usb_device;
 
 #[cfg(test)]
 mod fixture_tests;
+#[cfg(test)]
+pub(crate) mod test_port;
 
 pub use frames::{CmdRequest, CmdResponse, Direction, Frame, FrameError, FrameErrorKind, SessionId};
 pub use messages::Message;

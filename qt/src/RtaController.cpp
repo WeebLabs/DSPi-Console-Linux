@@ -33,6 +33,7 @@ void RtaController::wakeCallback(void *userData) {
 
 void RtaController::onWake() {
     m_wakePending.storeRelease(0);
+    if (m_bridge && m_bridge->deviceFlowRunning()) return;   // the next frame after it ends redraws
     RtaCapsInfo caps;
     dspi_rta_get_caps(m_core, &caps);
     if (std::memcmp(&caps, &m_caps, sizeof(caps)) != 0) {
@@ -63,7 +64,8 @@ void RtaController::setPeakDecay(int v) { if (v != m_peakDecay) { m_peakDecay = 
 int RtaController::subscribe(int tap, int mask, bool wantsBins) {
     int id = m_nextId++;
     m_subs.insert(id, { tap, mask, wantsBins, ++m_seq });
-    pushRequest();
+    m_freshIds.append(id);
+    schedulePush();
     return id;
 }
 
@@ -72,12 +74,50 @@ void RtaController::update(int id, int tap, int mask, bool wantsBins) {
     if (it == m_subs.end()) return;
     // An unchanged request keeps its place, so it doesn't take the tap
     if (it->tap == tap && it->mask == mask && it->bins == wantsBins) return;
+    // Its place before this turn, for a release later in the turn
+    if (!m_before.contains(id)) m_before.insert(id, *it);
     *it = { tap, mask, wantsBins, ++m_seq };
-    pushRequest();
+    schedulePush();
 }
 
 void RtaController::release(int id) {
-    if (m_subs.remove(id)) pushRequest();
+    const auto it = m_subs.constFind(id);
+    if (it == m_subs.constEnd()) return;
+    // A view that took the followed configuration and then stopped asking,
+    // in one turn, held its earlier place
+    const Sub was = m_before.value(id, *it);
+    quint64 &held = m_releasedSeq[was.tap];
+    held = qMax(held, was.seq);
+    m_subs.erase(it);
+    schedulePush();
+}
+
+// Views come and go together (a page change, starting or stopping to follow
+// another console): one request for the lot, so the device never sees the
+// gap between one view letting go and the next asking, and the console it
+// follows is not taken over by a request that was empty for a moment
+void RtaController::schedulePush() {
+    if (m_pushPending) return;
+    m_pushPending = true;
+    QMetaObject::invokeMethod(this, [this]() {
+        m_pushPending = false;
+        // A subscription taking over from one that let go of the same tap in
+        // this turn (the views and their SpectrumRequest trading places as
+        // following starts or ends, in either order) keeps that one's place:
+        // the newest subscription picks the tap, and a swap must not change
+        // what this console asks for, or it would take the analyser back from
+        // the console it follows
+        for (int id : qAsConst(m_freshIds)) {
+            auto it = m_subs.find(id);
+            if (it == m_subs.end()) continue;
+            const auto held = m_releasedSeq.constFind(it->tap);
+            if (held != m_releasedSeq.constEnd()) it->seq = *held;
+        }
+        m_freshIds.clear();
+        m_releasedSeq.clear();
+        m_before.clear();
+        pushRequest();
+    }, Qt::QueuedConnection);
 }
 
 // The newest subscription picks the tap; every subscription at that tap adds

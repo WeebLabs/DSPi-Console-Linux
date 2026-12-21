@@ -85,7 +85,7 @@ void SiggenController::onDeviceChanged() {
 }
 
 void SiggenController::refreshStatus() {
-    if (!m_caps.supported) return;
+    if (!m_caps.supported || m_bridge->deviceFlowRunning()) return;
     SiggenStatus s;
     if (!dspi_siggen_get_status(m_core, &s)) return;
     if (std::memcmp(&s, &m_status, sizeof(s)) != 0) {

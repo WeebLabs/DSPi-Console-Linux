@@ -13,7 +13,8 @@ PopoverWindow {
     property bool inPopOut: false         // opened from the pop-out graph window
     signal popOutRequested()
 
-    readonly property var sel: app ? app.rtaSelection : ({ tap: 1, channels: [] })
+    // The device's channels while another console drives, else the page's
+    readonly property var sel: app ? app.rtaDrawn : ({ tap: 1, channels: [] })
     readonly property var available: app ? (app.rtaAvailable, app.rtaAvailableAt(sel.tap)) : []
     property int page: 0                  // 0 main, 1 graph setup
 
@@ -159,7 +160,7 @@ PopoverWindow {
                         Layout.preferredWidth: 150
                         model: ["Inputs", "Outputs"]
                         currentIndex: pop.sel.tap
-                        onActivated: pop.app.rtaSwitchSide(index)
+                        onActivated: { pop.app.rtaSwitchSide(index); pop.app.rtaUserChose() }
                     }
                 }
 
@@ -215,7 +216,12 @@ PopoverWindow {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: pop.app.rtaToggle(modelData)
+                                onClicked: {
+                                    var chans = pop.sel.channels.slice(), i = chans.indexOf(modelData)
+                                    if (i >= 0) chans.splice(i, 1); else chans.push(modelData)
+                                    pop.app.rtaSetSource(pop.app.rtaKey(pop.sel.tap, chans))
+                                    pop.app.rtaUserChose()
+                                }
                             }
                         }
                     }
@@ -236,7 +242,7 @@ PopoverWindow {
                         text: "Clear"
                         font.pixelSize: 11
                         color: isMacOS ? MacColors.accent : clearMouse.containsMouse ? "white" : "#3a96ff"
-                        MouseArea { id: clearMouse; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pop.app.rtaClear() }
+                        MouseArea { id: clearMouse; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { pop.app.rtaSetSource(pop.app.rtaKey(pop.sel.tap, [])); pop.app.rtaUserChose() } }
                     }
                 }
             }

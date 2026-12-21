@@ -80,8 +80,9 @@ Column {
                 opacity: wanted ? 1 : 0
                 visible: opacity > 0
                 Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.InOutQuad } }
-                tap: root.rtaSelection.tap
-                channels: root.rtaSelection.channels
+                tap: root.rtaDrawn.tap
+                channels: root.rtaDrawn.channels
+                subscribes: root.rtaFollowed === null
                 colors: channels.map(function (c) { return bridge.channelColor(rta.appChannel(tap, c)) })
                 // The spectrum is locked to the graph's dB grid: at the default view
                 // (50 dB about 0) the plot spans the analyser's floor to its ceiling,
@@ -95,6 +96,15 @@ Column {
                 glow: root.graphShowGlow
                 showPeak: root.rtaShowPeakHold
                 smoothing: root.rtaSmoothing
+            }
+
+            // The page's own request while the spectrum draws another console's
+            SpectrumRequest {
+                controller: rta
+                active: spectrum.active && root.rtaFollowed !== null
+                tap: root.rtaSelection.tap
+                channels: root.rtaSelection.channels
+                bins: root.rtaSelection.channels.length === 1
             }
 
             // The response curves and phase, over the spectrum
@@ -122,6 +132,28 @@ Column {
                 Component.onCompleted: setBridge(bridge)
             }
 
+            // Scroll zone over dB axis labels for vertical zoom. Beneath the
+            // editor: a band's dot or fill there takes the wheel first, and
+            // the editor passes on what no band takes
+            MouseArea {
+                x: 0
+                y: 0
+                width: 48
+                height: parent.height
+                acceptedButtons: Qt.NoButton
+                onWheel: {
+                    var delta = wheel.angleDelta.y
+                    var step = root.graphDbRange * 0.1
+                    if (delta > 0) {
+                        // Scroll up — zoom in (reduce range)
+                        root.graphDbRange = Math.max(10, root.graphDbRange - step)
+                    } else {
+                        // Scroll down — zoom out (increase range)
+                        root.graphDbRange = Math.min(100, root.graphDbRange + step)
+                    }
+                }
+            }
+
             // Drag, select and create the open channel's bands on the graph
             PeqEditorItem {
                 id: editor
@@ -142,10 +174,12 @@ Column {
                     if (band >= 0) {
                         var info = editor.bandInfo(band)
                         items.push({ key: "header", text: selectionCount > 1 ? selectionCount + " Bands" : "Band " + (band + 1), enabled: false })
+                        // Slope (Order for an all-pass): every band the menu acts on
+                        // takes this band's shape at the chosen slope
                         if (info.order > 0) {
-                            var labels = info.allPass ? ["180\u00b0", "360\u00b0"] : ["6 dB/oct", "12 dB/oct"]
-                            items.push({ key: "order1", text: labels[0], enabled: info.order !== 1 })
-                            items.push({ key: "order2", text: labels[1], enabled: info.order !== 2 })
+                            var labels = info.allPass ? ["1st Order", "2nd Order"] : ["6 dB/oct", "12 dB/oct"]
+                            items.push({ key: "order1", text: labels[0], icon: info.order === 1 ? "check" : "" })
+                            items.push({ key: "order2", text: labels[1], icon: info.order === 2 ? "check" : "" })
                         }
                         items.push({ separator: true })
                         items.push({ key: "bypass", text: info.bypass ? "Enable" : "Bypass" })
@@ -157,7 +191,7 @@ Column {
                         items.push({ key: "none", text: "Deselect All", shortcut: "Esc" })
                         if (selectionCount > 0) {
                             items.push({ separator: true })
-                            items.push({ key: "delete", text: selectionCount > 1 ? "Delete Selected Bands" : "Delete Selected Band", danger: true })
+                            items.push({ key: "delete", text: selectionCount > 1 ? "Delete " + selectionCount + " Selected Bands" : "Delete Selected Band", danger: true })
                         }
                     }
                     graphMenu.band = band
@@ -216,25 +250,6 @@ Column {
                 }
             }
 
-            // Scroll zone over dB axis labels for vertical zoom
-            MouseArea {
-                x: 0
-                y: 0
-                width: 48
-                height: parent.height
-                acceptedButtons: Qt.NoButton
-                onWheel: {
-                    var delta = wheel.angleDelta.y
-                    var step = root.graphDbRange * 0.1
-                    if (delta > 0) {
-                        // Scroll up — zoom in (reduce range)
-                        root.graphDbRange = Math.max(10, root.graphDbRange - step)
-                    } else {
-                        // Scroll down — zoom out (increase range)
-                        root.graphDbRange = Math.min(100, root.graphDbRange + step)
-                    }
-                }
-            }
         }
     }
 
@@ -303,8 +318,8 @@ Column {
             if (key === "delete") editor.deleteSelection()
             else if (key === "bypass") editor.toggleBypass(band)
             else if (key === "invert") editor.invertGainSelection()
-            else if (key === "order1") editor.setOrderSelection(1)
-            else if (key === "order2") editor.setOrderSelection(2)
+            else if (key === "order1") editor.setOrderSelection(band, 1)
+            else if (key === "order2") editor.setOrderSelection(band, 2)
             else if (key === "all") editor.selectAll()
             else if (key === "none") editor.deselectAll()
         }

@@ -884,7 +884,7 @@ impl NetworkTransport {
     }
 
     fn wait_limit(&self) -> Duration {
-        if self.is_ui_thread() {
+        if self.is_ui_thread() || crate::transport::reads_capped() {
             self.tuning.ui_wait
         } else {
             self.tuning.background_wait
@@ -1089,7 +1089,7 @@ impl Transport for NetworkTransport {
 
     fn caps(&self) -> TransportCaps {
         // A TIMEOUT through a hub may be a slow hop, so a read gets one retry.
-        TransportCaps { is_remote: true, retries_timed_out_reads: true }
+        TransportCaps { is_remote: true, retries_timed_out_reads: true, link: crate::transport::LinkKind::Hub }
     }
 
     /// A hub without the `lock` capability serialises commands itself, so

@@ -86,6 +86,7 @@ DSPiBridge::DSPiBridge(QObject *parent)
     m_latencyTimer->setInterval(100);
     connect(m_latencyTimer, &QTimer::timeout, this, [this]() {
         if (!usable() || m_selectedSerial != m_latencySerial) { m_latencyTimer->stop(); return; }
+        if (deviceFlowRunning()) return;
         LatencyStatus st {};
         const bool read = dspi_fetch_latency_status(m_core, &st);
         if (++m_latencyPolls < 40 && !(read && !st.pending)) return;
@@ -523,6 +524,10 @@ void DSPiBridge::scheduleNotifications()
 // volume, another host, a preset load); our own writes are not echoed back
 void DSPiBridge::processNotifications()
 {
+    // The core wakes us once per batch: what waits here is drained when the
+    // gate opens (endLoading, setDeviceFlowRunning)
+    if (deviceFlowRunning()) { m_notifyDeferred = true; return; }
+    m_notifyDeferred = false;
     m_lastNotify.restart();
     NotifyResult r = {};
     dspi_process_notifications(m_core, &r);
@@ -571,7 +576,7 @@ void DSPiBridge::processNotifications()
 
 void DSPiBridge::pollStatus()
 {
-    if (!usable()) return;
+    if (deviceFlowRunning() || !usable()) return;
     bool anyLimiter = false;
     for (int o = 0; o < state()->num_output_channels; o++)
         anyLimiter |= state()->limiter_enabled[o];
@@ -658,7 +663,7 @@ void DSPiBridge::applyStatus(SystemStatus newStatus, bool limiterRead, const flo
 
 void DSPiBridge::pollHotplug()
 {
-    if (s_usbDisabled) return;
+    if (s_usbDisabled || deviceFlowRunning()) return;
     dspi_poll_hotplug(m_core);
     // Retry the scan while disconnected: covers an initial scan that ran
     // before USB enumeration finished.
@@ -1521,7 +1526,7 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     m_failoverPending = false;
     m_linkKey = key;
     m_connectionError.clear();
-    loadSelectedDevice(serial);
+    loadSelectedDevice(serial, !remote || connected, remote || wifiRoute);
     if (remote && !connected) {
         // Connecting (or the hub is away): the state arrives with the
         // session, through the next DEVICES event
@@ -1529,10 +1534,11 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     }
 }
 
-void DSPiBridge::loadSelectedDevice(const QString &serial) {
+void DSPiBridge::loadSelectedDevice(const QString &serial, bool read, bool overNetwork) {
     m_connectionError.clear();
     m_loadGeneration++;
     m_statusInFlight = false;
+    endLoading();
 
     m_selectedSerial = serial;
     m_hardwareUnsaved = false;
@@ -1540,10 +1546,37 @@ void DSPiBridge::loadSelectedDevice(const QString &serial) {
     memset(m_limiterGR, 0, sizeof(m_limiterGR));
     memset(m_lastClipMs, 0, sizeof(m_lastClipMs));
     loadLinks();
-    m_loadOk = dspi_fetch_all(m_core);
+    if (read && (overNetwork || m_isRemote || m_onWifi)) {
+        // Over a hub or Wi-Fi the whole state is a few dozen round trips:
+        // read on a worker, each read a second at most as on the UI thread,
+        // and the periodic reads wait meanwhile rather than queue on the
+        // core (macOS 0adb7f1). A newer load drops this one's result.
+        m_loadOk = false;
+        m_loading = true;
+        FfiCore *core = m_core;
+        const quint64 generation = m_loadGeneration;
+        QThreadPool::globalInstance()->start([this, core, generation, serial]() {
+            dspi_set_thread_reads_capped(true);
+            const bool ok = dspi_fetch_all(core);
+            dspi_set_thread_reads_capped(false);
+            QMetaObject::invokeMethod(this, [this, ok, generation, serial]() {
+                if (generation != m_loadGeneration) return;
+                m_loading = false;
+                finishLoad(serial, ok, true);
+                // What arrived meanwhile is handled now
+                if (m_notifyDeferred) scheduleNotifications();
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
+    finishLoad(serial, read && dspi_fetch_all(m_core), read);
+}
+
+void DSPiBridge::finishLoad(const QString &serial, bool ok, bool attempted) {
+    m_loadOk = ok;
     m_stateEpoch = dspi_state_epoch(m_core);
     if (!m_loadOk) {
-        qWarning() << "DSPi: could not read device state for" << serial;
+        if (attempted) qWarning() << "DSPi: could not read device state for" << serial;
         if (!m_isRemote)
             m_connectionError = "Connected, but the device's settings could not be read. Right-click the device name to retry.";
     }
@@ -1580,6 +1613,7 @@ void DSPiBridge::disconnectDevice() {
     m_linkKey.clear();
     m_loadOk = false;
     m_loadGeneration++;
+    endLoading();
     if (m_isRemote) { m_isRemote = false; m_remoteHubName.clear(); emit linkSelectionChanged(); }
     emit usbChanged();
     loadPinMap();
@@ -1690,6 +1724,23 @@ void DSPiBridge::markHardwareUnsaved() {
     if (m_hardwareUnsaved) return;
     m_hardwareUnsaved = true;
     emit stateChanged();
+}
+
+void DSPiBridge::setDeviceFlowRunning(bool on)
+{
+    if (on == m_deviceFlowRunning) return;
+    m_deviceFlowRunning = on;
+    // What the device announced meanwhile is handled now
+    if (!on && m_notifyDeferred) scheduleNotifications();
+}
+
+// A remote load ends (finished, superseded or the device left): notifications
+// held back meanwhile are handled, or none would come until the next batch
+void DSPiBridge::endLoading()
+{
+    if (!m_loading) return;
+    m_loading = false;
+    if (m_notifyDeferred) scheduleNotifications();
 }
 
 void DSPiBridge::refreshAll() {

@@ -1593,7 +1593,8 @@ fn hw_device_backup() {
         eprintln!("skipped: set DSPI_HW_BACKUP=1");
         return;
     }
-    let core = paged();
+    let mut core = paged();
+    core.capture_baseline();
     let before_slot = core.state.active_preset_slot;
     let before = core.state.clone();
     let c = std::sync::Mutex::new(core);
@@ -1637,7 +1638,12 @@ fn hw_device_backup_restore_round_trip() {
         eprintln!("skipped: set DSPI_HW_BACKUP=restore (rewrites every stored preset from a fresh backup)");
         return;
     }
-    let c = std::sync::Mutex::new(paged());
+    // As the app has it after a connect: the live state is the active
+    // preset's until something changes (else the first backup keeps a live
+    // section and the second, after the restore set a baseline, does not)
+    let mut core = paged();
+    core.capture_baseline();
+    let c = std::sync::Mutex::new(core);
     let input = CaptureInput { app_version: "hwtest".into(), links: 0 };
     let first = capture(&c, &input, &Cancel::default(), &Progress::default())
         .unwrap_or_else(|e| panic!("backup failed: {}", e.message));
@@ -1657,5 +1663,9 @@ fn hw_device_backup_restore_round_trip() {
         .unwrap_or_else(|e| panic!("second backup failed: {}", e.message));
     let mut out = Vec::new();
     differences(&without_times(&first), &without_times(&second), "", &mut out);
+    // Control Surfaces changes the board had not saved are saved by the
+    // restore (its notes say so), so the second backup finds none
+    let saved_cs = report.notes().iter().any(|n| n.contains("unsaved Control Surfaces changes"));
+    out.retain(|d| !(saved_cs && d.starts_with(".controlSurfaces.hadUnsavedChanges: true / false")));
     assert!(out.is_empty(), "the backups differ:\n{}", out.join("\n"));
 }

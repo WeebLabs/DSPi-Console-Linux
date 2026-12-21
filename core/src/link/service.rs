@@ -543,10 +543,9 @@ fn worker(service: Weak<LinkService>, rx: mpsc::Receiver<Msg>) {
         if stop {
             return;
         }
-        if s.hub.auth.pairing_expires().is_none() && s.hub.auth.active_pin().is_none() {
-            // A window that ran out: clear it (posts a change for the UI).
-            s.hub.auth.cancel_pairing();
-        }
+        // A window that ran out: clear it (posts a change for the UI). One
+        // call, so a window opened since this round began is left alone.
+        s.hub.auth.clear_expired_pairing();
         if advertise && s.is_running() {
             if let Some(port) = s.server.bound_port() {
                 let ad = s.advertisement(port);
@@ -651,10 +650,6 @@ mod tests {
         ServiceConfig { data_dir: dir, app_version: "1.1.7".into(), fake_device: false, advertise: false, inhibit: false }
     }
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
-
     fn wait_until(mut f: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
@@ -669,7 +664,10 @@ mod tests {
     #[test]
     fn sharing_starts_stops_and_resumes_at_launch() {
         let dir = temp_dir("resume");
-        let port = free_port();
+        // The port is let go of and bound again by the next service: one no
+        // other test takes meanwhile.
+        let reserved = crate::link::test_port::reserve();
+        let port = reserved.port;
         {
             let s = LinkService::new(config(Some(dir.clone())));
             assert!(!s.is_running(), "off by default");
@@ -749,7 +747,8 @@ mod tests {
         let s = LinkService::new(ServiceConfig { fake_device: true, ..config(None) });
         let devices = s.status()["devices"].clone();
         assert_eq!(devices, json!([{"serial": fixture_device::FIXTURE_SERIAL, "name": "Fixture DSPi"}]));
-        s.set_sharing(true, Some(free_port())).unwrap();
+        let reserved = crate::link::test_port::reserve();
+        s.set_sharing(true, Some(reserved.port)).unwrap();
         assert_eq!(s.hub().shared_devices().len(), 1, "USB binding leaves the fixture alone");
         s.stop();
         assert_eq!(s.hub().shared_devices().len(), 1);

@@ -549,11 +549,11 @@ fn a_restart_rebinds_the_same_port() {
     // The rig's port is ephemeral: between the stop and the restart, another
     // test's outgoing connection may take that number as its own local port
     // and the restart would fail for a reason that is not the server's. A
-    // port below the ephemeral range cannot be taken that way.
+    // reserved port is one no other test (in any test process) takes.
+    let reserved = crate::link::test_port::reserve();
+    let port = reserved.port;
     r.server.stop();
-    let port = (20_000..20_200)
-        .find(|&p| r.server.start(p).is_ok())
-        .expect("a free port below the ephemeral range");
+    assert_eq!(r.server.start(port).unwrap(), port);
     r.server.stop();
     assert_eq!(r.server.start(port).unwrap(), port, "the port is free again at once");
     r.rt.block_on(async {

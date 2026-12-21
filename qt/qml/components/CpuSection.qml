@@ -239,12 +239,13 @@ Item {
             for (var i = 0; i < list.length; i++) {
                 var d = list[i], routes = d.routes || []
                 if (routes.length > 1) {
-                    // macOS: the board's row opens a submenu of its routes;
-                    // here the board is listed once per route, the route
-                    // under its name
-                    for (var r = 0; r < routes.length; r++)
-                        out.push({ value: d.serial + "\n" + routes[r].route_id, text: cpuRoot.deviceTitle(d),
-                                   detail: routes[r].label + (routes[r].reason ? " · " + routes[r].reason : "") })
+                    // The board's row opens a submenu of its routes ("via USB
+                    // (Direct)", "via Studio (Hub)"), the one in use checked
+                    // (macOS 65a54a4 DevicePickerButton)
+                    out.push({ value: "board:" + d.serial, text: cpuRoot.deviceTitle(d),
+                               submenu: routes.map(function (r) {
+                                   return { value: d.serial + "\n" + r.route_id, text: r.label, detail: r.reason || undefined }
+                               }) })
                 } else {
                     out.push({ value: d.serial + "\n" + d.route_id, text: cpuRoot.deviceTitle(d),
                                detail: d.reason || undefined })

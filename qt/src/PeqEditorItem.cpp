@@ -323,7 +323,13 @@ bool PeqEditorItem::nearCurve(const QPointF &p) const {
 
 void PeqEditorItem::beginEdit() {
     std::memcpy(m_start, m_bands, sizeof(m_bands));
+    for (int b = 0; b < BANDS_PER_CHANNEL; b++)
+        m_inDrag[b] = isEditable(b) && (m_selected[b] || b == m_pressBand);
+    m_dragOffset = QPointF();
+    m_dragLast = m_pressPos;
     m_axisLock = 0;
+    m_axisPendingOn = false;
+    m_axisPending = QPointF();
 }
 
 void PeqEditorItem::markLive(int b) {
@@ -366,44 +372,110 @@ void PeqEditorItem::commitBand(int b, const FilterParams &p) {
     update();
 }
 
-// Move the gesture's bands to follow the pointer
+// Follow the pointer (macOS continueDrag). Shift (fine) and Alt (one axis)
+// apply to each movement as it comes, so pressing or releasing either
+// mid-drag never makes the band jump: while locked, movement on the other
+// axis is simply not applied. Alt engaged mid-drag takes the axis the drag
+// has mostly moved along; held from the start, the next 4 px decide.
 void PeqEditorItem::applyDrag(const QPointF &pos, Qt::KeyboardModifiers mods) {
-    QPointF d = pos - m_pressPos;
-    if (mods & Qt::ShiftModifier) d *= 0.12;                 // fine
-    if (mods & Qt::AltModifier) {                            // one axis, chosen once
-        if (m_axisLock == 0 && (std::fabs(d.x()) > 4 || std::fabs(d.y()) > 4))
-            m_axisLock = std::fabs(d.x()) >= std::fabs(d.y()) ? 1 : 2;
-        if (m_axisLock == 1) d.setY(0);
-        else if (m_axisLock == 2) d.setX(0);
-        else d = QPointF();
+    const qreal scale = (mods & Qt::ShiftModifier) ? 0.12 : 1.0;
+    const QPointF move = (pos - m_dragLast) * scale;
+    m_dragLast = pos;
+    auto dominant = [](const QPointF &v) { return std::fabs(v.x()) >= std::fabs(v.y()) ? 1 : 2; };
+    auto length = [](const QPointF &v) { return std::hypot(v.x(), v.y()); };
+    if (!(mods & Qt::AltModifier)) {
+        m_axisLock = 0;
+        m_axisPendingOn = false;
+        m_dragOffset += move;
+    } else {
+        if (m_axisLock == 0 && !m_axisPendingOn) {
+            if (length(m_dragOffset) >= 4) m_axisLock = dominant(m_dragOffset);
+            else { m_axisPendingOn = true; m_axisPending = QPointF(); }
+        }
+        if (m_axisPendingOn) {
+            m_axisPending += move;
+            if (length(m_axisPending) >= 4) {
+                m_axisLock = dominant(m_axisPending);
+                m_axisPendingOn = false;
+                if (m_axisLock == 1) m_dragOffset.rx() += m_axisPending.x();
+                else m_dragOffset.ry() += m_axisPending.y();
+            }
+        } else if (m_axisLock == 1) {
+            m_dragOffset.rx() += move.x();
+        } else {
+            m_dragOffset.ry() += move.y();
+        }
     }
-    float span = std::log10(m_maxFreq) - std::log10(m_minFreq);
-    float ratio = std::pow(10.0f, float(d.x() / width()) * span);
-    float dDb = -float(d.y() / height()) * (m_dbTop - m_dbBottom);
-    float fHi = qMin(kMaxFreqLimit, m_maxFreq), fLo = qMax(kMinFreq, m_minFreq);
+    // Ctrl (macOS Control) held after the drag began: scale the gains
+    m_scaleGains = (mods & (Qt::ControlModifier | Qt::MetaModifier)) != 0;
+    applyDragResult();
+}
+
+// The drag's bands from its offset (macOS dragResult). The grabbed dot
+// follows the pointer and the others move by the same frequency ratio.
+// Their gains move by the same number of dB as the grabbed band's, or with
+// Ctrl are scaled in proportion to it (FabFilter Pro-Q), unless it has no
+// gain or starts within 0.25 dB of 0 dB, when there is nothing to scale by.
+// A Ctrl-drag from the start changes the Q of every band in it instead.
+void PeqEditorItem::applyDragResult() {
+    const int grabbed = m_pressBand;
+    if (grabbed < 0 || grabbed >= BANDS_PER_CHANNEL || height() <= 0) return;
+    FilterParams out[BANDS_PER_CHANNEL];
+    bool has[BANDS_PER_CHANNEL] = {};
+    const float dx = float(m_dragOffset.x()), dy = float(m_dragOffset.y());
+
+    if (m_mode == DragQ) {
+        const float qFactor = std::pow(2.0f, -dy / 60.0f);
+        for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
+            if (!m_inDrag[b] || !usesQ(m_start[b].filter_type)) continue;
+            out[b] = m_start[b];
+            out[b].q = clampf(m_start[b].q * qFactor, kMinQ, kMaxQ);
+            has[b] = true;
+        }
+    } else {
+        const FilterParams &g0 = m_start[grabbed];
+        const Role r0 = roleOf(g0.filter_type);
+        if (r0 == LockedRole) return;
+        const float fHi = qMin(kMaxFreqLimit, m_maxFreq), fLo = qMax(kMinFreq, m_minFreq);
+        const float newFreq = clampf(freqForX(xForFreq(g0.freq) + dx), fLo, fHi);
+        const float ratio = newFreq / qMax(g0.freq, 1.0f);
+        const float dbDelta = -dy * (m_dbTop - m_dbBottom) / float(height());
+        FilterParams g = g0;
+        g.freq = newFreq;
+        if (r0 == GainRole)
+            g.gain = clampf(g0.gain + dbDelta / gainScale(g0.filter_type), -kMaxGain, kMaxGain);
+        else if (r0 == QRole)
+            g.q = clampf(std::pow(10.0f, (20.0f * std::log10(qMax(g0.q, kMinQ)) + dbDelta) / 20.0f), kMinQ, kMaxQ);
+        // A notch, all-pass or first-order cut sits at a fixed level: frequency only
+        out[grabbed] = g;
+        has[grabbed] = true;
+
+        const bool scale = m_scaleGains && r0 == GainRole && std::fabs(g0.gain) >= 0.25f;
+        const float factor = scale ? g.gain / g0.gain : 1.0f;
+        for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
+            if (!m_inDrag[b] || b == grabbed) continue;
+            const FilterParams &s = m_start[b];
+            if (roleOf(s.filter_type) == LockedRole) continue;
+            FilterParams p = s;
+            p.freq = clampf(s.freq * ratio, fLo, fHi);
+            if (usesGain(s.filter_type)) {
+                // By what the grabbed band's gain actually moved, after its
+                // clamp; a grabbed band without gain passes on the pointer's travel
+                float gain = scale ? s.gain * factor
+                           : s.gain + (r0 == GainRole ? g.gain - g0.gain
+                                                      : dbDelta / qMax(gainScale(s.filter_type), 0.05f));
+                p.gain = clampf(gain, -kMaxGain, kMaxGain);
+            }
+            out[b] = p;
+            has[b] = true;
+        }
+    }
 
     for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
-        bool moving = m_selected[b] || b == m_pressBand;
-        if (!moving || !isEditable(b)) continue;
-        const FilterParams &s = m_start[b];
-        FilterParams p = s;
-        int t = s.filter_type;
-        if (m_mode == DragQ) {
-            if (!usesQ(t)) continue;
-            p.q = clampf(s.q * std::pow(2.0f, -float(pos.y() - m_pressPos.y()) / 60.0f), kMinQ, kMaxQ);
-        } else {
-            if (roleOf(t) == LockedRole) continue;
-            p.freq = clampf(s.freq * ratio, fLo, fHi);
-            if (roleOf(t) == GainRole)
-                p.gain = clampf(s.gain + dDb / gainScale(t), -kMaxGain, kMaxGain);
-            else if (roleOf(t) == QRole)
-                p.q = clampf(std::pow(10.0f, (20.0f * std::log10(qMax(s.q, kMinQ)) + dDb) / 20.0f), kMinQ, kMaxQ);
-        }
-        if (std::memcmp(&p, &m_bands[b], sizeof(p)) != 0) {
-            m_bands[b] = p;
-            recomputeBand(b);
-            markLive(b);
-        }
+        if (!has[b] || std::memcmp(&out[b], &m_bands[b], sizeof(FilterParams)) == 0) continue;
+        m_bands[b] = out[b];
+        recomputeBand(b);
+        markLive(b);
     }
     recomputeCombined();
     updateHud();
@@ -446,10 +518,14 @@ void PeqEditorItem::nudge(float octaves, float db, float qFactor, const bool *ta
     bool any = false;
     for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
         if (!targets[b] || !isEditable(b) || roleOf(m_bands[b].filter_type) == LockedRole) continue;
-        apply(m_bands[b]);
         // Mid-drag, the drag rebuilds the bands from its start values on
         // every move: change those too, or the next move undoes this
-        if (dragging && (m_selected[b] || b == m_pressBand)) apply(m_start[b]);
+        if (dragging && m_inDrag[b]) apply(m_start[b]);
+        // A band without the value (a 6 dB shelf's Q) stays as it is
+        FilterParams p = m_bands[b];
+        apply(p);
+        if (std::memcmp(&p, &m_bands[b], sizeof(p)) == 0) continue;
+        m_bands[b] = p;
         recomputeBand(b);
         markLive(b);
         any = true;
@@ -554,19 +630,229 @@ void PeqEditorItem::setBandValue(int band, const QString &field, double value) {
     updateHud();
 }
 
-void PeqEditorItem::setBandType(int band, int type) {
-    if (band < 0 || band >= BANDS_PER_CHANNEL || !isEditable(band)) return;
-    FilterParams p = m_bands[band];
-    if (p.filter_type == type) return;
-    int old = p.filter_type;
-    p.filter_type = uint8_t(type);
-    if (!usesGain(type)) p.gain = 0.0f;
-    else if (!usesGain(old)) p.gain = 0.0f;
-    // A bell or notch keeps its width; the others start at Butterworth
-    if (type != FILTER_PEAKING && type != FILTER_NOTCH && usesQ(type)) p.q = 0.707f;
-    else if ((type == FILTER_PEAKING || type == FILTER_NOTCH) && !(old == FILTER_PEAKING || old == FILTER_NOTCH)) p.q = 1.0f;
-    commitBand(band, p);
+// "A4" = 440 Hz; "C#2+13" is C sharp 2 raised 13 cents; C4 is middle C
+// (macOS PeqValueText.parseNote). s is lower case, trimmed.
+static bool parseNote(const QString &s, double *hz) {
+    static const int base[7] = { 9, 11, 0, 2, 4, 5, 7 };      // a..g
+    if (s.isEmpty() || s[0] < 'a' || s[0] > 'g') return false;
+    int semitone = base[s[0].toLatin1() - 'a'];
+    int i = 1;
+    if (i < s.size() && s[i] == '#') { semitone += 1; i++; }
+    else if (i < s.size() && s[i] == 'b' && i + 1 < s.size() && (s[i + 1].isDigit() || s[i + 1] == '-')) { semitone -= 1; i++; }
+    QString octaveText;
+    if (i < s.size() && s[i] == '-') { octaveText += '-'; i++; }
+    while (i < s.size() && s[i].isDigit()) octaveText += s[i++];
+    bool ok = false;
+    const int octave = octaveText.toInt(&ok);
+    if (!ok) return false;
+    double cents = 0;
+    if (i < s.size()) {
+        cents = s.mid(i).toDouble(&ok);
+        if (!ok || !std::isfinite(cents)) return false;
+    }
+    const double midi = (octave + 1) * 12 + semitone + cents / 100.0;
+    *hz = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
+    return true;
+}
+
+// Plain Hz ("440"), kilohertz ("2k", "2.5 kHz") or a note (PeqValueText.parseFrequency)
+static bool parseFrequency(const QString &text, double *hz) {
+    QString s = text.trimmed().toLower();
+    if (parseNote(s, hz)) return true;
+    s.remove(' ');
+    double scale = 1;
+    if (s.endsWith("khz")) { scale = 1000; s.chop(3); }
+    else if (s.endsWith("hz")) s.chop(2);
+    if (s.endsWith('k')) { scale = 1000; s.chop(1); }
+    bool ok = false;
+    const double v = s.toDouble(&ok);
+    if (!ok || !std::isfinite(v)) return false;
+    *hz = v * scale;
+    return true;
+}
+
+// A number with an optional unit suffix, leading "q" and "+" (PeqValueText.parseNumber)
+static bool parseNumber(const QString &text, const QString &unit, double *out) {
+    QString s = text.trimmed().toLower();
+    s.remove(' ');
+    if (!unit.isEmpty() && s.endsWith(unit)) s.chop(unit.size());
+    if (s.startsWith('q')) s.remove(0, 1);
+    if (s.startsWith('+')) s.remove(0, 1);
+    bool ok = false;
+    const double v = s.toDouble(&ok);
+    if (!ok || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+bool PeqEditorItem::setBandText(int band, const QString &field, const QString &text) {
+    if (band < 0 || band >= BANDS_PER_CHANNEL || !isEditable(band)) return false;
+    const int t = m_bands[band].filter_type;
+    double v = 0;
+    if (field == "freq") { if (!parseFrequency(text, &v)) return false; }
+    else if (field == "gain") { if (!usesGain(t) || !parseNumber(text, "db", &v)) return false; }
+    else if (field == "q") { if (!usesQ(t) || !parseNumber(text, QString(), &v)) return false; }
+    else return false;
+    setBandValue(band, field, v);
+    return true;
+}
+
+// The same shape at the other order: a first-order shelf, cut or all-pass
+// for order 1, the second-order one for order 2; a bell or notch as it is
+static int typeAtOrder(int t, int order) {
+    switch (t) {
+    case FILTER_LOWSHELF: case FILTER_LOWSHELF1: return order == 1 ? FILTER_LOWSHELF1 : FILTER_LOWSHELF;
+    case FILTER_HIGHSHELF: case FILTER_HIGHSHELF1: return order == 1 ? FILTER_HIGHSHELF1 : FILTER_HIGHSHELF;
+    case FILTER_LOWPASS: case FILTER_LOWPASS1: return order == 1 ? FILTER_LOWPASS1 : FILTER_LOWPASS;
+    case FILTER_HIGHPASS: case FILTER_HIGHPASS1: return order == 1 ? FILTER_HIGHPASS1 : FILTER_HIGHPASS;
+    case FILTER_ALLPASS: case FILTER_ALLPASS1: return order == 1 ? FILTER_ALLPASS1 : FILTER_ALLPASS;
+    default: return t;
+    }
+}
+
+// Several bands changed at once, committed together
+void PeqEditorItem::commitTargets(const QVector<int> &bands, const QVector<FilterParams> &params) {
+    if (bands.isEmpty()) return;
+    for (int i = 0; i < bands.size(); i++) {
+        const int b = bands[i];
+        m_bands[b] = params[i];
+        m_changed[b] = true;
+        recomputeBand(b);
+    }
+    m_editing = true;
+    recomputeCombined();
+    commit();                             // with any live edit still pending
     updateHud();
+    update();
+}
+
+// macOS setShape: the band, or the selection it is part of, takes the
+// shape; the frequency is kept, the gain goes to 0 for a shape without
+// gain, and a shape that uses Q takes a starting Q only when the old one
+// had none
+void PeqEditorItem::setShape(int band, int type) {
+    if (band < 0 || band >= BANDS_PER_CHANNEL || !isEditable(band)) return;
+    if (type == FILTER_FLAT || type == FILTER_LINKWITZ_TRANSFORM || type >= FILTER_XOVER_FIRST) return;
+    QVector<int> bands;
+    QVector<FilterParams> params;
+    for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
+        if (!isEditable(b) || !(m_selected[band] ? m_selected[b] : b == band)) continue;
+        FilterParams p = m_bands[b];
+        const int old = p.filter_type;
+        p.filter_type = uint8_t(type);
+        // A Linkwitz Transform's gain holds fp, and a cut's is unused
+        if (!usesGain(type) || !usesGain(old)) p.gain = 0.0f;
+        if (usesQ(type) && !usesQ(old)) p.q = (type == FILTER_PEAKING || type == FILTER_NOTCH) ? 1.0f : 0.707f;
+        if (std::memcmp(&p, &m_bands[b], sizeof(p)) == 0) continue;
+        bands.append(b);
+        params.append(p);
+    }
+    commitTargets(bands, params);
+}
+
+// ── Chip wheel and drag ──
+
+bool PeqEditorItem::anySelected() const {
+    for (int b = 0; b < BANDS_PER_CHANNEL; b++) if (m_selected[b]) return true;
+    return false;
+}
+
+bool PeqEditorItem::graphWheelActive() const {
+    return m_wheelSession >= 0 && isEditable(m_wheelSession) && m_wheelClock.isValid() && m_wheelClock.elapsed() < 500;
+}
+
+bool PeqEditorItem::chipWheelActive() const {
+    return !m_chipField.isEmpty() && m_hudBand >= 0 && m_chipClock.isValid() && m_chipClock.elapsed() < 500;
+}
+
+// macOS adjusted(_:_:by:): frequency in octaves (within the view), gain in
+// dB, Q in octaves
+bool PeqEditorItem::adjusted(FilterParams &p, const QString &field, float delta) const {
+    if (field == "freq") {
+        const float fHi = qMin(kMaxFreqLimit, m_maxFreq), fLo = qMax(kMinFreq, m_minFreq);
+        p.freq = clampf(p.freq * std::pow(2.0f, delta / 100.0f), fLo, qMax(fHi, fLo));
+    } else if (field == "gain") {
+        if (!usesGain(p.filter_type)) return false;
+        p.gain = clampf(p.gain + delta * 0.1f, -kMaxGain, kMaxGain);
+    } else if (field == "q") {
+        if (!usesQ(p.filter_type)) return false;
+        p.q = clampf(p.q * std::pow(2.0f, delta / 80.0f), kMinQ, kMaxQ);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// A plain scroll over one of the chip's values changes only that value, on
+// the chip's own band. A gesture keeps its value even when the chip moves
+// and another row (or the graph) comes under the pointer.
+void PeqEditorItem::chipWheelField(const QString &field, float delta, bool fine) {
+    const int b = m_hudBand;
+    if (b < 0 || !isEditable(b)) return;
+    const QString locked = chipWheelActive() ? m_chipField : field;
+    m_chipField = locked;
+    m_chipClock.restart();
+    m_wheelSession = -1;
+    FilterParams p = m_bands[b];
+    if (!adjusted(p, locked, delta * (fine ? 0.12f : 1.0f) * 0.5f)) return;
+    if (std::memcmp(&p, &m_bands[b], sizeof(p)) == 0) return;
+    m_bands[b] = p;
+    recomputeBand(b);
+    markLive(b);
+    recomputeCombined();
+    if (m_mode != DragDot && m_mode != DragQ) m_wheelCommit.start();
+    updateHud();
+    update();
+}
+
+static float wheelDelta(qreal angleY, qreal pixelY) {
+    // A notch of a mouse wheel counts 8 (as on macOS); a touchpad is finer
+    return pixelY == 0 ? float(angleY) / 120.0f * 8.0f : float(pixelY) * 0.5f;
+}
+
+void PeqEditorItem::chipWheel(const QString &field, qreal angleY, qreal pixelY, int modifiers) {
+    if (!m_active || m_hudBand < 0) return;
+    const Qt::KeyboardModifiers mods(modifiers);
+    const float delta = wheelDelta(angleY, pixelY);
+    // Over a value, unless Ctrl asks for gain or a gesture begun on the graph
+    // is still running (the chip followed its dot under the pointer)
+    if (!field.isEmpty() && !(mods & Qt::ControlModifier) && !graphWheelActive()) {
+        chipWheelField(field, delta, mods & Qt::ShiftModifier);
+        return;
+    }
+    // Ctrl-scroll anywhere on the chip is gain, on the whole selection
+    int b;
+    if ((m_mode == DragDot || m_mode == DragQ) && m_pressBand >= 0) b = m_pressBand;
+    else if (graphWheelActive() && (!anySelected() || m_selected[m_wheelSession])) b = m_wheelSession;
+    else b = anySelected() && chipPin() >= 0 ? chipPin() : m_hudBand;
+    m_chipField.clear();
+    wheelBand(b, delta, mods);
+}
+
+void PeqEditorItem::chipAdjust(const QString &field, qreal delta, int phase) {
+    if (phase == 0) {
+        if (!m_active || m_hudBand < 0 || !isEditable(m_hudBand)) { m_chipBand = -1; return; }
+        m_wheelCommit.stop();             // the release commits
+        m_chipBand = m_hudBand;
+        m_chipStart = m_bands[m_chipBand];
+        return;
+    }
+    const int b = m_chipBand;
+    if (b < 0 || !isEditable(b)) return;
+    if (phase == 1) {
+        FilterParams p = m_chipStart;
+        if (!adjusted(p, field, float(delta))) return;
+        if (std::memcmp(&p, &m_bands[b], sizeof(p)) == 0) return;
+        m_bands[b] = p;
+        recomputeBand(b);
+        markLive(b);
+        recomputeCombined();
+        updateHud();
+        update();
+    } else {
+        m_chipBand = -1;
+        commit();
+    }
 }
 
 void PeqEditorItem::toggleBypass(int band) {
@@ -595,12 +881,17 @@ void PeqEditorItem::createShape(int type, double freq, double gain) {
 
 void PeqEditorItem::selectBand(int band, bool toggle, bool range) {
     if (band < 0 || band >= BANDS_PER_CHANNEL || !isEditable(band)) return;
-    if (range && m_anchor >= 0) {
-        // Range in frequency order from the anchor
-        float a = m_bands[m_anchor].freq, z = m_bands[band].freq;
-        if (a > z) std::swap(a, z);
-        for (int b = 0; b < BANDS_PER_CHANNEL; b++)
-            if (isEditable(b) && m_bands[b].freq >= a && m_bands[b].freq <= z) m_selected[b] = true;
+    if (range && m_anchor >= 0 && isEditable(m_anchor)) {
+        // The run in frequency order from the anchor replaces the selection;
+        // the anchor stays put, so a second Shift-click reshapes it
+        QVector<int> order;
+        for (int b = 0; b < BANDS_PER_CHANNEL; b++) if (isEditable(b)) order.append(b);
+        std::sort(order.begin(), order.end(), [this](int a, int z) {
+            return m_bands[a].freq != m_bands[z].freq ? m_bands[a].freq < m_bands[z].freq : a < z;
+        });
+        const int i = order.indexOf(m_anchor), j = order.indexOf(band);
+        std::memset(m_selected, 0, sizeof(m_selected));
+        for (int k = qMin(i, j); k <= qMax(i, j); k++) m_selected[order[k]] = true;
     } else if (toggle) {
         m_selected[band] = !m_selected[band];
         m_anchor = band;
@@ -728,31 +1019,11 @@ void PeqEditorItem::invertGainSelection() {
     update();
 }
 
-void PeqEditorItem::setOrderSelection(int order) {
-    auto swapOrder = [order](int t) {
-        switch (t) {
-        case FILTER_LOWSHELF: case FILTER_LOWSHELF1: return order == 1 ? FILTER_LOWSHELF1 : FILTER_LOWSHELF;
-        case FILTER_HIGHSHELF: case FILTER_HIGHSHELF1: return order == 1 ? FILTER_HIGHSHELF1 : FILTER_HIGHSHELF;
-        case FILTER_LOWPASS: case FILTER_LOWPASS1: return order == 1 ? FILTER_LOWPASS1 : FILTER_LOWPASS;
-        case FILTER_HIGHPASS: case FILTER_HIGHPASS1: return order == 1 ? FILTER_HIGHPASS1 : FILTER_HIGHPASS;
-        case FILTER_ALLPASS: case FILTER_ALLPASS1: return order == 1 ? FILTER_ALLPASS1 : FILTER_ALLPASS;
-        default: return t;
-        }
-    };
-    QVector<int> bands; QVector<FilterParams> params;
-    for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
-        if (!m_selected[b]) continue;
-        int t = swapOrder(m_bands[b].filter_type);
-        if (t == m_bands[b].filter_type) continue;
-        m_bands[b].filter_type = uint8_t(t);
-        recomputeBand(b);
-        bands.append(b); params.append(m_bands[b]);
-    }
-    if (bands.isEmpty()) return;
-    recomputeCombined();
-    m_bridge->commitBands(m_channel, bands, params);
-    updateHud();
-    update();
+// The band menu's Slope / Order: every band it acts on takes the
+// right-clicked band's shape at the chosen order (macOS bandMenu)
+void PeqEditorItem::setOrderSelection(int band, int order) {
+    if (band < 0 || band >= BANDS_PER_CHANNEL || !isEditable(band)) return;
+    setShape(band, typeAtOrder(m_bands[band].filter_type, order));
 }
 
 // ── Mouse ──
@@ -760,6 +1031,8 @@ void PeqEditorItem::setOrderSelection(int order) {
 void PeqEditorItem::mousePressEvent(QMouseEvent *e) {
     if (!m_active) { e->ignore(); return; }
     forceActiveFocus(Qt::MouseFocusReason);
+    // A click on the graph closes the chip's shape page without changing anything
+    if (m_hudShapePage) emit closeShapePageRequested();
     QPointF p = e->localPos();
     int b = dotAt(p);
     if (e->button() == Qt::RightButton) {
@@ -788,8 +1061,9 @@ void PeqEditorItem::mousePressEvent(QMouseEvent *e) {
         m_cardOpen = true;
         m_cardPoint = p;
         setHover(-1, -1);
-        float db = dbForY(p.y());
-        emit shapeCardRequested(p.x(), p.y(), freqForX(p.x()), db - m_offset, db >= 0);
+        // Boost or cut by the new band's gain, which decides its chip's side
+        const float gain = dbForY(p.y()) - m_offset;
+        emit shapeCardRequested(p.x(), p.y(), freqForX(p.x()), gain, gain >= 0);
         update();
     } else {
         // On the curve with a band free, a drag pulls a new band out of it
@@ -852,8 +1126,13 @@ void PeqEditorItem::mouseMoveEvent(QMouseEvent *e) {
         bool before[BANDS_PER_CHANNEL];
         std::memcpy(before, m_selected, sizeof(before));
         if (!m_marqueeAdd) std::memset(m_selected, 0, sizeof(m_selected));
+        int first = -1;                   // the lowest in frequency inside becomes the anchor
         for (int b = 0; b < BANDS_PER_CHANNEL; b++)
-            if (isEditable(b) && m_marquee.contains(dotPos(b))) m_selected[b] = true;
+            if (isEditable(b) && m_marquee.contains(dotPos(b))) {
+                m_selected[b] = true;
+                if (first < 0 || m_bands[b].freq < m_bands[first].freq) first = b;
+            }
+        if (first >= 0) m_anchor = first;
         if (std::memcmp(before, m_selected, sizeof(before)) != 0) { emit selectionChanged(); kickEase(); }
         update();
     }
@@ -911,8 +1190,9 @@ void PeqEditorItem::hoverMoveEvent(QHoverEvent *e) {
     m_pointerInside = true;
     if (m_cardOpen) return;               // only the card responds while it's up
     int b = dotAt(m_pointer);
-    // Moving the pointer hands the chip back from the wheeled band
-    if (m_wheelBand >= 0) { m_wheelBand = -1; updateHud(); }
+    // Moving the pointer hands the chip back from the wheeled band (a hover
+    // event while the pointer stays put, as the scene changes, doesn't)
+    if (m_wheelBand >= 0 && e->posF() != e->oldPosF()) { m_wheelBand = -1; updateHud(); }
     setHover(b, b >= 0 ? b : lobeAt(m_pointer));
     setCursor(b >= 0 || (firstFreeBand() >= 0 && nearCurve(m_pointer)) ? Qt::OpenHandCursor : Qt::ArrowCursor);
     update();
@@ -925,38 +1205,98 @@ void PeqEditorItem::hoverLeaveEvent(QHoverEvent *) {
     update();
 }
 
-void PeqEditorItem::wheelEvent(QWheelEvent *e) {
-    if (!m_active) { e->ignore(); return; }
-    QPointF p = e->position();
-    int b = dotAt(p);
-    if (b < 0) b = lobeAt(p);
-    if (b < 0) { e->ignore(); return; }
-    // The wheel acts on the whole selection when the band is part of it,
-    // else on the band alone; either way the selection stays as it is
-    bool targets[BANDS_PER_CHANNEL] = {};
-    if (m_selected[b]) std::memcpy(targets, m_selected, sizeof(targets));
-    else targets[b] = true;
+// The band a wheel event adjusts (macOS handleWheel). A gesture stays with
+// the band it started on, even when Ctrl-wheel gain moves the dot away from
+// the pointer. An explicit selection owns the wheel: wherever the wheel
+// would adjust a band, it adjusts the selection, so drifting over another
+// band cannot switch to it; choosing another band takes a click.
+int PeqEditorItem::wheelTarget(const QPointF &p) const {
+    if ((m_mode == DragDot || m_mode == DragQ) && m_pressBand >= 0) return m_pressBand;
+    const int owner = anySelected() ? chipPin() : -1;
+    if (graphWheelActive() && (owner < 0 || m_selected[m_wheelSession])) return m_wheelSession;
+    int under = dotAt(p);
+    if (under < 0) under = lobeAt(p);
+    if (under < 0) return -1;
+    return owner >= 0 ? owner : under;
+}
+
+// One wheel step on band b: Q (plain) or gain (Ctrl), Shift fine, on the
+// whole selection when b is part of it. A 6 dB shelf or cut and a 180°
+// all-pass have no Q, so a plain scroll leaves them as they are.
+void PeqEditorItem::wheelBand(int b, float delta, Qt::KeyboardModifiers mods) {
+    if (b < 0 || !isEditable(b)) return;
+    m_wheelSession = b;
+    m_wheelClock.restart();
+    m_chipField.clear();
     m_wheelBand = b;
     if (m_hover < 0) setHover(m_hoverDot, b);
-    // A notch of a mouse wheel counts 8 (as on macOS); a touchpad is finer
-    float delta = e->pixelDelta().isNull() ? e->angleDelta().y() / 120.0f * 8.0f : e->pixelDelta().y() * 0.5f;
-    if (e->modifiers() & Qt::ShiftModifier) delta *= 0.12f;
-    if (e->modifiers() & Qt::ControlModifier) nudge(0, delta * 0.05f, 1, targets);
-    else nudge(0, 0, std::pow(2.0f, delta / 100.0f), targets);
+    if (mods & Qt::ShiftModifier) delta *= 0.12f;
+    if (delta != 0) {
+        bool targets[BANDS_PER_CHANNEL] = {};
+        if (m_selected[b]) std::memcpy(targets, m_selected, sizeof(targets));
+        else targets[b] = true;
+        if (mods & Qt::ControlModifier) nudge(0, delta * 0.05f, 1, targets);
+        else nudge(0, 0, std::pow(2.0f, delta / 100.0f), targets);
+    }
     updateHud();
+}
+
+void PeqEditorItem::wheelEvent(QWheelEvent *e) {
+    if (!m_active) { e->ignore(); return; }
+    const bool begins = e->phase() == Qt::ScrollBegin;     // a new touchpad gesture picks afresh
+    if (begins) { m_wheelSession = -1; m_chipField.clear(); }
+    const float delta = wheelDelta(e->angleDelta().y(), e->pixelDelta().y());
+    // A gesture begun on a chip value keeps that value, even when the chip
+    // has moved out from under the pointer, until Ctrl asks for gain
+    if (!(e->modifiers() & Qt::ControlModifier) && chipWheelActive()) {
+        chipWheelField(m_chipField, delta, e->modifiers() & Qt::ShiftModifier);
+        e->accept();
+        return;
+    }
+    const int b = wheelTarget(e->position());
+    if (b < 0) {
+        // Empty graph: the page scrolls, or the dB labels zoom, beneath
+        m_wheelSession = -1;
+        e->ignore();
+        return;
+    }
+    wheelBand(b, delta, e->modifiers());
     e->accept();
+}
+
+void PeqEditorItem::keyReleaseEvent(QKeyEvent *e) {
+    // Ctrl released mid-drag: the gains move by the same dB again, at once
+    if (m_mode == DragDot && (e->key() == Qt::Key_Control || e->key() == Qt::Key_Meta) && !e->isAutoRepeat()) {
+        m_scaleGains = false;
+        applyDragResult();
+        return;
+    }
+    e->ignore();
 }
 
 void PeqEditorItem::keyPressEvent(QKeyEvent *e) {
     if (!m_active) { e->ignore(); return; }
+    // Ctrl pressed mid-drag: scale the selection's gains, without moving
+    if (m_mode == DragDot && (e->key() == Qt::Key_Control || e->key() == Qt::Key_Meta)) {
+        if (!m_scaleGains) { m_scaleGains = true; applyDragResult(); }
+        return;
+    }
     bool shift = e->modifiers() & Qt::ShiftModifier;
-    bool any = false;
-    for (int b = 0; b < BANDS_PER_CHANNEL; b++) any = any || m_selected[b];
+    bool any = anySelected();
     switch (e->key()) {
     case Qt::Key_Delete: case Qt::Key_Backspace:
         deleteSelection(); break;
     case Qt::Key_Escape:
-        if (any) deselectAll(); else e->ignore();
+        // The chip's shape page closes first; then the selection clears and
+        // the chip hides at once
+        if (m_hudShapePage) { emit closeShapePageRequested(); break; }
+        if (any) {
+            m_lingerBand = -1;
+            m_lingerTimer.stop();
+            deselectAll();
+        } else {
+            e->ignore();
+        }
         break;
     case Qt::Key_A:
         if (e->modifiers() & Qt::ControlModifier) selectAll(); else e->ignore();
@@ -980,11 +1320,16 @@ void PeqEditorItem::keyPressEvent(QKeyEvent *e) {
     case Qt::Key_Up: case Qt::Key_Down: {
         if (!any) { e->ignore(); break; }
         float dir = e->key() == Qt::Key_Up ? 1.0f : -1.0f;
-        // Gain, or Q with Alt (and for bands without gain)
-        bool q = e->modifiers() & Qt::AltModifier;
-        if (!q) { bool gainAny = false; for (int b = 0; b < BANDS_PER_CHANNEL; b++) if (m_selected[b] && usesGain(m_bands[b].filter_type)) gainAny = true; q = !gainAny; }
-        if (q) nudge(0, 0, std::pow(2.0f, dir * (shift ? 0.02f : 0.1f)));
-        else nudge(0, dir * (shift ? 0.1f : 0.5f), 1);
+        // Gain, or Q with Alt; each band without gain changes its Q instead
+        bool gainTargets[BANDS_PER_CHANNEL] = {}, qTargets[BANDS_PER_CHANNEL] = {};
+        const bool alt = e->modifiers() & Qt::AltModifier;
+        for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
+            if (!m_selected[b]) continue;
+            if (alt || !usesGain(m_bands[b].filter_type)) qTargets[b] = true;
+            else gainTargets[b] = true;
+        }
+        nudge(0, 0, std::pow(2.0f, dir * (shift ? 0.02f : 0.1f)), qTargets);
+        nudge(0, dir * (shift ? 0.1f : 0.5f), 1, gainTargets);
         break;
     }
     default:
@@ -1187,17 +1532,21 @@ void PeqEditorItem::drawReadouts(QPainter *p) {
     }
     bool overEmpty = m_pointerInside && m_hoverDot < 0 && m_mode != DragDot && m_mode != DragQ && m_mode != Marquee;
     if (overEmpty) {
-        if (m_showFreqReadout) {
-            QString t = freqText(freqForX(m_pointer.x()));
+        auto bottomPill = [&](const QString &t) {
             qreal w = p->fontMetrics().horizontalAdvance(t) + 12;
             pill(QRectF(qBound(2.0, m_pointer.x() - w / 2, width() - w - 2), height() - 18, w, 16), t);
-        }
-        if (m_showLevelReadout) {
-            QString t = QString::asprintf("%+.1f dB", dbForY(m_pointer.y()));
-            qreal w = p->fontMetrics().horizontalAdvance(t) + 12;
-            pill(QRectF(2, qBound(2.0, m_pointer.y() - 8, height() - 18), w, 16), t);
-        }
-        if (firstFreeBand() >= 0) {
+        };
+        if (firstFreeBand() < 0) {
+            // Nothing can be added: the bottom label says so, even with the
+            // frequency readout off, and the level is not shown
+            bottomPill(QString("All %1 bands in use").arg(BANDS_PER_CHANNEL));
+        } else {
+            if (m_showFreqReadout) bottomPill(freqText(freqForX(m_pointer.x())));
+            if (m_showLevelReadout) {
+                QString t = QString::asprintf("%+.1f dB", dbForY(m_pointer.y()));
+                qreal w = p->fontMetrics().horizontalAdvance(t) + 12;
+                pill(QRectF(2, qBound(2.0, m_pointer.y() - 8, height() - 18), w, 16), t);
+            }
             p->setPen(Qt::NoPen);
             p->setBrush(QColor(255, 255, 255, 77));
             p->drawEllipse(m_pointer, kDotRadius, kDotRadius);

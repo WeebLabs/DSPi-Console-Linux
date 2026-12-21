@@ -232,10 +232,14 @@ fn a_remote_radio_set_is_denied_but_the_local_ui_may() {
     open_local(&r.hub);
     let admin = open(&r.hub, Role::Admin);
     let radio = CmdRequest::for_command(1, 0, 0x0D10, Direction::Set, 0, 1, vec![1]);
+    // The admin's session started the snapshot warm read, which reaches the
+    // board on its own thread: count only the RADIO writes.
+    let radio_writes = || d.command_ids().iter().filter(|&&id| id == 0x0D10).count();
     assert_eq!(r.hub.run(radio.clone(), admin.id(), WAIT).status, LinkStatus::DENIED);
-    assert!(d.requests().is_empty());
+    assert_eq!(radio_writes(), 0);
     let local = r.hub.run(radio, LOCAL, WAIT).status;
     assert_ne!(local, LinkStatus::DENIED, "the local UI owns the radio");
+    assert_eq!(radio_writes(), 1, "only the local write reached the board");
     // A RADIO read is not a write.
     let read = CmdRequest::for_command(1, 0, 0x0D10, Direction::Get, 0, 1, vec![]);
     assert!(!is_radio_set(&read));
@@ -826,30 +830,47 @@ fn a_failed_warm_read_is_retried() {
 fn a_cold_cache_is_read_on_demand_as_the_asking_session() {
     let r = rig_with(HubConfig { snapshot_retry_delays: vec![], ..config() });
     let d = device("E46058388B1A2E2C");
-    d.refuse(cmd::STORE_ALL_PARAMS_CHUNK, Direction::Get, LinkStatus::TIMEOUT);
+    // The blob read times out while `refusing`; `refused` counts the reads
+    // answered so, at the moment the board decides (warm reads run on the
+    // router's thread, so the test waits for them by this count).
+    let refusing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (on, n) = (Arc::clone(&refusing), Arc::clone(&refused));
+    d.set_handler(move |req| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let blob = req.command_id() == cmd::STORE_ALL_PARAMS_CHUNK && req.direction == Direction::Get;
+        (blob && on.load(SeqCst)).then(|| {
+            n.fetch_add(1, SeqCst);
+            crate::link::frames::CmdResponse { tag: req.tag, status: LinkStatus::TIMEOUT, payload: vec![] }
+        })
+    });
+    let refusals = || refused.load(std::sync::atomic::Ordering::SeqCst);
+    let set_refusing = |on: bool| refusing.store(on, std::sync::atomic::Ordering::SeqCst);
     r.hub.attach_device(d.clone());
     let s = open(&r.hub, Role::Viewer);
-    assert!(wait_until(|| chunk_reads(&d) == 1));
+    assert!(wait_until(|| refusals() == 1));
     std::thread::sleep(Duration::from_millis(30));
     assert!(r.hub.current_snapshot().is_none(), "the warm read failed and is not retried");
+    assert_eq!(chunk_reads(&d), 1);
     assert_eq!(snapshot_of(&r.hub, 0, s.id()).unwrap_err(), LinkStatus::TIMEOUT, "a failure answers its status");
-    d.clear_refusals();
+    set_refusing(false);
     let snap = snapshot_of(&r.hub, 0, s.id()).unwrap();
     assert_eq!(snap.wire_version, 32);
     assert!(r.hub.current_snapshot().is_some(), "the on-demand read warms the cache");
-    // As the asking session: a lock applies. The warm read the re-attach
-    // starts is refused before the attach, so it cannot land a snapshot
-    // first (it runs as the hub, which a lock does not stop).
-    d.refuse(cmd::STORE_ALL_PARAMS_CHUNK, Direction::Get, LinkStatus::TIMEOUT);
+    // As the asking session: a lock applies. The hub's own warm reads (one
+    // from the re-attach, one from the holder's session opening on a cold
+    // cache) run as the hub, which a lock does not stop: they are refused,
+    // and waited for, before the board would answer.
+    set_refusing(true);
     r.hub.detach_device();
-    let before = chunk_reads(&d);
+    let before = refusals();
     r.hub.attach_device(d.clone());
-    assert!(wait_until(|| chunk_reads(&d) > before), "the warm read ran");
     let holder = open(&r.hub, Role::Control);
+    assert!(wait_until(|| refusals() == before + 2), "both warm reads ran");
     assert_eq!(r.hub.acquire_lock(holder.id(), 0, Duration::from_secs(30)), LinkStatus::OK);
     assert!(r.hub.current_snapshot().is_none());
     // The board would answer now: only the lock stops the read.
-    d.clear_refusals();
+    set_refusing(false);
     assert_eq!(snapshot_of(&r.hub, 0, s.id()).unwrap_err(), LinkStatus::LOCKED);
 }
 
@@ -1251,7 +1272,9 @@ fn shutdown_closes_everything() {
     assert!(!s.is_open());
 }
 
-/// The hub holds no strong references to itself: dropping it ends it.
+/// The hub holds no strong references to itself: dropping it ends it. Its
+/// worker threads hold only weak ones, upgraded for a moment while they run,
+/// so the last of those may still be finishing when the test's own goes.
 #[test]
 fn the_hub_is_freed_when_dropped() {
     let r = rig();
@@ -1260,5 +1283,5 @@ fn the_hub_is_freed_when_dropped() {
     let weak = Arc::downgrade(&r.hub);
     r.hub.shutdown();
     drop(r.hub);
-    assert!(weak.upgrade().is_none());
+    assert!(wait_until(|| weak.upgrade().is_none()));
 }

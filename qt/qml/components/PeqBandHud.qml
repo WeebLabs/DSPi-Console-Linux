@@ -2,13 +2,15 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 
 // The on-graph band panel: shape button (opens the shape card), bypass, and
-// the band's values, editable by typing or the wheel. Placed above a boost
-// or below a cut, kept inside the graph; held open while the pointer is on it.
+// the band's values: drag one up or down, scroll over it, or double-click it
+// to type. Placed on the side of the dot away from 0 dB, kept inside the
+// graph; held open while the pointer is on it.
 Rectangle {
     id: hud
     property var editor                  // PeqEditorItem
     // The shape page replaces the values while choosing a shape
     property bool shapePage: false
+    onShapePageChanged: if (editor) editor.hudShapePage = shapePage
     onBandChanged: { shapePage = false; shapeChooser.reset() }
     // Held open while the pointer is on it, a shape is being picked, or a value typed
     readonly property bool held: shapePage || hoverHandler.hovered || freqField.editing || gainField.editing || qField.editing
@@ -16,6 +18,14 @@ Rectangle {
     Connections {
         target: hud.editor
         function onEditFrequencyRequested() { if (!hud.linkwitz) freqField.beginEdit() }
+        function onCloseShapePageRequested() { hud.shapePage = false }
+    }
+    // Tab / Shift+Tab apply the value and move to the next or previous one
+    function tabFrom(field, backwards) {
+        var list = [freqField, gainField, qField].filter(function (f) { return f.parent.visible })
+        var i = list.indexOf(field)
+        if (i < 0 || list.length < 2) return
+        list[(i + (backwards ? list.length - 1 : 1)) % list.length].beginEdit()
     }
 
     readonly property var v: editor ? editor.hudValues : ({})
@@ -39,24 +49,28 @@ Rectangle {
     opacity: editor && editor.active && band >= 0 ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: hud.opacity > 0 ? 150 : 120 } }
 
-    // Position by the dot: above a boost, below a cut, then the sides
+    // Position by the dot (macOS panelFrame): on the side away from 0 dB,
+    // above a dot at or above it and below one under it; where there isn't
+    // room, to the right, then the left, then the other side; always inside
+    // the graph
     readonly property point dot: editor ? editor.hudPoint : Qt.point(0, 0)
     readonly property real gap: 16
-    x: {
-        if (!editor) return 0
-        var fits = dot.y - gap - height >= 4 && dot.y + gap + height <= editor.height - 4
-        var px = fits || (editor.hudBoost ? dot.y - gap - height >= 4 : dot.y + gap + height <= editor.height - 4)
-                 ? dot.x - width / 2
-                 : (dot.x + gap + width < editor.width ? dot.x + gap : dot.x - gap - width)
-        return Math.max(4, Math.min(px, editor.width - width - 4))
+    readonly property point spot: {
+        if (!editor) return Qt.point(0, 0)
+        var w = width, h = height, ax = 4, ay = 4, aw = editor.width - 8, ah = editor.height - 8
+        function cx(x) { return Math.min(Math.max(x, ax), Math.max(ax + aw - w, ax)) }
+        function cy(y) { return Math.min(Math.max(y, ay), Math.max(ay + ah - h, ay)) }
+        function inside(r) { return r.x >= ax && r.y >= ay && r.x + w <= ax + aw && r.y + h <= ay + ah }
+        var above = { x: cx(dot.x - w / 2), y: dot.y - gap - h }, below = { x: cx(dot.x - w / 2), y: dot.y + gap }
+        var right = { x: dot.x + gap, y: cy(dot.y - h / 2) }, left = { x: dot.x - gap - w, y: cy(dot.y - h / 2) }
+        var order = editor.hudBoost ? [above, right, left, below] : [below, right, left, above], pick = order[0]
+        for (var i = 0; i < order.length; i++) if (inside(order[i])) { pick = order[i]; break }
+        return Qt.point(cx(pick.x), cy(pick.y))
     }
-    y: {
-        if (!editor) return 0
-        var above = dot.y - gap - height, below = dot.y + gap
-        var py = editor.hudBoost ? (above >= 4 ? above : below) : (below + height <= editor.height - 4 ? below : above)
-        if (py < 4 || py + height > editor.height - 4) py = dot.y - height / 2
-        return Math.max(4, Math.min(py, editor.height - height - 4))
-    }
+    // The shape page holds still where it opened: a pick moves the dot
+    property point pagedSpot: Qt.point(0, 0)
+    x: shapePage ? pagedSpot.x : spot.x
+    y: shapePage && editor ? Math.max(4, Math.min(pagedSpot.y, editor.height - height - 4)) : spot.y
 
     // Soft shadow
     Repeater {
@@ -77,6 +91,14 @@ Rectangle {
         id: hoverHandler
     }
 
+    // The wheel anywhere on the chip but its values acts as over its band on
+    // the graph: Q, or gain with Ctrl, on the selection it belongs to
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.NoButton
+        onWheel: hud.editor.chipWheel("", wheel.angleDelta.y, wheel.pixelDelta.y, wheel.modifiers)
+    }
+
     PeqShapeChooser {
         id: shapeChooser
         visible: hud.shapePage
@@ -85,7 +107,37 @@ Rectangle {
         markColor: isMacOS ? (hud.bypass ? Qt.rgba(1, 1, 1, 0.4) : hud.tint) : hud.tint
         backTip: "Back to the band"
         onBack: hud.shapePage = false
-        onPicked: { hud.editor.setBandType(hud.band, type); hud.shapePage = false }
+        // The band, or the whole selection it is part of
+        onPicked: { hud.editor.setShape(hud.band, type); hud.shapePage = false }
+    }
+
+    // Over a value: drag up or down to change it (Shift fine), scroll over it
+    // (only that value, on this band; Ctrl-scroll is the selection's gain),
+    // double-click to type
+    component ValueGrip: MouseArea {
+        property var field                // the ValueField
+        property string key: ""           // "freq", "gain", "q"
+        property real lastY: 0
+        property real travel: 0
+        anchors.fill: field
+        enabled: !field.editing
+        cursorShape: Qt.SizeVerCursor
+        onPressed: {
+            lastY = mapToGlobal(mouse.x, mouse.y).y
+            travel = 0
+            hud.editor.chipAdjust(key, 0, 0)
+        }
+        onPositionChanged: {
+            // Screen position: the chip follows the dot as the value changes
+            var y = mapToGlobal(mouse.x, mouse.y).y
+            travel += (lastY - y) * ((mouse.modifiers & Qt.ShiftModifier) ? 0.12 : 1)
+            lastY = y
+            hud.editor.chipAdjust(key, travel, 1)
+        }
+        onReleased: hud.editor.chipAdjust(key, travel, 2)
+        onCanceled: hud.editor.chipAdjust(key, travel, 2)
+        onDoubleClicked: field.beginEdit()
+        onWheel: hud.editor.chipWheel(key, wheel.angleDelta.y, wheel.pixelDelta.y, wheel.modifiers)
     }
 
     // Header: shape button and bypass
@@ -123,7 +175,7 @@ Rectangle {
                 hoverEnabled: true
                 enabled: !hud.linkwitz
                 cursorShape: Qt.PointingHandCursor
-                onClicked: { shapeChooser.reset(); hud.shapePage = true }
+                onClicked: { shapeChooser.reset(); hud.pagedSpot = hud.spot; hud.shapePage = true }
             }
             ToolTip.visible: shapeMouse.containsMouse
             ToolTip.delay: 600
@@ -198,15 +250,22 @@ Rectangle {
                 fieldWidth: 44
                 height: 18
                 fontSize: 10
-                plainWheel: true
+                wheelEnabled: false
+                rawText: true
+                tabSignals: true
                 suffix: parent.khz ? "kHz" : "Hz"
                 decimals: parent.khz ? 2 : 1
-                wheelStep: parent.khz ? 0.05 : 1
-                minValue: parent.khz ? 1 : 10
-                maxValue: parent.khz ? 21.6 : 21600
                 value: parent.khz ? hud.v.freq / 1000 : (hud.v.freq || 0)
-                onValueEdited: hud.editor.setBandValue(hud.band, "freq", parent.khz && newValue < 1000 ? newValue * 1000 : newValue)
+                // Hz, "2k", "2.5 kHz", or a note ("A4", "C#2+13"); a bare
+                // number under 1000 in a kHz field means kHz
+                onTextEntered: {
+                    var t = text
+                    if (parent.khz && /^\s*\+?(\d+\.?\d*|\.\d+)\s*$/.test(t) && parseFloat(t) < 1000) t = t.trim() + "k"
+                    hud.editor.setBandText(hud.band, "freq", t)
+                }
+                onTabbed: hud.tabFrom(freqField, backwards)
             }
+            ValueGrip { field: freqField; key: "freq" }
         }
         Item {
             visible: hud.v.usesGain === true
@@ -220,15 +279,16 @@ Rectangle {
                 fieldWidth: 44
                 height: 18
                 fontSize: 10
-                plainWheel: true
+                wheelEnabled: false
+                rawText: true
+                tabSignals: true
                 suffix: "dB"
                 decimals: 1
-                wheelStep: 0.5
-                minValue: -30
-                maxValue: 30
                 value: hud.v.gain || 0
-                onValueEdited: hud.editor.setBandValue(hud.band, "gain", newValue)
+                onTextEntered: hud.editor.setBandText(hud.band, "gain", text)
+                onTabbed: hud.tabFrom(gainField, backwards)
             }
+            ValueGrip { field: gainField; key: "gain" }
         }
         Item {
             visible: hud.v.usesQ === true
@@ -242,15 +302,16 @@ Rectangle {
                 fieldWidth: 44
                 height: 18
                 fontSize: 10
-                plainWheel: true
+                wheelEnabled: false
+                rawText: true
+                tabSignals: true
                 suffix: "Q"
                 decimals: 2
-                wheelStep: 0.05
-                minValue: 0.1
-                maxValue: 20
                 value: hud.v.q || 0.707
-                onValueEdited: hud.editor.setBandValue(hud.band, "q", newValue)
+                onTextEntered: hud.editor.setBandText(hud.band, "q", text)
+                onTabbed: hud.tabFrom(qField, backwards)
             }
+            ValueGrip { field: qField; key: "q" }
         }
         ReadRow { visible: hud.firstOrderCut; label: "Slope"; value: "6 dB/oct" }
         ReadRow { visible: hud.type === 8; label: "Order"; value: "1st" }

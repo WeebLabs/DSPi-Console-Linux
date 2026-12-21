@@ -7,7 +7,16 @@ import QtQuick.Controls 2.15
 // click outside cancels (chosen("cancel")), Enter picks the primary button.
 // hasInput adds a text field under the message (inputText), focused and
 // selected on open (e.g. Rename). checks adds tick boxes under that:
-// [{ key, text, checked, detail? }]; checkedKeys has the ticked keys.
+// [{ key, text, checked, detail?, enabled?, indent?, requires? }] (a
+// disabled box is greyed and can't change; `requires` names a key whose box
+// must be ticked for this one to be usable); checkedKeys has the ticked keys.
+// note: a secondary paragraph under the message. longMessage: the message
+// scrolls inside the dialog when it is long, and can be selected and copied.
+// progress >= 0: a progress bar under the message (progressBusy: sliding,
+// for a wait of unknown length). holdOpen: Esc, a click outside or a button
+// only emit chosen(key); the caller closes the dialog (a run's progress,
+// which only the run's end may close). enterChoosesPrimary: false when Enter
+// must not press the primary button (Restore replaces a device's presets).
 Popup {
     id: dlg
     property string title: ""
@@ -36,7 +45,16 @@ Popup {
     property var inputValidator: null
     property string inputCaption: ""
     property bool primaryEnabled: true
+    property string note: ""
+    property bool longMessage: false
+    property real progress: -1
+    property bool progressBusy: false
+    property bool holdOpen: false
+    property bool enterChoosesPrimary: true
     signal chosen(string key)
+    function checkUsable(c) {
+        return c.enabled !== false && (!c.requires || checkedKeys.indexOf(c.requires) >= 0)
+    }
 
     parent: Overlay.overlay
     anchors.centerIn: parent
@@ -44,13 +62,19 @@ Popup {
     padding: 22
     modal: true
     focus: true
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: holdOpen ? Popup.NoAutoClose : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
 
     property bool answered: false
     onAboutToShow: answered = false
     onOpened: if (hasInput) { input.forceActiveFocus(); input.selectAll() }
-    onClosed: if (!answered) chosen("cancel")
-    function choose(key) { if (answered) return; answered = true; close(); chosen(key) }
+    onClosed: if (!answered && !holdOpen) chosen("cancel")
+    function choose(key) {
+        if (holdOpen) { chosen(key); return }
+        if (answered) return
+        answered = true
+        close()
+        chosen(key)
+    }
 
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
 
@@ -86,8 +110,9 @@ Popup {
     contentItem: Column {
         spacing: 18
         focus: true
-        Keys.onReturnPressed: dlg.choosePrimary()
-        Keys.onEnterPressed: dlg.choosePrimary()
+        Keys.onReturnPressed: if (dlg.enterChoosesPrimary) dlg.choosePrimary()
+        Keys.onEnterPressed: if (dlg.enterChoosesPrimary) dlg.choosePrimary()
+        Keys.onEscapePressed: if (dlg.holdOpen) dlg.chosen("cancel")
 
         Row {
             width: parent.width
@@ -118,13 +143,90 @@ Popup {
                 Text {
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    visible: dlg.message !== ""
+                    visible: dlg.message !== "" && !dlg.longMessage
                     text: dlg.message
                     font.pixelSize: 13
                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.65)
                     // A message may carry a link (<a href>), e.g. release notes
                     linkColor: isMacOS ? MacColors.link : "#3a96ff"
                     onLinkActivated: Qt.openUrlExternally(link)
+                }
+                // A result that can run to dozens of lines: scrolls rather than
+                    // growing past the window, and can be selected and copied
+                Flickable {
+                    id: longFlick
+                    visible: dlg.longMessage && dlg.message !== ""
+                    width: parent.width
+                    readonly property real maxHeight: {
+                        var w = dlg.parent ? dlg.parent.height : 600
+                        return Math.max(160, Math.min(480, w - 240))
+                    }
+                    height: Math.min(longText.implicitHeight, maxHeight)
+                    contentHeight: longText.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    interactive: contentHeight > height
+                    ScrollBar.vertical: ScrollBar { policy: longText.implicitHeight > longFlick.maxHeight ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
+                    TextEdit {
+                        id: longText
+                        // Room for the scroll bar (always: the width can't depend on whether it scrolls)
+                        width: longFlick.width - 12
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: dlg.message
+                        font.pixelSize: 13
+                        color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.65)
+                        selectionColor: isMacOS ? MacColors.selectedControl : "#0a7cff"
+                        selectedTextColor: "white"
+                    }
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 4
+                    wrapMode: Text.WordWrap
+                    visible: dlg.note !== ""
+                    text: dlg.note
+                    font.pixelSize: 12
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45)
+                }
+                // Progress (as the update windows draw it)
+                Item {
+                    visible: dlg.progress >= 0
+                    width: parent.width
+                    height: 12
+                    Rectangle {
+                        id: progressTrack
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 4
+                        radius: 2
+                        clip: true
+                        color: isMacOS ? MacColors.quaternaryLabel : Qt.rgba(1, 1, 1, 0.14)
+                        Rectangle {
+                            visible: !dlg.progressBusy
+                            width: parent.width * Math.max(0, Math.min(1, dlg.progress))
+                            height: parent.height
+                            radius: 2
+                            color: isMacOS ? MacColors.accent : "#0a7cff"
+                        }
+                        Rectangle {
+                            id: busyBar
+                            visible: dlg.progressBusy
+                            width: parent.width * 0.3
+                            height: parent.height
+                            radius: 2
+                            color: isMacOS ? MacColors.accent : "#0a7cff"
+                            NumberAnimation on x {
+                                running: dlg.progressBusy && dlg.visible
+                                loops: Animation.Infinite
+                                from: -progressTrack.width * 0.3
+                                to: progressTrack.width
+                                duration: 1200
+                            }
+                        }
+                    }
                 }
                 TextField {
                     id: input
@@ -211,7 +313,10 @@ Popup {
                             model: dlg.checks
                             Item {
                                 readonly property bool ticked: dlg.checkedKeys.indexOf(modelData.key) >= 0
-                                width: checkColumn.width
+                                readonly property bool usable: dlg.checkUsable(modelData)
+                                x: modelData.indent || 0
+                                opacity: usable ? 1 : 0.4
+                                width: checkColumn.width - x
                                 height: Math.max(26, checkText.implicitHeight + 8)
                                 Rectangle {
                                     id: box
@@ -230,7 +335,7 @@ Popup {
                                     Text { width: parent.width; wrapMode: Text.WordWrap; text: modelData.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
                                     Text { visible: !!modelData.detail; width: parent.width; wrapMode: Text.WordWrap; text: modelData.detail || ""; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.5) }
                                 }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dlg.toggleCheck(modelData.key) }
+                                MouseArea { anchors.fill: parent; enabled: parent.usable; cursorShape: Qt.PointingHandCursor; onClicked: dlg.toggleCheck(modelData.key) }
                             }
                         }
                     }

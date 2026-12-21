@@ -370,7 +370,8 @@ void LinkController::answerPairing(const QVariant &id, const QString &pin)
 
 void LinkController::takeRtaControl()
 {
-    if (m_clientUp) dspi_link_rta_take_control(m_core);
+    // Local or remote: a console sharing its USB board follows its clients too
+    dspi_link_rta_take_control(m_core);
 }
 
 bool LinkController::canUpdateFirmware() const

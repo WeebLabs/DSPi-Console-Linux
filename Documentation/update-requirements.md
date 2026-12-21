@@ -55,9 +55,14 @@ because a conversation was compacted.
 - One user of the board at a time. An agent must not use the board unless its
   brief says it holds it for that phase, and must leave it running 1.1.7-beta3
   firmware and reachable over USB when it finishes.
-- Only this RP2350 is available. RP2040 behaviour, a second Console instance
-  for DSPi Link, and Wi-Fi/Bluetooth radio hardware remain for the owner's
-  final testing unless the board turns out to have a radio.
+- The connected RP2350 has no radio. RP2040 behaviour and a second machine for
+  DSPi Link remain for the owner's final testing.
+- **A DSPi on Wi-Fi may also be used (added by the owner, 2026-12-21):** serial
+  `0887653443F4D55C`, at 192.168.1.36 when last seen, open mode. The owner:
+  "you may use the DSPi that's on WiFi" and "don't worry about backing it up
+  or restoring settings". Its presets and settings are disposable, like the
+  RP2350's. It is not connected over USB, so its wireless settings cannot be
+  changed and it cannot be flashed.
 
 ## UI
 

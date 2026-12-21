@@ -38,6 +38,8 @@ const TAG_SAVE: u8 = 0xFF;
 const ST_BUSY: u8 = 0x1B;
 const ST_NO_IR: u8 = 0x1E;
 const ST_INVALID_MACRO: u8 = 0x20;
+/// IR learn states (CS.IR_LEARN_STATUS byte 0): 1 listening
+pub(crate) const IR_LEARN_ARMED: u8 = 1;
 
 fn i16_at(b: &[u8], o: usize) -> i16 {
     i16::from_le_bytes([b[o], b[o + 1]])
@@ -717,21 +719,47 @@ impl DspiCore {
             }
             "learnArm" => {
                 self.cs.learn = None;
-                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
-                match self.cs_action(&vc::CS::IR_LEARN_ARM, 0)? {
-                    VcStatus::Ok => json!({ "ok": true }),
-                    VcStatus::VcBusy => json!({ "ok": false, "status": ST_BUSY }),
-                    _ => json!({ "ok": false, "status": ST_NO_IR }),
+                // The device lock for the whole learn window (the 10 s the
+                // device listens plus the UI's margin), released by the result,
+                // a cancel, or a refused arm (macOS `csIrLearnArm`)
+                self.ir_learn_lock = None;
+                if let Some(t) = self.device_manager.transport() {
+                    match crate::link::client::lock::acquire(&t, "Learning an IR code", Duration::from_secs(15)) {
+                        Some(guard) => self.ir_learn_lock = Some(guard),
+                        None => return Ok(json!({ "ok": false, "locked": true })),
+                    }
                 }
+                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
+                let r = match self.cs_action(&vc::CS::IR_LEARN_ARM, 0) {
+                    Ok(VcStatus::Ok) => return Ok(json!({ "ok": true })),
+                    Ok(VcStatus::VcBusy) => Ok(json!({ "ok": false, "status": ST_BUSY })),
+                    Ok(_) => Ok(json!({ "ok": false, "status": ST_NO_IR })),
+                    Err(e) => Err(e),
+                };
+                self.ir_learn_lock = None;
+                return r;
             }
             "learnCancel" => {
                 let _ = self.cs_action(&vc::CS::IR_LEARN_CANCEL, 0);
+                self.ir_learn_lock = None;
                 json!({ "ok": true })
             }
             "learnRead" => {
-                let b = self.cs_get(&vc::CS::IR_LEARN_STATUS, 0)?;
+                let b = match self.cs_get(&vc::CS::IR_LEARN_STATUS, 0) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        // The UI gives up on the learn after this read
+                        self.ir_learn_lock = None;
+                        return Err(e);
+                    }
+                };
                 if b.len() < 8 {
+                    self.ir_learn_lock = None;
                     return Ok(json!({ "ok": false }));
+                }
+                // A learn that is no longer armed has ended: its lock goes
+                if b[0] != IR_LEARN_ARMED {
+                    self.ir_learn_lock = None;
                 }
                 json!({ "ok": true, "state": b[0], "protocol": b[1], "code": u32_at(&b, 4) })
             }
@@ -854,4 +882,50 @@ mod tests {
         assert_eq!(d.encode_for(24)[10], 7);
         assert_eq!(d.encode_for(23)[10], 0);
     }
+
+    /// IR learn holds the device lock from arm to its result (macOS dbbab79):
+    /// a refused lock sends nothing; a failed arm, a cancel and a finished
+    /// read each let it go
+    #[test]
+    fn ir_learn_holds_the_device_lock() {
+        use crate::transport::{mock::MockTransport, Dir};
+        use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
+        let state = Arc::new(AtomicU8::new(IR_LEARN_ARMED));
+        let st = state.clone();
+        let t = MockTransport::new(move |r| {
+            if r.dir == Dir::Set {
+                return Ok(vec![]);
+            }
+            if r.id() == vc::CS::IR_LEARN_STATUS.id {
+                return Ok(vec![st.load(Ordering::SeqCst), 1, 0, 0, 0xEF, 0x10, 0xDF, 0x20]);
+            }
+            Ok(vec![0; 64])
+        });
+        let mut c = crate::DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        let locks = || *t.lock.lock().unwrap();
+
+        // Armed: held until a read finds the learn over
+        assert_eq!(c.cs_apply(&json!({ "op": "learnArm" })).unwrap()["ok"], true);
+        assert_eq!(locks(), (true, 1, 0));
+        assert_eq!(c.cs_apply(&json!({ "op": "learnRead" })).unwrap()["state"], IR_LEARN_ARMED);
+        assert_eq!(locks().2, 0, "still listening: still held");
+        state.store(2, Ordering::SeqCst);
+        assert_eq!(c.cs_apply(&json!({ "op": "learnRead" })).unwrap()["code"], 0x20DF10EFu32);
+        assert_eq!(locks(), (true, 1, 1));
+
+        // Cancelled
+        c.cs_apply(&json!({ "op": "learnArm" })).unwrap();
+        c.cs_apply(&json!({ "op": "learnCancel" })).unwrap();
+        assert_eq!(locks(), (true, 2, 2));
+
+        // Refused: nothing is sent
+        t.lock.lock().unwrap().0 = false;
+        let sent = t.requests().len();
+        let r = c.cs_apply(&json!({ "op": "learnArm" })).unwrap();
+        assert_eq!((r["ok"].clone(), r["locked"].clone()), (json!(false), json!(true)));
+        assert_eq!(t.requests().len(), sent);
+        assert_eq!(locks(), (false, 2, 2));
+    }
+
 }

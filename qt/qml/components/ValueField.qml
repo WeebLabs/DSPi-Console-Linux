@@ -31,8 +31,17 @@ Row {
     // Ctrl+scroll steps the value and plain scrolling scrolls the page
     property bool plainWheel: false
     property real wheelStep: Math.pow(10, -decimals)
+    // False: the field never takes the wheel; it goes to what lies beneath
+    property bool wheelEnabled: true
+    // True: a typed edit is reported as text (textEntered) for the owner to
+    // read, instead of being parsed as a number here
+    property bool rawText: false
+    // True: Tab / Shift+Tab report tabbed() instead of moving focus
+    property bool tabSignals: false
 
     signal valueEdited(real newValue)
+    signal textEntered(string text)
+    signal tabbed(bool backwards)
 
     // Start typing in the field, its value selected
     function beginEdit() { textField.forceActiveFocus() }
@@ -76,6 +85,12 @@ Row {
         }
 
         onEditingFinished: {
+            if (valueFieldRoot.rawText) {
+                var typed = text.trim()
+                if (typed !== "" && typed !== formatValue(valueFieldRoot.value)) valueFieldRoot.textEntered(typed)
+                text = formatValue(valueFieldRoot.value)
+                return
+            }
             var cleaned = text.replace(suffix, "").trim()
             var parsed = parseFloat(cleaned)
             // Only a real edit commits: focus leaving an untouched field must
@@ -98,6 +113,12 @@ Row {
             text = formatValue(valueFieldRoot.value)
             focus = false
         }
+        Keys.onTabPressed: function (event) {
+            if (valueFieldRoot.tabSignals) valueFieldRoot.tabbed(false); else event.accepted = false
+        }
+        Keys.onBacktabPressed: function (event) {
+            if (valueFieldRoot.tabSignals) valueFieldRoot.tabbed(true); else event.accepted = false
+        }
 
         Connections {
             target: valueFieldRoot
@@ -111,7 +132,7 @@ Row {
             anchors.fill: parent
             acceptedButtons: Qt.NoButton
             onWheel: {
-                if (!plainWheel && !(wheel.modifiers & Qt.ControlModifier)) { wheel.accepted = false; return }
+                if (!wheelEnabled || (!plainWheel && !(wheel.modifiers & Qt.ControlModifier))) { wheel.accepted = false; return }
                 var delta = wheel.angleDelta.y > 0 ? wheelStep : -wheelStep
                 // A value already outside the range steps from where it is
                 // rather than jumping to the limit

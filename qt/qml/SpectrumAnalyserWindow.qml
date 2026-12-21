@@ -19,7 +19,11 @@ AppWindow {
     minimumHeight: 420 + titlebarHeight
 
     property var app                      // main window
-    readonly property var sel: app ? app.rtaSelection : ({ tap: 1, channels: [] })
+    // What is drawn: the device's channels while another console drives,
+    // else the page's own selection (which stays what is asked for)
+    readonly property var sel: app ? app.rtaDrawn : ({ tap: 1, channels: [] })
+    readonly property var own: app ? app.rtaSelection : ({ tap: 1, channels: [] })
+    readonly property bool following: app ? app.rtaFollowed !== null : false
     readonly property bool shown: visible && visibility !== Window.Minimized
     // 0 curves, 1 bars, 2 both; follows the page's switches each time it opens
     property int mode: 0
@@ -28,6 +32,14 @@ AppWindow {
 
     onVisibleChanged: if (visible && app) mode = app.rtaShowGraph && app.rtaShowBars ? 2 : app.rtaShowBars ? 1 : 0
     onSelChanged: hiddenChannels = hiddenChannels.filter(function (c) { return sel.channels.indexOf(c) >= 0 })
+
+    SpectrumRequest {
+        controller: rta
+        active: win.shown && win.following
+        tap: win.own.tap
+        channels: win.own.channels
+        bins: win.mode !== 1 && win.own.channels.length === 1
+    }
 
     component Stat: Text { font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); visible: rta.running }
 
@@ -211,6 +223,7 @@ AppWindow {
                         visible: active
                         tap: win.sel.tap
                         channels: win.sel.channels
+                        subscribes: !win.following
                         hidden: win.hiddenChannels
                         colors: channels.map(function (c) { return win.colorOf(c) })
                         bottomInset: 12
@@ -256,6 +269,7 @@ AppWindow {
                                 active: win.shown && win.mode !== 0
                                 tap: win.sel.tap
                                 channel: modelData
+                                subscribes: !win.following
                                 color: win.colorOf(modelData)
                                 levelLabels: true
                                 floorDb: grid.floorDb

@@ -365,10 +365,12 @@ impl WifiTransport {
         *self.ticker.lock().unwrap() = Some(h);
     }
 
-    /// How long the calling thread may wait for a reply: the UI thread a
-    /// second at most, any other the whole resend budget.
+    /// How long the calling thread may wait for a reply: the UI thread (or a
+    /// worker reading for it) a second at most, any other the whole resend
+    /// budget.
     fn wait_limit(&self) -> Option<Duration> {
-        (self.ui_thread.is_some() && self.ui_thread == Some(std::thread::current().id())).then_some(UI_WAIT)
+        let ui = self.ui_thread.is_some() && self.ui_thread == Some(std::thread::current().id());
+        (ui || crate::transport::reads_capped()).then_some(UI_WAIT)
     }
 
     fn note_traffic(&self) {
@@ -516,7 +518,7 @@ impl Transport for WifiTransport {
     }
 
     fn caps(&self) -> TransportCaps {
-        TransportCaps { is_remote: true, retries_timed_out_reads: true }
+        TransportCaps { is_remote: true, retries_timed_out_reads: true, link: crate::transport::LinkKind::Wifi }
     }
 }
 
@@ -577,6 +579,17 @@ mod tests {
         .join()
         .unwrap();
         assert!(waited > Duration::from_millis(2000), "{waited:?}");
+        // A worker reading for the UI waits a second, as the UI thread
+        let t3 = Arc::clone(&t);
+        let waited = std::thread::spawn(move || {
+            crate::transport::set_reads_capped(true);
+            let started = std::time::Instant::now();
+            let _ = t3.exec(&CmdRequest::get(&vc::SYS::DEVICE_NAME, 0, 32));
+            started.elapsed()
+        })
+        .join()
+        .unwrap();
+        assert!(waited >= UI_WAIT && waited < UI_WAIT + Duration::from_millis(400), "{waited:?}");
         t.close();
     }
 

@@ -758,6 +758,9 @@ fn a_session_off_the_browse_list_and_the_pinned_route_stay_listed() {
 fn pins_keep_digits_only() {
     assert_eq!(sanitize_pin(" 12 34-56 7"), "123456");
     assert!(pairing_instructions("Kitchen", true).contains("chosen when the hub was set up"));
+    // Worded as a Console hub shows it: its Networking page's button and code
+    let window = pairing_instructions("Kitchen", false);
+    assert!(window.contains("pairing code shown on Kitchen") && window.contains("Pair a New Client"), "{window}");
 }
 
 /// This computer's Wi-Fi routes, scripted.

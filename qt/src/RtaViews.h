@@ -41,6 +41,11 @@ class RtaViewBase : public QQuickPaintedItem
     Q_PROPERTY(qreal ceilingDb MEMBER m_ceilingDb WRITE setCeilingDb NOTIFY styleChanged)
     Q_PROPERTY(bool showPeak MEMBER m_showPeak WRITE setShowPeak NOTIFY styleChanged)
     Q_PROPERTY(bool smoothing MEMBER m_smoothing WRITE setSmoothing NOTIFY styleChanged)
+    // Off: draws its channels from what the analyser runs without asking for
+    // them (while following another console, a SpectrumRequest states the
+    // page's own selection and the views draw the followed one; macOS
+    // `effectiveSelection`)
+    Q_PROPERTY(bool subscribes READ subscribes WRITE setSubscribes NOTIFY activeChanged)
 
 public:
     explicit RtaViewBase(QQuickItem *parent = nullptr);
@@ -56,6 +61,8 @@ public:
     void setCeilingDb(qreal v);
     void setShowPeak(bool v);
     void setSmoothing(bool v);
+    bool subscribes() const { return m_subscribes; }
+    void setSubscribes(bool on);
 
 signals:
     void controllerChanged();
@@ -77,8 +84,12 @@ protected:
     qreal yForDb(qreal db, qreal top, qreal bottom) const;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
 
+    // Shown with channels: takes frames (and subscribes, if it does)
+    bool drawing() const { return m_rta && m_active && isVisible() && channelMask(); }
+
     QPointer<RtaController> m_rta;
     bool m_active = false;
+    bool m_subscribes = true;
     int m_tap = 1;
     qreal m_floorDb = -90, m_ceilingDb = 6;
     bool m_showPeak = true, m_smoothing = true;
@@ -175,6 +186,35 @@ private:
     QColor m_color = Qt::white;
     bool m_levelLabels = false;
     RtaSmoother m_levels;          // avg bands then peak bands
+};
+
+// What a page asks the analyser for, drawing nothing: stands in for the
+// views while they draw another console's selection (macOS registers the
+// page's request apart from what it draws)
+class SpectrumRequest : public RtaViewBase
+{
+    Q_OBJECT
+    Q_PROPERTY(QVariantList channels READ channels WRITE setChannels NOTIFY sourceChanged)
+    Q_PROPERTY(bool bins MEMBER m_bins WRITE setBins NOTIFY sourceChanged)
+
+public:
+    explicit SpectrumRequest(QQuickItem *parent = nullptr) : RtaViewBase(parent) { setFlag(ItemHasContents, false); }
+    void paint(QPainter *) override {}
+
+    QVariantList channels() const { return m_channelList; }
+    void setChannels(const QVariantList &l);
+    void setBins(bool on);
+
+protected:
+    int channelMask() const override { return m_mask; }
+    bool wantsBins() const override { return m_bins; }
+    void takeFrame() override {}
+    bool stepSmoothing(double) override { return false; }
+
+private:
+    QVariantList m_channelList;
+    int m_mask = 0;
+    bool m_bins = false;
 };
 
 #endif // RTAVIEWS_H

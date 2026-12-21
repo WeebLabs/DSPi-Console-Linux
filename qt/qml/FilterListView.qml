@@ -17,7 +17,10 @@ Item {
     readonly property var selectedBands: linked ? editor.selectedBands : []
     readonly property int graphHovered: linked ? editor.hoveredBand : -1
     property var previousSelection: []
-    property string madeByList: ""      // the selection the list last made; it doesn't scroll for it
+    // True while a click in the list itself is changing the selection: its
+    // rows were clicked where they sit, and a Shift range reaching past the
+    // top of the view must not scroll the click away
+    property bool listSelecting: false
 
     onChannelIdChanged: showCrossover = false
     // While the XO tab is open the graph can't add or edit PEQ bands (as on macOS)
@@ -38,8 +41,7 @@ Item {
             var now = filterListRoot.editor.selectedBands
             var added = now.filter(function (b) { return filterListRoot.previousSelection.indexOf(b) < 0 })
             filterListRoot.previousSelection = now
-            if (now.join(",") === filterListRoot.madeByList) return
-            filterListRoot.madeByList = ""
+            if (filterListRoot.listSelecting) return
             if (added.length) filterListRoot.reveal(Math.min.apply(null, added))
         }
         function onRevealRow(band) { filterListRoot.reveal(band) }
@@ -56,8 +58,10 @@ Item {
     }
 
     function listClick(band, modifiers) {
+        // The editor reports the change before it returns
+        listSelecting = true
         editor.listClick(band, (modifiers & Qt.ControlModifier) !== 0, (modifiers & Qt.ShiftModifier) !== 0)
-        madeByList = editor.selectedBands.join(",")
+        listSelecting = false
     }
 
     component HeaderText: Text {

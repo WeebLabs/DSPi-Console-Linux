@@ -25,7 +25,8 @@ Popup {
     signal revertRequested()
     signal factoryResetRequested()
     signal openWindow(string name)
-    // importFilters / exportFilters / importConfig / exportConfig
+    // importFilters / exportFilters / importConfig / exportConfig /
+    // importBackup / exportBackup
     signal fileAction(string name)
     signal autoeqUpdateRequested()
 
@@ -72,7 +73,12 @@ Popup {
             { icon: "output", text: "Export Filters…", shortcut: "Ctrl+E", action: "exportFilters" },
             { sep: true },
             { icon: "input", text: "Import Device Configuration…", action: "importConfig" },
-            { icon: "output", text: "Export Device Configuration…", action: "exportConfig" }
+            { icon: "output", text: "Export Device Configuration…", action: "exportConfig" },
+            { sep: true },
+            // Everything the device stores (Windows File > Import / Export >
+            // Device Backup): off while a backup or restore is under way
+            { icon: "input", text: "Import Device Backup…", action: "importBackup", backup: true },
+            { icon: "output", text: "Export Device Backup…", action: "exportBackup", backup: true }
         ]},
         { text: "AutoEQ", icon: "headphones", items: autoeqItems },
         { text: "Effects", icon: "sliders", items: [
@@ -91,7 +97,11 @@ Popup {
             { icon: "spectrum", text: "Spectrum Analyser", shortcut: "Ctrl+Shift+A", window: "spectrum" },
             { icon: "signal", text: "Signal Generator", shortcut: "Ctrl+Shift+G", window: "siggen" },
             { icon: "info", text: "Stats for Nerds", shortcut: "Ctrl+Shift+T", window: "stats" },
-            { icon: "identify", text: "Interrupt Monitor", shortcut: "Ctrl+Shift+I", window: "monitor" }
+            { icon: "identify", text: "Interrupt Monitor", shortcut: "Ctrl+Shift+I", window: "monitor" },
+            { sep: true },
+            // macOS Window > Minimise to Menu Bar: hide to the tray, keep serving
+            { icon: "waveform-circle", text: "Minimise to Tray", shortcut: "Ctrl+Alt+M", action: "minimiseToTray",
+              always: true, enabled: backgroundMode.trayAvailable }
         ]},
         { text: "Help", icon: "question-circle", help: true, items: [
             { icon: "cap", text: "Getting Started…", window: "gettingStarted", help: true },
@@ -119,6 +129,7 @@ Popup {
         if (r.sep || r.enabled === false) return false
         if (restricted && !r.help && r.window !== "settings") return false
         if (r.window || r.always) return true
+        if (r.backup) return bridge.connected && !deviceBackup.busy
         return bridge.connected
     }
     function groupEnabled(g) {
@@ -140,6 +151,7 @@ Popup {
         case "clearFavorites": autoeq.clearFavorites(); break
         case "autoeqUpdate": autoeqUpdateRequested(); break
         case "checkForUpdates": updater.checkInteractively(); break
+        case "minimiseToTray": backgroundMode.minimise(); break
         default: fileAction(r.action)
         }
     }

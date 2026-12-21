@@ -1,7 +1,7 @@
 # DSPi Console for Linux
 
 Qt 5.15 / QML front end (`qt/`) on a Rust core (`core/`, C ABI via cbindgen) for
-DSPi firmware 1.1.6 (wire format V32). The macOS Console
+DSPi firmware 1.1.7 (wire format V38). The macOS Console
 (`WeebLabs/DSPi-Console`) is the behavioural and visual reference; the Windows
 Console (`WeebLabs/DSPi-Console-Windows`) is a second reference. Phase plan and
 status: `Documentation/parity-plan.md`.
@@ -23,8 +23,16 @@ cd qt/build && QT_FORCE_STDERR_LOGGING=1 ./DSPiConsole
   `QT_FORCE_STDERR_LOGGING=1 QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen qml-qt5 harness.qml`
   (set `font.family: "Noto Sans"` in the harness window, or text spacing is wrong;
   icons can be blank on the first offscreen run, so render twice).
-- The user tests on real hardware. Don't drive the running app against the
-  connected DSPi; build, lint, render offscreen, relaunch, and hand it over.
+- Hardware tests are opt-in (`core/src/hwtest.rs`):
+  `cd core && cargo test --release hwtest -- --ignored --test-threads=1 --skip hw_enter_bootloader`
+  (tests that rewrite presets or flash also need their `DSPI_HW_*` variable).
+- Two instances on one machine (DSPi Link): `--profile <name>` keeps separate
+  settings and Link files, `--no-usb` leaves USB boards alone, `--link-port <port>`
+  shares on that port; `DSPI_LINK_FAKE_DEVICE=1` attaches a fake board when
+  sharing starts. A fake Wi-Fi device:
+  `DSPI_WIFI_FAKE_DEVICE=1 cargo test --release wifi_fake_device_listener -- --ignored --nocapture`
+  (options in `core/src/wifi/fake/listener.rs`). `core/tests-ext/link_peer.py`
+  is a Link peer for the hub side.
 
 ## Release
 
@@ -129,11 +137,19 @@ Channel colours come from the bridge (`bridge.channelColor`).
 | A secondary window | `AppWindow` (custom titlebar, resize edges, shadow/blur); declare content as children |
 | Titlebar | `WindowTitleBar` (used by `AppWindow` and the main window) |
 | Right-click / action menu | `ActionMenu` (`openAt(item, x, y)`, items with icon, shortcut, separator, danger, enabled) |
-| Pick one of several | `ChoiceMenu` (+ `SidebarPicker` for sidebar rows) |
+| Pick one of several | `ChoiceMenu` (options may carry a `submenu`; + `SidebarPicker` for sidebar rows) |
+| Grouped picks with submenus | `CascadeMenu` |
 | App menu | `AppMenu` |
 | Filter type | `FilterTypeMenu` (inline slope chips) |
 | Confirmation / question | `AppDialog` (buttons fill the width equally; roles primary / destructive / secondary; optional `details` box) |
 | Number entry | `ValueField` (in-place edit, hover fill, accent ring, Esc cancels) |
+| Text entry | `TextEntry` (commits on Return / focus out, Esc restores); `NameField` for a device-stored name in a Settings draft |
+| Button | `AppButton` (outlined or primary); `HelpButton` (`settings/`) keeps its tooltip while disabled |
+| GPIO pick | `PinPicker` |
+| Pairing PIN prompt | `PairingDialog` (from `dspiLink.pairingPrompts`) |
+| Status word in a capsule | `RadioPill` (`settings/`) |
+| Segmented choice / busy / steps | `SegmentedControl`, `Spinner`, `StepStrip` |
+| Spectrum analyser data without a view | `SpectrumRequest` (C++; holds this console's own selection while following another) |
 | Slider | `StyledSlider` |
 | On/off | `ToggleSwitch` |
 | Drop-down in a form | `StyledComboBox` |

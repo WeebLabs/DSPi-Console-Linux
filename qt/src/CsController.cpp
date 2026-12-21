@@ -12,11 +12,14 @@ CsController::CsController(DSPiBridge *bridge, QObject *parent)
     : QObject(parent), m_bridge(bridge)
 {
     m_displayPoll.setInterval(1000);
-    connect(&m_displayPoll, &QTimer::timeout, this, [this]() { apply({ { "op", "displayStatus" } }); });
+    connect(&m_displayPoll, &QTimer::timeout, this, [this]() {
+        if (!m_bridge->deviceFlowRunning()) apply({ { "op", "displayStatus" } });
+    });
     // A running macro pushes nothing, so follow it until it ends (with a ceiling:
     // steps can carry minute-long delays)
     m_macroPoll.setInterval(250);
     connect(&m_macroPoll, &QTimer::timeout, this, [this]() {
+        if (m_bridge->deviceFlowRunning()) return;
         apply({ { "op", "refreshStatus" } });
         const int running = m_model.value("ext").toMap().value("macroRunning").toInt();
         if (running == 0xFF || ++m_macroPolls >= 120) m_macroPoll.stop();

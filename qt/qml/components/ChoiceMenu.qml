@@ -6,7 +6,9 @@ import QtQuick.Controls 2.15
 // options: [{ value, text, detail?, icon?, prefix?, enabled? }]; `prefix` is a
 // short dim label before the text (e.g. a slot number), and an option with
 // enabled: false is shown dimmed and can't be chosen. { header: "Title" }
-// starts a titled section. Keyboard: Up/Down, Enter, Esc.
+// starts a titled section. { text, submenu: [options] } is a row that opens
+// its options beside it (hover, click, Right / Enter; Left closes), as the
+// macOS device picker lists a board's routes. Keyboard: Up/Down, Enter, Esc.
 Popup {
     id: menu
     property var options: []
@@ -56,23 +58,74 @@ Popup {
 
     // The anchor's own click would reopen a menu its press just closed
     property real closedAt: 0
-    onClosed: closedAt = Date.now()
+    onClosed: { closedAt = Date.now(); closeSub() }
+
+    // ── Submenus ──
+    property bool isSubmenu: false
+    property var sub: null                // made on first use
+    property int openIndex: -1
+    function hasSub(i) { return !!(options[i] && options[i].submenu) }
+    function subContains(i) {
+        var o = (options[i] && options[i].submenu) || []
+        for (var k = 0; k < o.length; k++) if (o[k].value === currentValue) return true
+        return false
+    }
+    function openSub(i, focusIt) {
+        if (!hasSub(i)) return
+        if (!sub) {
+            sub = Qt.createComponent("ChoiceMenu.qml").createObject(menu.parent, { isSubmenu: true })
+            sub.currentValue = Qt.binding(function () { return menu.currentValue })
+            sub.chosen.connect(function (v) { menu.close(); menu.chosen(v) })
+            sub.closed.connect(function () {
+                if (!menu) return            // torn down with the window
+                menu.openIndex = -1
+                if (menu.visible) scroller.forceActiveFocus()
+            })
+        }
+        current = i
+        if (openIndex !== i || !sub.visible) {
+            // An open submenu is refilled and moved rather than closed and reopened
+            openIndex = i
+            sub.options = options[i].submenu
+            sub.openBeside(rows.itemAt(i))
+        }
+        if (focusIt) {
+            sub.contentItem.forceActiveFocus()
+            if (sub.current < 0) sub.step(1)
+        }
+    }
+    function closeSub() {
+        openIndex = -1
+        if (sub && sub.visible) sub.close()
+    }
 
     // Line the menu's right edge up with the anchor's (for right-aligned values)
     property bool alignRight: false
+
+    // Where it was opened. The height and position follow the list's own
+    // height, so options set just before opening (their rows are laid out a
+    // moment later) still give the menu its full size.
+    property bool beside: false
+    property real anchorTop: 0
+    property real anchorBottom: 0
+    readonly property real fullHeight: list.implicitHeight + topPadding + bottomPadding
+    readonly property real parentHeight: parent ? parent.height : 0
+    readonly property real roomBelow: parentHeight - anchorBottom - 6 - 8
+    readonly property real roomAbove: anchorTop - 6 - 8
+    readonly property bool openUp: !beside && fullHeight > roomBelow && roomAbove > roomBelow
+    height: beside ? Math.min(fullHeight, parentHeight - 16) : Math.min(fullHeight, openUp ? roomAbove : roomBelow)
+    y: beside ? Math.max(8, Math.min(anchorTop - topPadding, parentHeight - height - 8))
+              : openUp ? anchorTop - 6 - height : anchorBottom + 6
+    transformOrigin: openUp ? Popup.BottomLeft : Popup.TopLeft
 
     // Opens below the anchor, or above it when there's more room there (a
     // picker near the bottom of the window); scrolls if neither side fits.
     function openAt(anchorItem) {
         var p = anchorItem.mapToItem(parent, 0, 0)
         x = alignRight ? Math.max(6, p.x + anchorItem.width - width + 4) : Math.max(6, p.x - 4)
-        var fullHeight = list.implicitHeight + topPadding + bottomPadding
-        var below = parent.height - (p.y + anchorItem.height + 6) - 8
-        var above = p.y - 6 - 8
-        var openUp = fullHeight > below && above > below
-        height = Math.min(fullHeight, openUp ? above : below)
-        y = openUp ? p.y - 6 - height : p.y + anchorItem.height + 6
-        transformOrigin = openUp ? Popup.BottomLeft : Popup.TopLeft
+        beside = false
+        anchorTop = p.y
+        anchorBottom = p.y + anchorItem.height
         markCurrent()
         open()
     }
@@ -80,19 +133,18 @@ Popup {
     // there's no room, top-aligned with it and kept inside the window
     function openBeside(anchorItem) {
         var p = anchorItem.mapToItem(parent, 0, 0)
-        var fullHeight = list.implicitHeight + topPadding + bottomPadding
-        height = Math.min(fullHeight, parent.height - 16)
         x = p.x + anchorItem.width + width + 4 <= parent.width - 6 ? p.x + anchorItem.width + 2
                                                                    : Math.max(6, p.x - width - 2)
-        y = Math.max(8, Math.min(p.y - topPadding, parent.height - height - 8))
-        transformOrigin = Popup.TopLeft
+        beside = true
+        anchorTop = p.y
+        anchorBottom = p.y + anchorItem.height
         markCurrent()
         open()
     }
     function markCurrent() {
         current = -1
         for (var i = 0; i < options.length; i++)
-            if (options[i].header === undefined && options[i].value === currentValue) current = i
+            if (options[i].header === undefined && (options[i].value === currentValue || subContains(i))) current = i
     }
     // Next usable row up or down, skipping headers and disabled rows
     function step(dir) {
@@ -109,6 +161,7 @@ Popup {
     function optionEnabled(i) { return options[i] && options[i].header === undefined && options[i].enabled !== false }
     function activate(i) {
         if (i < 0 || i >= options.length || !optionEnabled(i)) return
+        if (hasSub(i)) { openSub(i, true); return }
         close()
         chosen(options[i].value)
     }
@@ -120,7 +173,6 @@ Popup {
         }
     }
     exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 90 } }
-    transformOrigin: Popup.TopLeft
 
     background: Item {
         Repeater {
@@ -155,6 +207,8 @@ Popup {
         Keys.onDownPressed: menu.step(1)
         Keys.onReturnPressed: menu.activate(menu.current)
         Keys.onEnterPressed: menu.activate(menu.current)
+        Keys.onRightPressed: menu.openSub(menu.current, true)
+        Keys.onLeftPressed: if (menu.isSubmenu) menu.close()
 
         Column {
             id: list
@@ -173,6 +227,7 @@ Popup {
             }
 
             Repeater {
+                id: rows
                 model: menu.options
                 Item {
                     id: row
@@ -180,8 +235,9 @@ Popup {
                     readonly property bool isHeader: modelData.header !== undefined
                     height: isHeader ? (index === 0 ? 22 : 28) : modelData.detail ? 42 : MenuStyle.rowHeight
                     readonly property bool usable: !isHeader && modelData.enabled !== false
-                    readonly property bool hot: menu.current === index && usable
-                    readonly property bool selected: !isHeader && modelData.value === menu.currentValue
+                    readonly property bool opens: !isHeader && !!modelData.submenu
+                    readonly property bool hot: (menu.current === index || (opens && menu.openIndex === index)) && usable
+                    readonly property bool selected: !isHeader && (opens ? menu.subContains(index) : modelData.value === menu.currentValue)
 
                     Text {
                         visible: row.isHeader
@@ -251,17 +307,30 @@ Popup {
                         anchors.right: parent.right
                         anchors.rightMargin: 12
                         anchors.verticalCenter: parent.verticalCenter
-                        text: row.selected ? "✓" : ""
+                        text: row.selected && !row.opens ? "✓" : ""
                         font.pixelSize: 14
                         font.weight: Font.Bold
                         color: isMacOS ? (row.hot ? "white" : MacColors.label) : row.hot ? "white" : "#3a96ff"
+                    }
+                    Icon {
+                        visible: row.opens
+                        anchors.right: parent.right
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        name: "chev-right"
+                        size: 12
+                        color: isMacOS ? (row.hot ? "white" : Qt.rgba(1, 1, 1, 0.75)) : row.hot ? "white" : Qt.rgba(1, 1, 1, 0.5)
                     }
                     MouseArea {
                         anchors.fill: parent
                         enabled: !row.isHeader
                         hoverEnabled: true
                         cursorShape: row.usable ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onEntered: menu.current = index
+                        onEntered: {
+                            menu.current = index
+                            if (row.opens) menu.openSub(index, false)
+                            else menu.closeSub()
+                        }
                         onExited: if (menu.current === index) menu.current = -1
                         onClicked: menu.activate(index)
                     }

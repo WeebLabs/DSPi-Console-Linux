@@ -167,16 +167,30 @@ mod tests {
     fn jobs_run_in_order_and_timers_when_due() {
         let q = SerialQueue::new("test queue");
         let log = Arc::new(Mutex::new(Vec::new()));
+        // Hold the queue while the jobs go in, so the cancel always comes
+        // before the cancelled timer could run.
+        let (release, held) = mpsc::channel::<()>();
+        q.post(move || {
+            let _ = held.recv();
+        });
+        // Deadlines are taken when each call is made, and the posted job must
+        // reach the queue before the first one falls due: the gaps are wide
+        // enough that a test thread descheduled on a loaded machine cannot
+        // close them (20 ms gaps could).
         let l = Arc::clone(&log);
-        q.after(Duration::from_millis(40), move || l.lock().unwrap().push(3));
+        q.after(Duration::from_millis(400), move || l.lock().unwrap().push(3));
         let l = Arc::clone(&log);
-        q.after(Duration::from_millis(20), move || l.lock().unwrap().push(2));
+        q.after(Duration::from_millis(200), move || l.lock().unwrap().push(2));
         let l = Arc::clone(&log);
         q.post(move || l.lock().unwrap().push(1));
         let l = Arc::clone(&log);
-        let cancelled = q.after(Duration::from_millis(30), move || l.lock().unwrap().push(99));
+        let cancelled = q.after(Duration::from_millis(300), move || l.lock().unwrap().push(99));
         cancelled.cancel();
-        thread::sleep(Duration::from_millis(80));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         q.flush();
         assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
         assert_eq!(q.sync(|| 7), Some(7));

@@ -39,16 +39,24 @@ Popup {
         return false
     }
 
+    // The height and position follow the list's own height, so families set
+    // just before opening (laid out a moment later) still size the menu
+    property real anchorTop: 0
+    property real anchorBottom: 0
+    readonly property real fullHeight: list.implicitHeight + topPadding + bottomPadding
+    readonly property real parentHeight: parent ? parent.height : 0
+    readonly property real roomBelow: parentHeight - anchorBottom - 6 - 8
+    readonly property real roomAbove: anchorTop - 6 - 8
+    readonly property bool openUp: fullHeight > roomBelow && roomAbove > roomBelow
+    height: Math.min(fullHeight, openUp ? roomAbove : roomBelow)
+    y: openUp ? anchorTop - 6 - height : anchorBottom + 6
+    transformOrigin: openUp ? Popup.BottomLeft : Popup.TopLeft
+
     function openAt(anchorItem) {
         var p = anchorItem.mapToItem(parent, 0, 0)
         x = Math.max(6, p.x - 4)
-        var fullHeight = list.implicitHeight + topPadding + bottomPadding
-        var below = parent.height - (p.y + anchorItem.height + 6) - 8
-        var above = p.y - 6 - 8
-        var openUp = fullHeight > below && above > below
-        height = Math.min(fullHeight, openUp ? above : below)
-        y = openUp ? p.y - 6 - height : p.y + anchorItem.height + 6
-        transformOrigin = openUp ? Popup.BottomLeft : Popup.TopLeft
+        anchorTop = p.y
+        anchorBottom = p.y + anchorItem.height
         current = -1
         for (var i = 0; i < categories.length; i++) if (containsCurrent(i)) current = i
         open()
@@ -87,7 +95,6 @@ Popup {
         }
     }
     exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 90 } }
-    transformOrigin: Popup.TopLeft
 
     background: Item {
         Repeater {

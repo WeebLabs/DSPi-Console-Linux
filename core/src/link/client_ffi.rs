@@ -484,7 +484,9 @@ mod tests {
         assert_eq!(sel["serial"], FIXTURE_SERIAL);
         assert_eq!(sel["can_update_firmware"], false);
         assert!(!dspi_link_can_update_firmware(core));
-        assert!(EVENTS.load(Ordering::SeqCst) & DSPI_LINK_REMOTE_EVENT_SELECTION != 0);
+        // The client queue fills the core's slot, then announces it: the
+        // event can come a moment after the core reports a device.
+        assert!(wait_until(Duration::from_secs(10), || EVENTS.load(Ordering::SeqCst) & DSPI_LINK_REMOTE_EVENT_SELECTION != 0));
         let devices = json(|b, n| dspi_link_devices_json(core, b, n));
         assert_eq!(devices[0]["selected"], true);
         assert_eq!(devices[0]["route_id"], serde_json::json!(id));

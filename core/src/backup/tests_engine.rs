@@ -317,3 +317,23 @@ fn an_io_only_apply_writes_the_hardware_and_leaves_the_audio() {
     assert_eq!(c.with(|c| c.state.filters), before.filters);
     assert_eq!(c.with(|c| name_from_bytes(&c.state.channel_names[out])), "Sub");
 }
+
+/// The link a restore gates its wired-only writes on: USB, a DSPi Link hub
+/// or the board's Wi-Fi (Windows `LinkOf`), not every remote link a hub.
+#[test]
+fn the_link_kind_follows_the_transport() {
+    use crate::transport::{LinkKind, TransportCaps};
+    use super::devio::Ctx;
+    use super::radio_plan::Link;
+    let (f, c) = Fake::new(fake::three_presets());
+    let (cancel, progress) = (Cancel::default(), Progress::default());
+    for (caps, want) in [
+        (TransportCaps::default(), Link::Usb),
+        (TransportCaps { is_remote: true, retries_timed_out_reads: true, link: LinkKind::Hub }, Link::Hub),
+        (TransportCaps { is_remote: true, retries_timed_out_reads: true, link: LinkKind::Wifi }, Link::Wifi),
+    ] {
+        *f.t.caps.lock().unwrap() = caps;
+        let ctx = Ctx::new(&c, &cancel, &progress);
+        assert_eq!((ctx.link, ctx.network), (want, caps.is_remote));
+    }
+}

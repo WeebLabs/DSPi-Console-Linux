@@ -16,10 +16,11 @@ use crate::link::client::lock::{self, DeviceLockGuard};
 use crate::link::client::notices::lock_text;
 use crate::protocol::*;
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{Device, DeviceError, LegacyStatusFamily, Transport, VcStatus};
+use crate::transport::{Device, DeviceError, LegacyStatusFamily, LinkKind, Transport, VcStatus};
 use crate::types::{PresetDirectory, CHANNEL_NAME_LEN};
 
 use super::plan::Timing;
+use super::radio_plan::Link;
 use super::{Cancel, CoreAccess, Progress};
 
 pub const SLOT_COUNT: usize = 10;
@@ -102,6 +103,8 @@ pub struct Ctx<'a, A: CoreAccess> {
     pub a: &'a A,
     pub timing: Timing,
     pub network: bool,
+    /// USB, a hub or Wi-Fi: which radio and control-interface writes may go.
+    pub link: Link,
     pub cancel: &'a Cancel,
     pub progress: &'a Progress,
     pub lease: Option<Lease>,
@@ -109,8 +112,15 @@ pub struct Ctx<'a, A: CoreAccess> {
 
 impl<'a, A: CoreAccess> Ctx<'a, A> {
     pub fn new(a: &'a A, cancel: &'a Cancel, progress: &'a Progress) -> Self {
-        let network = a.with(|c| c.device_manager.transport().is_some_and(|t| t.caps().is_remote));
-        Ctx { a, timing: if network { Timing::NETWORK } else { Timing::USB }, network, cancel, progress, lease: None }
+        let caps = a.with(|c| c.device_manager.transport().map(|t| t.caps())).unwrap_or_default();
+        let network = caps.is_remote;
+        let link = match caps.link {
+            LinkKind::Usb if network => Link::Hub,
+            LinkKind::Usb => Link::Usb,
+            LinkKind::Hub => Link::Hub,
+            LinkKind::Wifi => Link::Wifi,
+        };
+        Ctx { a, timing: if network { Timing::NETWORK } else { Timing::USB }, network, link, cancel, progress, lease: None }
     }
 
     pub fn report(&self, fraction: f64, status: impl Into<String>) {

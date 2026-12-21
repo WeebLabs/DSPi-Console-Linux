@@ -537,11 +537,41 @@ pub trait LinkTap: Send + Sync {
 // The transport
 // ═══════════════════════════════════════════════════════════════════
 
+thread_local! {
+    static READS_CAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Let this thread's remote reads wait as the UI thread's do (a second at
+/// most), for a worker that reads on the UI's behalf: the state read on
+/// connecting to a hub or Wi-Fi board, the statistics polls.
+pub fn set_reads_capped(on: bool) {
+    READS_CAPPED.with(|c| c.set(on));
+}
+
+/// Whether this thread's remote reads wait a second at most.
+pub fn reads_capped() -> bool {
+    READS_CAPPED.with(|c| c.get())
+}
+
+/// How the board is reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinkKind {
+    /// The board's own USB port, on this machine.
+    #[default]
+    Usb,
+    /// Through a DSPi Link hub (another Console or a bridge).
+    Hub,
+    /// The board's own Wi-Fi control service.
+    Wifi,
+}
+
 /// What a transport can do beyond the basics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransportCaps {
     /// Reached through a hub or over a network.
     pub is_remote: bool,
+    /// USB, a hub or Wi-Fi: what a wired-only write may go over.
+    pub link: LinkKind,
     /// Retry a timed-out read once after 150 ms (a Link hop may be slow; a
     /// USB timeout means the board is not answering).
     pub retries_timed_out_reads: bool,
@@ -1009,6 +1039,10 @@ pub(crate) mod mock {
         pub commands: Mutex<Option<CommandSet>>,
         pub generation: u64,
         pub bulk: Mutex<Vec<u8>>,
+        /// What `caps()` answers (USB by default).
+        pub caps: Mutex<TransportCaps>,
+        /// The device lock: (granted, taken, released)
+        pub lock: Mutex<(bool, u32, u32)>,
     }
 
     impl MockTransport {
@@ -1020,6 +1054,8 @@ pub(crate) mod mock {
                 commands: Mutex::new(None),
                 generation: next_generation(),
                 bulk: Mutex::new(Vec::new()),
+                caps: Mutex::new(TransportCaps::default()),
+                lock: Mutex::new((true, 0, 0)),
             })
         }
 
@@ -1031,6 +1067,19 @@ pub(crate) mod mock {
     impl Transport for MockTransport {
         fn session(&self) -> SessionId {
             USB_SESSION
+        }
+        fn caps(&self) -> TransportCaps {
+            *self.caps.lock().unwrap()
+        }
+        fn acquire_lock(&self, _reason: &str, _timeout: Duration) -> bool {
+            let mut l = self.lock.lock().unwrap();
+            if l.0 {
+                l.1 += 1;
+            }
+            l.0
+        }
+        fn release_lock(&self) {
+            self.lock.lock().unwrap().2 += 1;
         }
         fn generation(&self) -> u64 {
             self.generation

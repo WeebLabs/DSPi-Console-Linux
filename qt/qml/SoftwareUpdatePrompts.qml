@@ -89,6 +89,8 @@ Item {
             w.raise()
             w.requestActivate()
         }
-        function onQuitRequested() { if (prompts.app) prompts.app.close() }
+        // Quits for real even with the tray icon on (closing the window would
+        // only hide it), through the unsaved-changes prompt
+        function onQuitRequested() { if (prompts.app) prompts.app.quitApp() }
     }
 }

@@ -16,6 +16,7 @@
         <file>qml/WhatsNewWindow.qml</file>
         <file>qml/SoftwareUpdateWindow.qml</file>
         <file>qml/SoftwareUpdatePrompts.qml</file>
+        <file>qml/DeviceBackupFlow.qml</file>
         <file>qml/GettingStartedView.qml</file>
         <file>whatsnew.json</file>
         <file>dspi-console.svg</file>
@@ -118,6 +119,9 @@
         <file>icons/lock.svg</file>
         <file>icons/lock-open.svg</file>
         <file>icons/network.svg</file>
+        <file>icons/waveform-circle.svg</file>
+        <file>icons/tray-waveform.svg</file>
+        <file>icons/tray-waveform-fill.svg</file>
         <file>icons/desktop.svg</file>
         <file>icons/bridge.svg</file>
         <file>icons/person.svg</file>
@@ -226,7 +230,6 @@
         <file>qml/components/SectionLabel.qml</file>
         <file>qml/components/MenuLink.qml</file>
         <file>qml/components/TubeIllustration.qml</file>
-        <file>qml/components/SoundstageIllustration.qml</file>
         <file>qml/components/PeqShapeGlyph.qml</file>
         <file>qml/components/PeqBandHud.qml</file>
         <file>qml/components/PeqShapeCard.qml</file>

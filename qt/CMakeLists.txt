@@ -34,6 +34,8 @@ add_executable(DSPiConsole
     src/AppUpdater.cpp
     src/UpdateFeed.cpp
     src/Ed25519.cpp
+    src/BackupController.cpp
+    src/BackgroundMode.cpp
     resources.qrc
 )
 

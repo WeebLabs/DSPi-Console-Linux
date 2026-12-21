@@ -77,6 +77,32 @@ fn write_json(v: Option<Value>, out_buf: *mut c_char, buf_len: u32) -> u32 {
     (s.len() + 1) as u32
 }
 
+/// A panic's message, as far as it has one.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "an internal error".into())
+}
+
+/// The result of a run that panicked: nothing is known about the device. The
+/// UI words it as Windows words an exception (`"crashed": true`).
+fn crashed(kind: Kind, message: &str) -> Value {
+    match kind {
+        Kind::Backup => json!({
+            "kind": "backup", "ok": false, "crashed": true, "message": message,
+            "lockRefused": false, "cancelled": false, "document": null,
+        }),
+        Kind::Restore => json!({
+            "kind": "restore", "crashed": true, "message": message, "completed": false, "cancelled": false,
+            "lockRefused": false, "wroteAnything": true, "abortReason": null,
+            "presetsRestored": [], "presetsRemoved": [], "presetSkips": [], "skipped": [], "failed": [], "notes": [],
+            "hasProblems": true,
+        }),
+    }
+}
+
 /// Start `run` for `core` unless a run is going; false if one is.
 fn start(core: *mut FfiCore, kind: Kind, run: impl FnOnce(&FfiAccess, &Job) -> Value + Send + 'static) -> bool {
     if core.is_null() {
@@ -111,7 +137,11 @@ fn start(core: *mut FfiCore, kind: Kind, run: impl FnOnce(&FfiAccess, &Job) -> V
             Kind::Restore => "dspi-restore".into(),
         })
         .spawn(move || {
-            let outcome = run(&access, &worker);
+            // A panic in a step must still end the run with a result (the UI
+            // waits for one), and must not leave the core's lock poisoned
+            // for the UI's next call (`lock_core` takes it back).
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&access, &worker)))
+                .unwrap_or_else(|payload| crashed(kind, &panic_text(payload.as_ref())));
             *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
             worker.done.store(true, Ordering::SeqCst);
         });
@@ -312,7 +342,8 @@ pub fn inspect(text: &str, device: Option<(Option<String>, String)>) -> Value {
             "wireFormatVersion": m.wire_format_version,
         },
         "serialTail": serial_tail,
-        "presetCount": doc.presets.as_ref().map(Vec::len),
+        // Presets that carry a document (Windows counts those for the label)
+        "presetCount": doc.presets.as_ref().map(|p| p.iter().filter(|x| x.document.is_some()).count()),
         "available": {
             "presets": doc.presets.is_some() || doc.directory.is_some() || doc.live.is_some(),
             "removePresets": doc.presets.is_some(),
@@ -356,13 +387,17 @@ mod tests {
     use std::ffi::CString;
     use std::time::{Duration, Instant};
 
+    /// One call into a buffer with room to spare: the progress of a running
+    /// job changes between calls (its status text grows and shrinks), so a
+    /// size asked for first may no longer fit by the second call.
     fn read(f: impl Fn(*mut c_char, u32) -> u32) -> Option<Value> {
-        let need = f(std::ptr::null_mut(), 0);
+        let room = (f(std::ptr::null_mut(), 0) as usize).max(1) * 2 + 4096;
+        let mut buf = vec![0u8; room];
+        let need = f(buf.as_mut_ptr() as *mut c_char, room as u32);
         if need == 0 {
             return None;
         }
-        let mut buf = vec![0u8; need as usize];
-        assert_eq!(f(buf.as_mut_ptr() as *mut c_char, need), need);
+        assert!(need as usize <= room, "{need} bytes do not fit in {room}");
         let text = std::ffi::CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap();
         Some(serde_json::from_str(text).unwrap())
     }
@@ -428,6 +463,28 @@ mod tests {
         assert!(!dspi_backup_running(core));
         // Put back as it was, whatever step the cancel caught.
         assert_eq!(f.fw.lock().unwrap().last_active, 2);
+        crate::dspi_core_free(core);
+    }
+
+    /// A step that panics while it holds the core's lock ends the run with
+    /// a result, and the core stays usable through the C ABI afterwards.
+    #[test]
+    fn a_panic_in_a_step_ends_the_run_and_leaves_the_core_usable() {
+        let (_f, c) = Fake::new(fake::three_presets());
+        let core = Box::into_raw(Box::new(FfiCore { inner: c }));
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        assert!(start(core, Kind::Restore, |a, _job| a.with(|_c| -> Value { panic!("step blew up") })));
+        let result = wait_done(core);
+        std::panic::set_hook(prev);
+        assert_eq!(result["kind"], "restore");
+        assert_eq!(result["crashed"], true);
+        assert_eq!(result["message"], "step blew up");
+        // The lock was poisoned by the panic; the next call takes it back.
+        assert!(crate::with_core(core, |c| c.device_manager.device().is_some()));
+        assert!(dspi_backup_start_capture(core, CString::new("1").unwrap().as_ptr(), 0));
+        assert_eq!(wait_done(core)["ok"], true);
+        dspi_backup_shutdown(core);
         crate::dspi_core_free(core);
     }
 

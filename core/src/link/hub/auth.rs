@@ -274,6 +274,21 @@ impl AuthStore {
         self.events.drain();
     }
 
+    /// Clears a window that has run out (posts a change for the UI). Checks
+    /// and clears under one lock, so a window opened meanwhile is never
+    /// mistaken for the expired one.
+    pub fn clear_expired_pairing(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.pin.is_none() || self.window_open(&st) {
+                return;
+            }
+            clear_pin(&mut st);
+            self.post(AuthEvent::Changed);
+        }
+        self.events.drain();
+    }
+
     fn window_open(&self, st: &State) -> bool {
         st.pin.is_some() && st.pin_expiry.is_some_and(|e| self.clock.now() < e)
     }
@@ -805,6 +820,24 @@ mod tests {
         c.advance(Duration::from_secs(121));
         assert_eq!(s.active_pin(), None);
         assert_eq!(s.pair(&pin, "x", Role::Viewer, "p").unwrap_err(), AuthFailure::Expired);
+        assert_eq!(s.pair(&pin, "x", Role::Viewer, "p").unwrap_err(), AuthFailure::NoPairingActive);
+    }
+
+    /// The service's expiry sweep clears only a window that ran out: one
+    /// opened just before it runs stays open.
+    #[test]
+    fn clearing_an_expired_window_leaves_an_open_one() {
+        let (c, s) = store();
+        let e = events(&s);
+        s.clear_expired_pairing();
+        assert!(e.lock().unwrap().is_empty(), "no window, nothing to clear");
+        let pin = s.begin_pairing();
+        s.clear_expired_pairing();
+        assert_eq!(s.active_pin(), Some(pin.clone()));
+        c.advance(Duration::from_secs(121));
+        e.lock().unwrap().clear();
+        s.clear_expired_pairing();
+        assert_eq!(*e.lock().unwrap(), vec![AuthEvent::Changed]);
         assert_eq!(s.pair(&pin, "x", Role::Viewer, "p").unwrap_err(), AuthFailure::NoPairingActive);
     }
 

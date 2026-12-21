@@ -208,6 +208,9 @@ SettingsPage {
             title: page.copy.control_title || "Enable Wi-Fi Control"
             detail: page.copy.control_detail || ""
             warning: page.snap && page.snap.control_warning ? page.snap.control_warning : ""
+            // The whole row greys, as the Join row does (macOS
+            // headerRow(...).disabled(locked || snap == nil))
+            enabled: !page.locked && !!page.snap
             Row {
                 spacing: 10
                 RadioPill {
@@ -218,7 +221,6 @@ SettingsPage {
                 }
                 RadioSwitch {
                     anchors.verticalCenter: parent.verticalCenter
-                    enabled: !page.locked && !!page.snap
                     value: controlSection.enabledInFlash
                     onFlipped: {
                         if (on) wifi.provision(0, false)

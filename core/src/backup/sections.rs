@@ -43,9 +43,10 @@ fn fail_unless_gone<A: CoreAccess>(ctx: &Ctx<A>, report: &mut RestoreReport, lin
     Ok(())
 }
 
-/// How the app reaches the board (Linux has no Wi-Fi link of its own).
+/// How the app reaches the board: its own USB port, a DSPi Link hub, or the
+/// board's Wi-Fi control service (Windows `DeviceBackupService.LinkOf`).
 pub fn link_of<A: CoreAccess>(ctx: &Ctx<A>) -> Link {
-    if ctx.network { Link::Hub } else { Link::Usb }
+    ctx.link
 }
 
 // ── Capture ─────────────────────────────────────────────────────────

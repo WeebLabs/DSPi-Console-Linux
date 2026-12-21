@@ -40,7 +40,18 @@
 #include "AppUpdater.h"
 #include "LinkController.h"
 #include "WifiController.h"
+#include "BackupController.h"
+#include "BackgroundMode.h"
 #include <QStandardPaths>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QSocketNotifier>
+#include <QCryptographicHash>
+#ifndef Q_OS_WIN
+#include <csignal>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 static void setPlatformDarkMode()
 {
@@ -214,6 +225,43 @@ static void adoptDesktopCursor()
 }
 #endif
 
+// ── One instance per user (and per --profile) ──
+// A second launch (a click on the launcher, the login autostart) asks the
+// running one to show its window and leaves: two instances would fight over
+// the USB board and the Link port. --profile instances are kept apart.
+static QString instanceServerName()
+{
+    const QByteArray key = QCryptographicHash::hash(QCoreApplication::applicationName().toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
+    const QString name = QStringLiteral("dspi-console-%1").arg(QString::fromLatin1(key));
+    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    return runtime.isEmpty() ? name + "-" + QString::number(getuid()) : runtime + "/" + name + ".sock";
+}
+
+// True when another instance took the request (this one should exit)
+static bool handOffToRunningInstance(const QString &name)
+{
+    QLocalSocket socket;
+    socket.connectToServer(name);
+    if (!socket.waitForConnected(1000)) return false;
+    socket.write("show\n");
+    socket.flush();
+    socket.waitForBytesWritten(1000);
+    // The first instance answers once it has the request
+    socket.waitForReadyRead(1000);
+    return true;
+}
+
+#ifndef Q_OS_WIN
+// SIGTERM / SIGINT quit cleanly (sharing stops with 4003, the board is let
+// go): the handler only writes to a socket the event loop watches
+static int signalFds[2] = { -1, -1 };
+static void onQuitSignal(int)
+{
+    const char c = 1;
+    if (signalFds[0] >= 0) (void)!::write(signalFds[0], &c, 1);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 #ifndef Q_OS_MACOS
@@ -235,6 +283,10 @@ int main(int argc, char *argv[])
     adoptDesktopCursor();   // before any window shows a cursor
 #endif
     app.installEventFilter(new TextFocusReleaser(&app));
+    // The app quits from the main window's close (or the tray's Quit), never
+    // because the last visible window went: with the main window hidden in
+    // the tray, closing Settings must not end the hub
+    app.setQuitOnLastWindowClosed(false);
 #ifdef Q_OS_MACOS
     macUseSrgbWindows(&app);
     // Text drawn by CoreText, as AppKit draws it, rather than from Qt Quick's
@@ -264,6 +316,32 @@ int main(int argc, char *argv[])
         }
     }
     app.setApplicationVersion("1.1.7-beta3");   // firmware release this Console targets
+
+    const QString instanceName = instanceServerName();
+    if (handOffToRunningInstance(instanceName)) return 0;
+    QLocalServer instanceServer;
+    QLocalServer::removeServer(instanceName);      // left behind by a crash
+    instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+    if (!instanceServer.listen(instanceName))
+        qWarning("Single instance: could not listen on %s: %s", qPrintable(instanceName), qPrintable(instanceServer.errorString()));
+
+#ifndef Q_OS_WIN
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, signalFds) == 0) {
+        auto *notifier = new QSocketNotifier(signalFds[1], QSocketNotifier::Read, &app);
+        QObject::connect(notifier, &QSocketNotifier::activated, &app, [notifier]() {
+            char c;
+            (void)!::read(signalFds[1], &c, 1);
+            notifier->setEnabled(false);
+            QCoreApplication::quit();
+        });
+        struct sigaction sa = {};
+        sa.sa_handler = onQuitSignal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT, &sa, nullptr);
+    }
+#endif
 #ifndef Q_OS_MACOS
     // The Wayland app id, matched to dspi-console.desktop for the taskbar icon
     app.setDesktopFileName(QStringLiteral("dspi-console"));
@@ -398,6 +476,7 @@ int main(int argc, char *argv[])
     qmlRegisterType<PeqEditorItem>("DSPi", 1, 0, "PeqEditorItem");
     qmlRegisterType<SpectrumCurveItem>("DSPi", 1, 0, "SpectrumCurveItem");
     qmlRegisterType<SpectrumBarsItem>("DSPi", 1, 0, "SpectrumBarsItem");
+    qmlRegisterType<SpectrumRequest>("DSPi", 1, 0, "SpectrumRequest");
     qmlRegisterType<PointerTracker>("DSPi", 1, 0, "PointerTracker");
     qmlRegisterType<BufferTraceItem>("DSPi", 1, 0, "BufferTraceItem");
     qmlRegisterType<MeterItem>("DSPi", 1, 0, "MeterItem");
@@ -421,6 +500,20 @@ int main(int argc, char *argv[])
     // Wi-Fi devices: after the Link client (its device list merges the
     // Wi-Fi routes); discovery also runs while the Link side looks for hubs
     WifiController wifi(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
+    // Device backup and restore (File > Import / Export > Device Backup)
+    BackupController backup(&bridge);
+    // Service mode: the tray icon, close to tray, start at login
+    BackgroundMode background(&bridge, &link);
+    QObject::connect(&instanceServer, &QLocalServer::newConnection, &background, [&instanceServer, &background]() {
+        while (QLocalSocket *peer = instanceServer.nextPendingConnection()) {
+            QObject::connect(peer, &QLocalSocket::readyRead, peer, [peer, &background]() {
+                if (peer->readAll().contains("show")) background.restore();
+                peer->write("ok\n");
+                peer->disconnectFromServer();
+            });
+            QObject::connect(peer, &QLocalSocket::disconnected, peer, &QObject::deleteLater);
+        }
+    });
     auto followHubSearch = [&link, &wifi]() { wifi.setLookForHubs(link.hubs().value("look_for_hubs").toBool()); };
     QObject::connect(&link, &LinkController::hubsChanged, &wifi, followHubSearch);
     followHubSearch();
@@ -450,6 +543,10 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("dspiLink", &link);
     engine.rootContext()->setContextProperty("wifi", &wifi);
+    engine.rootContext()->setContextProperty("deviceBackup", &backup);
+    engine.rootContext()->setContextProperty("backgroundMode", &background);
+    // Straight to the tray (Settings > Networking: start in the tray only)
+    engine.rootContext()->setContextProperty("launchHidden", background.launchHidden());
     engine.rootContext()->setContextProperty("isMacOS", isMacOS);
 #ifdef Q_OS_MACOS
     // The native Console's colours, read by the MacColors singleton
@@ -476,6 +573,7 @@ int main(int argc, char *argv[])
     updater.start();
 
     auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    background.setMainWindow(mainWindow);
     setupPlatformEffects(mainWindow);
 #ifndef Q_OS_MACOS
     // The sidebar is resizable; QML updates the strip as it changes
@@ -483,6 +581,11 @@ int main(int argc, char *argv[])
 #endif
 
     const int code = app.exec();
+    // Quit order: the windows are gone; a backup or restore is cancelled and
+    // waited for (it puts the board back), the Wi-Fi link is let go, sharing
+    // stops (clients get 4003), and only then does the bridge free the core
+    instanceServer.close();
+    backup.shutdown();
     wifi.shutdown();
     link.shutdown();
     return code;

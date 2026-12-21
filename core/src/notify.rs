@@ -264,6 +264,10 @@ impl DspiCore {
                 }
                 EVT_CS_IR_LEARN if p.len() >= 12 => {
                     self.cs.learn = Some((p[4], p[5], read_u32_le(p, 8)));
+                    // The learn ended: the device lock taken at arm goes
+                    if p[4] != crate::cs::IR_LEARN_ARMED {
+                        self.ir_learn_lock = None;
+                    }
                     r.flags |= NOTIFY_IR_LEARN;
                 }
                 EVT_ADAT_STATE | EVT_I2S_SLAVE_STATE | EVT_ADAT_INPUT_STATE => r.flags |= NOTIFY_IO_STATE,

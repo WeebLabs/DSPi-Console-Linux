@@ -93,6 +93,7 @@ void RtaViewBase::setController(QObject *c) {
     resubscribe();
 }
 
+void RtaViewBase::setSubscribes(bool on) { if (on != m_subscribes) { m_subscribes = on; emit activeChanged(); resubscribe(); } }
 void RtaViewBase::setActive(bool a) { if (a != m_active) { m_active = a; emit activeChanged(); resubscribe(); } }
 void RtaViewBase::setTap(int t) { if (t != m_tap) { m_tap = t; emit sourceChanged(); resubscribe(); } }
 void RtaViewBase::setFloorDb(qreal v) { if (v != m_floorDb) { m_floorDb = v; emit styleChanged(); update(); } }
@@ -108,7 +109,7 @@ void RtaViewBase::itemChange(ItemChange change, const ItemChangeData &value) {
 // Subscribed only while shown: hidden views cost the device nothing
 void RtaViewBase::resubscribe() {
     const int mask = channelMask();
-    const bool want = m_rta && m_active && isVisible() && mask;
+    const bool want = drawing() && m_subscribes;
     if (want) {
         if (m_sub) m_rta->update(m_sub, m_tap, mask, wantsBins());
         else m_sub = m_rta->subscribe(m_tap, mask, wantsBins());
@@ -131,7 +132,7 @@ qreal RtaViewBase::yForDb(qreal db, qreal top, qreal bottom) const {
 }
 
 void RtaViewBase::onFrame() {
-    if (m_sub && m_rta) {
+    if (drawing()) {
         takeFrame();
         m_populated = m_rta->snapshot().tap == m_tap ? m_rta->snapshot().populated : 0;
     } else {
@@ -171,6 +172,19 @@ static QVector<float> levelsOf(const RtaChannelFrame *f) {
     }
     return v;
 }
+
+// ── SpectrumRequest ──
+
+void SpectrumRequest::setChannels(const QVariantList &l) {
+    if (l == m_channelList) return;
+    m_channelList = l;
+    m_mask = 0;
+    for (const QVariant &v : l) if (v.toInt() >= 0 && v.toInt() < 16) m_mask |= 1 << v.toInt();
+    emit sourceChanged();
+    resubscribe();
+}
+
+void SpectrumRequest::setBins(bool on) { if (on != m_bins) { m_bins = on; emit sourceChanged(); resubscribe(); } }
 
 // ── SpectrumCurveItem ──
 

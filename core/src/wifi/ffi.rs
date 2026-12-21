@@ -711,9 +711,12 @@ mod tests {
         dspi_wifi_set_discovery(core, 0);
 
         let s = CString::new(SN).unwrap();
+        EVENTS.store(0, Ordering::SeqCst);
         assert!(dspi_wifi_select(core, s.as_ptr()));
+        // The connect thread fills the core's slot, then announces it: the
+        // event can come a moment after the core reports a device.
         wait("selected", || crate::dspi_is_connected(core));
-        assert!(EVENTS.load(Ordering::SeqCst) & DSPI_WIFI_EVENT_SELECTION != 0);
+        wait("selection event", || EVENTS.load(Ordering::SeqCst) & DSPI_WIFI_EVENT_SELECTION != 0);
         let st = json_of(|b, n| dspi_wifi_status_json(core, b, n));
         assert_eq!(st["link"], "wifi");
         assert_eq!(st["firmware_install_available"], false);

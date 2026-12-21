@@ -2,12 +2,36 @@
 #include "DSPiBridge.h"
 
 #include <QDateTime>
+#include <QThreadPool>
 #include <QPainter>
 #include <QPainterPath>
 #ifdef Q_OS_MACOS
 #include "MacSystemColors.h"
 #endif
 #include <algorithm>
+
+// One slow poll's device reads, taken on the UI thread over USB and on a
+// worker over a hub or Wi-Fi; applied on the UI thread
+struct StatsSlowRead {
+    bool haveStats = false;
+    StatsSnapshot st {};
+    int8_t ring = -1;
+    RingHealth health {};
+    bool rxOk = false;
+    SpdifRxStatus rx {};
+    bool pinOk = false;
+    quint8 pin = 0;
+    bool csOk = false;
+    quint8 cs[24] {};
+    bool bsOk = false;
+    SpdifBitstreamStatus bs {};
+    bool lgOk = false;
+    LgStatus lg {};
+    bool adatOk = false;
+    AdatOutStatus adat {};
+    bool i2sOk = false;
+    InputLockStatus i2s {};
+};
 
 namespace {
 // The S/PDIF receiver's source, by its built-in name (macOS sourceString)
@@ -74,6 +98,9 @@ void StatsController::onDeviceChanged() {
     const QString serial = usable ? m_bridge->selectedSerial() : QString();
     if (serial == m_serial) return;
     m_serial = serial;
+    // Reads in flight for the previous board are dropped
+    m_generation++;
+    m_slowInFlight = m_fastInFlight = false;
     // Nothing carries over from the previous device
     m_haveStarvation = false;
     m_lgSupported = false;
@@ -106,16 +133,62 @@ void StatsController::updateTimers() {
     else { m_slow.stop(); m_fast.stop(); }
 }
 
+bool StatsController::remote() const { return m_bridge->isRemote() || m_bridge->onWifi(); }
+
 void StatsController::pollSlow() {
-    QVariantMap m;
+    if (m_bridge->deviceFlowRunning()) return;
     if (m_serial.isEmpty()) {
         if (!m_info.isEmpty()) { m_info.clear(); emit infoChanged(); }
         return;
     }
-    // Each telemetry struct read once, so the per-output starvation counts
-    // and their total are one snapshot
-    StatsSnapshot st {};
-    const bool haveStats = dspi_fetch_stats(m_core, &st);
+    const bool decode = m_bridge->decode().value("supported").toBool();
+    const bool rp2350 = m_bridge->platformName() == "RP2350";
+    if (!remote()) {
+        applySlow(readSlow(m_core, decode, rp2350));
+        return;
+    }
+    if (m_slowInFlight) return;
+    m_slowInFlight = true;
+    FfiCore *core = m_core;
+    const quint64 generation = m_generation;
+    QThreadPool::globalInstance()->start([this, core, decode, rp2350, generation]() {
+        dspi_set_thread_reads_capped(true);
+        const StatsSlowRead r = readSlow(core, decode, rp2350);
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, r, generation]() {
+            if (generation != m_generation) return;
+            m_slowInFlight = false;
+            if (!m_serial.isEmpty()) applySlow(r);
+        }, Qt::QueuedConnection);
+    });
+}
+
+// Each telemetry struct read once, so the per-output starvation counts and
+// their total are one snapshot. Device reads only: no bridge state.
+StatsSlowRead StatsController::readSlow(FfiCore *core, bool decode, bool rp2350) {
+    StatsSlowRead r;
+    r.haveStats = dspi_fetch_stats(core, &r.st);
+    r.ring = dspi_fetch_ring_health(core, &r.health);
+    r.rxOk = dspi_fetch_spdif_rx_status(core, &r.rx);
+    if (r.rxOk) {
+        const int src = r.rx.input_source;
+        const int index = src == 1 ? 0 : (src >= 4 && src <= 6) ? src - 3 : 0;
+        r.pinOk = dspi_fetch_spdif_rx_pin(core, quint8(index), &r.pin);
+        r.csOk = r.rx.state == 2 && dspi_fetch_spdif_rx_channel_status(core, r.cs);
+        // IEC 61937 bitstream (AC-3 / DTS); skipped where the build lacks
+        // the command (macOS StatsView)
+        r.bsOk = decode && dspi_fetch_bitstream_status(core, &r.bs);
+    }
+    r.lgOk = dspi_fetch_lg_status(core, &r.lg);
+    r.adatOk = rp2350 && dspi_fetch_adat_out_status(core, &r.adat);
+    r.i2sOk = dspi_fetch_input_lock(core, 0, &r.i2s);
+    return r;
+}
+
+void StatsController::applySlow(const StatsSlowRead &r) {
+    QVariantMap m;
+    const StatsSnapshot &st = r.st;
+    const bool haveStats = r.haveStats;
     if (haveStats && st.has_system) {
         m["clockMHz"] = st.clock_hz / 1e6;
         m["coreVolts"] = st.core_mv / 1000.0;
@@ -147,8 +220,8 @@ void StatsController::pollSlow() {
 
     // Output ring health, on firmware with the latency setting; a timed-out
     // read keeps what was shown rather than zeros
-    RingHealth h {};
-    switch (dspi_fetch_ring_health(m_core, &h)) {
+    const RingHealth &h = r.health;
+    switch (r.ring) {
     case 1:
         m_fillOnRing = true;
         m["ringHealth"] = QVariantMap{
@@ -168,8 +241,8 @@ void StatsController::pollSlow() {
     m["previousEventMs"] = m_previousEvent;
 
     // S/PDIF receiver
-    SpdifRxStatus rx {};
-    if (dspi_fetch_spdif_rx_status(m_core, &rx)) {
+    if (r.rxOk) {
+        const SpdifRxStatus &rx = r.rx;
         QVariantMap s;
         s["state"] = rx.state;
         s["source"] = inputSourceName(rx.input_source);
@@ -182,21 +255,18 @@ void StatsController::pollSlow() {
         s["libState"] = rx.lib_state;
         s["stableCallbacks"] = rx.stable_callbacks;
         s["lostCallbacks"] = rx.lost_callbacks;
-        int index = rx.input_source == 1 ? 0 : (rx.input_source >= 4 && rx.input_source <= 6) ? rx.input_source - 3 : 0;
-        quint8 pin = 0;
-        if (dspi_fetch_spdif_rx_pin(m_core, quint8(index), &pin) && pin) s["pin"] = pin;
-        quint8 cs[24];
-        if (rx.state == 2 && dspi_fetch_spdif_rx_channel_status(m_core, cs)) {
+        if (r.pinOk && r.pin) s["pin"] = r.pin;
+        if (r.csOk) {
+            const quint8 *cs = r.cs;
             s["consumer"] = (cs[0] & 0x01) == 0;
             s["pcm"] = (cs[0] & 0x02) == 0;
             s["copyPermitted"] = (cs[0] & 0x04) != 0;
             s["category"] = categoryName(cs[1]);
             s["wordLength"] = wordLengthName(cs[4]);
         }
-        // IEC 61937 bitstream (AC-3 / DTS), once a burst has been seen;
-        // skipped where the build lacks the command (macOS StatsView)
-        SpdifBitstreamStatus bs {};
-        if (m_bridge->decode().value("supported").toBool() && dspi_fetch_bitstream_status(m_core, &bs)) {
+        // IEC 61937 bitstream, once a burst has been seen
+        if (r.bsOk) {
+            const SpdifBitstreamStatus &bs = r.bs;
             m_bridge->bitstreamFetched();
             if (bs.format != SPDIF_FORMAT_PCM || bs.muted || bs.burst_count > 0) {
                 QVariantMap d = m_bridge->decode();
@@ -216,19 +286,22 @@ void StatsController::pollSlow() {
     }
 
     // LG Sound Sync (shown once the device has answered)
-    QVariantMap lg = m_bridge->fetchLgStatus();
-    if (!lg.isEmpty()) m_lgSupported = true;
-    if (m_lgSupported && !lg.isEmpty()) m["lg"] = lg;
+    if (r.lgOk) {
+        m_lgSupported = true;
+        m["lg"] = QVariantMap{ { "enabled", r.lg.enabled }, { "present", r.lg.present },
+                               { "volume", int(r.lg.volume) }, { "muted", r.lg.muted } };
+    }
 
     // ADAT bulk output (RP2350)
-    if (m_bridge->platformName() == "RP2350") {
-        QVariantMap adat = m_bridge->fetchAdatOutStatus();
-        if (!adat.isEmpty()) m["adatOut"] = adat;
+    if (r.adatOk) {
+        m["adatOut"] = QVariantMap{ { "enabled", r.adat.enabled }, { "active", r.adat.active }, { "pin", int(r.adat.pin) },
+                                    { "rateOk", r.adat.rate_ok }, { "resyncCount", int(r.adat.resync_count) },
+                                    { "slipCount", int(r.adat.slip_count) } };
     }
 
     // I2S input as clock slave
-    InputLockStatus i2s {};
-    if (dspi_fetch_input_lock(m_core, 0, &i2s) && i2s.clock_mode == 1) {
+    if (r.i2sOk && r.i2s.clock_mode == 1) {
+        const InputLockStatus &i2s = r.i2s;
         m["i2sSlave"] = QVariantMap{
             { "state", i2s.state }, { "detectedKHz", i2s.detected_rate / 1000.0 },
             { "measuredKHz", i2s.measured_hz / 1000.0 }, { "lockCount", i2s.lock_count }, { "lossCount", i2s.loss_count },
@@ -239,12 +312,35 @@ void StatsController::pollSlow() {
 }
 
 void StatsController::pollFast() {
+    if (m_bridge->deviceFlowRunning()) return;
     if (m_serial.isEmpty()) {
         if (!m_buffers.isEmpty()) { m_buffers.clear(); emit buffersChanged(); }
         return;
     }
-    BufferStats b {};
-    if (!dspi_fetch_buffer_stats(m_core, &b)) return;
+    if (!remote()) {
+        BufferStats b {};
+        if (dspi_fetch_buffer_stats(m_core, &b)) applyFast(b);
+        return;
+    }
+    if (m_fastInFlight) return;
+    m_fastInFlight = true;
+    FfiCore *core = m_core;
+    const quint64 generation = m_generation;
+    QThreadPool::globalInstance()->start([this, core, generation]() {
+        dspi_set_thread_reads_capped(true);
+        BufferStats b {};
+        const bool ok = dspi_fetch_buffer_stats(core, &b);
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, ok, b, generation]() {
+            if (generation != m_generation) return;
+            m_fastInFlight = false;
+            if (ok && !m_serial.isEmpty()) applyFast(b);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void StatsController::applyFast(const BufferStats &stats) {
+    BufferStats b = stats;
     // Percentages against the 512-frame ring rather than the wire's 768-frame scale
     if (m_fillOnRing) dspi_buffer_stats_to_ring(&b);
 

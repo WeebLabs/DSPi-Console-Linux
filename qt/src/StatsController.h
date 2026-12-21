@@ -14,6 +14,7 @@ extern "C" {
 }
 
 class DSPiBridge;
+struct StatsSlowRead;
 
 // System Statistics: device counters every 2 s and buffer fill levels every
 // 60 ms (with a 15 s history for the traces), polled only while the window
@@ -52,8 +53,16 @@ signals:
 private:
     void pollSlow();
     void pollFast();
+    static StatsSlowRead readSlow(FfiCore *core, bool decode, bool rp2350);
+    void applySlow(const StatsSlowRead &r);
+    void applyFast(const BufferStats &b);
+    // Over a hub or Wi-Fi: the reads run on a worker, one at a time, each a
+    // second at most, and are dropped if the board changed meanwhile
+    bool remote() const;
     void updateTimers();
     void onDeviceChanged();
+    bool m_slowInFlight = false, m_fastInFlight = false;
+    quint64 m_generation = 0;
 
     DSPiBridge *m_bridge;
     FfiCore *m_core;

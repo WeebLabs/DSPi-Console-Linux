@@ -599,6 +599,11 @@ public:
     void markHardwareUnsaved();
     // Everything changed outside the setters: redraw from the core's state
     void refreshAll();
+    // A device backup or restore holds the core (an apply keeps its lock for
+    // up to ~0.5 s): the periodic reads wait until it ends rather than stall
+    // the UI thread on the lock
+    bool deviceFlowRunning() const { return m_deviceFlowRunning || m_loading; }
+    void setDeviceFlowRunning(bool on);
 
     // Magnitude curve access for C++ BodePlotItem (app ids)
     void getMagnitudeCurve(int ch, double *out);
@@ -673,7 +678,15 @@ private:
     bool m_loadOk = false;             // its state was read
     quint64 m_loadGeneration = 0;      // bumps on every load: stale async reads are dropped
     bool m_statusInFlight = false;     // a remote meter read is running
-    void loadSelectedDevice(const QString &serial);
+    bool m_deviceFlowRunning = false;  // a backup or restore holds the core
+    bool m_loading = false;            // a worker reads a remote board's state
+    bool m_notifyDeferred = false;     // notifications waited for the gate above
+    void endLoading();
+    // `read` false: a hub board whose session is not up yet (pairing): its
+    // state arrives with the session, so nothing is read or reported now
+    // `overNetwork`: a hub or Wi-Fi route, read on a worker
+    void loadSelectedDevice(const QString &serial, bool read = true, bool overNetwork = false);
+    void finishLoad(const QString &serial, bool ok, bool attempted);
     void applyStatus(SystemStatus newStatus, bool limiterRead, const float *gr, bool limiterTick);
     FfiCore *m_core = nullptr;
     SystemStatus m_status = {};

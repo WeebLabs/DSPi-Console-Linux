@@ -78,10 +78,19 @@ Window {
         easing.type: Easing.InOutCubic
     }
 
+    // While a device backup or restore runs, the rest of the app must not
+    // write to the device or change what a step is about to capture: the
+    // window's content is inert and dimmed, and it can't be closed (some
+    // windows write as they close) until the run ends (Windows DeviceFlowGate)
+    readonly property bool deviceFlowGated: typeof deviceBackup !== "undefined" && deviceBackup.running
+    onClosing: if (deviceFlowGated) close.accepted = false
+
     Item {
         id: contentArea
         anchors.fill: parent
         anchors.topMargin: appWindow.contentUnderTitlebar ? 0 : appWindow.titlebarHeight
+        enabled: !appWindow.deviceFlowGated
+        opacity: appWindow.deviceFlowGated ? 0.5 : 1
     }
 
     WindowTitleBar {

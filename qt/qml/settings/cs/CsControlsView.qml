@@ -269,7 +269,9 @@ Column {
         setMap("subMessages", k, undefined)
         var r = controlSurfaces.apply({ op: "learnArm" })
         if (!r.ok) {
-            setMap("subMessages", k, { text: "No IR receiver is active - apply the receiver first.", error: true })
+            // Another console holds the device lock (macOS dbbab79)
+            setMap("subMessages", k, { text: r.locked ? "Another console is applying changes - try again when it has finished."
+                                                      : "No IR receiver is active - apply the receiver first.", error: true })
             return
         }
         learningSub = k

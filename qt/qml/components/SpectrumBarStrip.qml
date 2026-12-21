@@ -11,9 +11,13 @@ Item {
     property var app                      // main window: selection and settings
     signal openAnalyser()
 
-    readonly property var sel: app.rtaSelection
+    // The page's own selection decides whether the strip shows and is what it
+    // asks for; while another console drives, the bars draw the device's
+    // channels (macOS)
+    readonly property var sel: app.rtaDrawn
+    readonly property bool following: app.rtaFollowed !== null
     readonly property int count: sel.channels.length
-    readonly property bool shown: app.rtaShowBars && rta.supported && bridge.connected && count > 0
+    readonly property bool shown: app.rtaShowBars && rta.supported && bridge.connected && app.rtaSelection.channels.length > 0
     readonly property int columns: Math.max(1, Math.min(count, app.rtaBarColumns))
     readonly property int rows: Math.ceil(count / columns)
     readonly property real cellHeight: count === 1 ? app.rtaBarHeight : Math.round(app.rtaBarHeight * 0.75)
@@ -34,6 +38,13 @@ Item {
         }
 
         PointerTracker { id: cardHover; anchors.fill: parent }
+
+        SpectrumRequest {
+            controller: rta
+            active: strip.shown && strip.following && Window.visibility !== Window.Minimized
+            tap: strip.app.rtaSelection.tap
+            channels: strip.app.rtaSelection.channels
+        }
 
         // Another console drives the analyser: say so above the bars
         RtaFollowingRow {
@@ -78,6 +89,7 @@ Item {
                         active: strip.shown && Window.visibility !== Window.Minimized
                         tap: strip.sel.tap
                         channel: modelData
+                        subscribes: !strip.following
                         color: bridge.channelColor(parent.app)
                         floorDb: strip.app.rtaFloorDb
                         ceilingDb: strip.app.rtaCeilingDb
