@@ -27,7 +27,7 @@ pkgbase = dspi-console
 	optdepends = udisks2: firmware updates
 	optdepends = avahi: DSPi Link hubs advertised and found through the system mDNS responder
 	optdepends = gnome-shell-extension-appindicator: system tray icon on GNOME
-	source = dspi-console::git+https://github.com/WeebLabs/DSPi-Console-Linux.git#commit=7b9143787b1f3d60f4a9f757e617e93292c35ea7
+	source = dspi-console::git+https://github.com/WeebLabs/DSPi-Console-Linux.git#commit=1740bd918b5a170d3cfd7803e013017ba2d10708
 	sha256sums = SKIP
 
 pkgname = dspi-console

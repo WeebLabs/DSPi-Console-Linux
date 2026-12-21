@@ -3,7 +3,7 @@
 pkgname=dspi-console
 pkgver=1.1.7beta3
 pkgrel=1
-_commit=7b9143787b1f3d60f4a9f757e617e93292c35ea7
+_commit=1740bd918b5a170d3cfd7803e013017ba2d10708
 pkgdesc="Control application for the DSPi audio processor"
 arch=('x86_64')
 url="https://github.com/WeebLabs/DSPi-Console-Linux"
