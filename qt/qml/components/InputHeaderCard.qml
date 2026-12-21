@@ -77,6 +77,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+                textFormat: Text.PlainText
                 text: cb.text
                 font.pixelSize: cb.fontSize
                 color: isMacOS ? (cb.active ? MacColors.accent : MacColors.secondaryLabel) : cb.active ? "white" : "#cccccc"   // Windows Console secondary text

@@ -140,6 +140,21 @@ impl DeviceManager {
         self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)
     }
 
+    /// A manager on the open remote board (a hub's or Wi-Fi) alone, sharing
+    /// this one's refusal queue, write order and band writer: for reading the
+    /// board's whole state without the core's lock (`dspi_fetch_all`). None
+    /// for a USB board, whose reads are quick.
+    pub(crate) fn remote_reader(&self) -> Option<DeviceManager> {
+        let (t, serial) = self.remote.as_ref()?;
+        let mut m = DeviceManager::new();
+        m.remote = Some((Arc::clone(t), serial.clone()));
+        m.selected_serial = Some(serial.clone());
+        m.refusals = Arc::clone(&self.refusals);
+        m.sequence = Arc::clone(&self.sequence);
+        m.band_writer = Arc::clone(&self.band_writer);
+        Some(m)
+    }
+
     /// The open USB board's transport only: what a hub may share.
     pub fn usb_transport(&self) -> Option<Arc<dyn Transport>> {
         self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)

@@ -177,11 +177,15 @@ Column {
                 var d = irDrafts[k], l = liveIr[k]
                 if (!cs.sameIr(d, l) && (cs.irConfigured(d) || cs.irConfigured(l))) subs.push({ sub: k, cmd: d })
             }
-        var status = 0
-        if (bindingChanged) status = result(controlSurfaces.apply({ op: "binding", index: slot, binding: b }))
-        if (name !== null && status === 0) status = result(controlSurfaces.apply({ op: "name", index: slot, name: name }))
-        for (var i = 0; i < subs.length && status === 0; i++)
-            status = result(controlSurfaces.apply({ op: "ir", index: subs[i].sub, command: subs[i].cmd }))
+        // In order, stopping at the first the device refuses
+        var ops = []
+        if (bindingChanged) ops.push({ op: "binding", index: slot, binding: b })
+        if (name !== null) ops.push({ op: "name", index: slot, name: name })
+        for (var i = 0; i < subs.length; i++) ops.push({ op: "ir", index: subs[i].sub, command: subs[i].cmd })
+        if (ops.length === 0) { slotApplied(slot, subs, 0); return }
+        controlSurfaces.applySequence(ops, function (r) { view.slotApplied(slot, subs, view.result(r)) })
+    }
+    function slotApplied(slot, subs, status) {
         if (status === 0) {
             // Now live: the drafts follow the device again
             setDraft(slot, cs.copy(cs.bindings[slot]))
@@ -230,9 +234,10 @@ Column {
             if (hadName) controlSurfaces.apply({ op: "name", index: slot, name: "" })
             return
         }
-        controlSurfaces.apply({ op: "binding", index: slot, binding: cs.emptyBinding() })
-        if (hadName) controlSurfaces.apply({ op: "name", index: slot, name: "" })
-        setDraft(slot, cs.copy(cs.bindings[slot]))
+        var ops = [{ op: "binding", index: slot, binding: cs.emptyBinding() }]
+        if (hadName) ops.push({ op: "name", index: slot, name: "" })
+        setDraft(slot, cs.emptyBinding())
+        controlSurfaces.applySequence(ops, function () { view.setDraft(slot, cs.copy(cs.bindings[slot])) })
     }
     function changeType(slot, type) {
         if (type !== drafts[slot].type) setDraft(slot, cs.makeBinding(type, slot))
@@ -262,21 +267,22 @@ Column {
         setMap("subMessages", k, undefined)
         setMap("expandedSubs", k, undefined)
         if (!cs.irConfigured(liveIr[k])) { setIrDraft(k, cs.emptyIr()); return }
-        controlSurfaces.apply({ op: "ir", index: k, command: cs.emptyIr() })
-        setIrDraft(k, cs.copy(cs.irCommands[k]))
+        setIrDraft(k, cs.emptyIr())
+        controlSurfaces.apply({ op: "ir", index: k, command: cs.emptyIr() }, function () { view.setIrDraft(k, cs.copy(cs.irCommands[k])) })
     }
     function startLearn(k) {
         setMap("subMessages", k, undefined)
-        var r = controlSurfaces.apply({ op: "learnArm" })
-        if (!r.ok) {
-            // Another console holds the device lock (macOS dbbab79)
-            setMap("subMessages", k, { text: r.locked ? "Another console is applying changes - try again when it has finished."
-                                                      : "No IR receiver is active - apply the receiver first.", error: true })
-            return
-        }
-        learningSub = k
-        learnMessage = "Point the remote at the receiver and press the button to learn."
-        learnTimeout.restart()
+        controlSurfaces.apply({ op: "learnArm" }, function (r) {
+            if (!r.ok) {
+                // Another console holds the device lock (macOS dbbab79)
+                view.setMap("subMessages", k, { text: r.locked ? "Another console is applying changes - try again when it has finished."
+                                                               : "No IR receiver is active - apply the receiver first.", error: true })
+                return
+            }
+            view.learningSub = k
+            view.learnMessage = "Point the remote at the receiver and press the button to learn."
+            learnTimeout.restart()
+        })
     }
     function finishLearn(state, protocol, code) {
         if (learningSub < 0) return
@@ -306,10 +312,9 @@ Column {
     Timer {
         id: learnTimeout
         interval: 11500
-        onTriggered: {
-            var r = controlSurfaces.apply({ op: "learnRead" })
+        onTriggered: controlSurfaces.apply({ op: "learnRead" }, function (r) {
             view.finishLearn(r.ok && r.state !== 1 ? r.state : 3, r.protocol || 0, r.code || 0)
-        }
+        })
     }
 
     // ── Aux ──
@@ -394,6 +399,7 @@ Column {
             onClicked: addMenu.openAt(addButton, 0, addButton.height + 4)
         }
         Text {
+            textFormat: Text.PlainText
             visible: view.firstFreeSlot < 0
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
@@ -565,6 +571,7 @@ Column {
                                 }
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 width: 38
                                 horizontalAlignment: Text.AlignRight
                                 text: Math.round(levelSlider.value) + "%"
@@ -668,6 +675,7 @@ Column {
                                 onPressedChanged: if (!pressed) aux.setB("value", Math.max(0, Math.min(25600, Math.round(value * 256))))
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 width: 38
                                 horizontalAlignment: Text.AlignRight
                                 text: Math.round(bootSlider.pressed ? bootSlider.value : card.b.value / 256) + "%"
@@ -703,11 +711,13 @@ Column {
                                     anchors.verticalCenter: parent.verticalCenter
                                     Icon { name: cs.typeIcon(parent.parent.d.type); size: 13; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.verticalCenter: parent.verticalCenter }
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: view.slotName(modelData) !== "" ? view.slotName(modelData) : cs.typeName(parent.parent.d.type)
                                         font.pixelSize: 12
                                         color: isMacOS ? MacColors.label : "white"
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: "- " + cs.actionName(parent.parent.d.action, parent.parent.d.noun) + " on " + cs.nounName(parent.parent.d.noun, parent.parent.d.type)
                                         font.pixelSize: 12
                                         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)

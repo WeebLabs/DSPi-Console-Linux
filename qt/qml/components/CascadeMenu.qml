@@ -150,6 +150,7 @@ Popup {
                         color: row.hot ? MenuStyle.highlight : "transparent"
                     }
                     Text {
+                        textFormat: Text.PlainText
                         x: 12
                         anchors.verticalCenter: parent.verticalCenter
                         text: modelData.text

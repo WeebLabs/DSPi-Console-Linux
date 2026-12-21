@@ -14,6 +14,7 @@ SettingsRow {
         text: row.buttonText
         onClicked: row.clicked()
         contentItem: Text {
+            textFormat: Text.PlainText
             text: button.text
             font.pixelSize: 13
             color: isMacOS ? (row.destructive ? MacColors.red : MacColors.label) : row.destructive ? "#ff6961" : "white"

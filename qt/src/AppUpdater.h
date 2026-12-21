@@ -69,7 +69,9 @@ public:
     bool availableSigned() const { return m_hasAvailable && UpdateFeed::signedAppImage(m_available).valid; }
     bool canInstall() const;
     QString installState() const { return m_state; }
-    bool installing() const { return m_state == "downloading" || m_state == "verifying"; }
+    // An install that has landed and waits for the relaunch counts too, as
+    // macOS `.waitingForQuit`: no automatic check offers the same update again
+    bool installing() const { return m_state == "downloading" || m_state == "verifying" || m_state == "ready"; }
     double progress() const { return m_progress; }
     QString failure() const { return m_failure; }
     QString installedVersion() const { return m_installedVersion; }
@@ -100,11 +102,19 @@ public:
 
     // The public key of the release signing key, compiled in
     static QByteArray releaseKey();
+    // What a release's .sig signs: the release's version (its tag without
+    // the "v") and the AppImage's SHA-256, so a genuine AppImage cannot be
+    // offered as another version (macOS checks the bundle's version the same
+    // way). packaging/linux/update-signing.sh writes the same text.
+    static QByteArray signedStatement(const QString &tag, const QByteArray &sha256);
     // For tests: the release key to trust instead of the one compiled in
     void setPublicKey(const QByteArray &key) { m_publicKey = key; }
     // The environment for the relaunched AppImage: this one's runtime
     // variables, and paths into its (soon unmounted) mount point, removed
     static QProcessEnvironment relaunchEnvironment(const QProcessEnvironment &env, const QString &appDir);
+    // /bin/sh's arguments for the relaunch: wait for `pid` to exit, then run
+    // `target` with `args` (this instance's command-line options)
+    static QStringList relaunchArguments(qint64 pid, const QString &target, const QStringList &args);
 
 signals:
     void changed();

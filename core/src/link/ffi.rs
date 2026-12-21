@@ -231,13 +231,24 @@ pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
     // The client side's device list follows the local boards too.
     super::client_ffi::local_changed(core);
     let Some(s) = service(core) else { return };
-    // Only a USB board is shared, never one reached through another hub;
-    // it stays shared while the UI drives a remote board (macOS).
+    // The USB board, or the Wi-Fi device this Console holds; never a board
+    // reached through another hub. A USB board stays shared while the UI
+    // drives a remote one (macOS).
     let (transport, serial) = with_core(core, |c| {
         let dm = &c.device_manager;
         (dm.usb_transport(), dm.usb_serial().map(str::to_owned))
     });
-    s.usb_changed(transport, serial.as_deref());
+    let wifi = crate::wifi::ffi::share_state(core);
+    s.board_changed(transport, serial.as_deref(), wifi);
+}
+
+/// The Wi-Fi side changed (a link came up, went offline, was taken, a
+/// failover started or ended): the hub follows. Never takes the core lock,
+/// so it is safe from any Wi-Fi thread.
+pub(crate) fn wifi_share_changed(core: *mut FfiCore) {
+    if let Some(s) = service(core) {
+        s.wifi_changed(crate::wifi::ffi::share_state(core));
+    }
 }
 
 /// This Console's hub id while its sharing service exists, so the client

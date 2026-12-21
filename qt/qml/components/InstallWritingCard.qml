@@ -20,8 +20,9 @@ Rectangle {
         Item {
             width: parent.width
             height: 18
-            Text { text: "Writing firmware"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+            Text { textFormat: Text.PlainText; text: "Writing firmware"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
             Text {
+                textFormat: Text.PlainText
                 anchors.right: parent.right
                 text: Math.round(card.progress * 100) + "%"
                 font.pixelSize: 12

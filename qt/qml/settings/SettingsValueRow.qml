@@ -8,6 +8,7 @@ SettingsRow {
     property bool mono: false
 
     Text {
+        textFormat: Text.PlainText
         text: row.value
         font.pixelSize: 13
         font.family: row.mono ? "monospace" : Qt.application.font.family

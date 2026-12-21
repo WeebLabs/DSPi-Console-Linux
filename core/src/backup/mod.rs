@@ -13,8 +13,12 @@
 //! made by either Console restores on the other.
 //!
 //! The work runs on a caller's thread and takes the core lock one step at a
-//! time ([`CoreAccess`]), so the UI keeps running; device waits happen with
-//! the lock released. The C ABI is in `backup_ffi.rs`.
+//! time ([`CoreAccess`]), so the UI keeps running. The waits between steps
+//! (preset load and save actions, directory and notification polls) run with
+//! the lock released; a step that changes the core's state (a re-read of the
+//! parameters, a document apply) holds it for its transfers, as the GUI's
+//! own calls do. The GUI holds its reads and notifications back while a run
+//! goes on (`DSPiBridge::deviceFlowRunning`). The C ABI is in `backup_ffi.rs`.
 
 pub mod cs_plan;
 pub mod cs_wire;

@@ -24,13 +24,12 @@ Column {
         for (var k in changes) c[k] = changes[k]
         // A cycle mode has a dwell floor
         if (c.mode !== cs.dmodeFixed) c.dwell = Math.max(cs.displayMinDwell, c.dwell)
-        var r = controlSurfaces.apply({ op: "displayConfig", config: c })
-        host.displayStatus = host.result(r)
+        // Queued, latest edit wins; the outcome comes back when it has run
+        controlSurfaces.apply({ op: "displayConfig", config: c }, function (r) { host.displayStatus = host.result(r) })
     }
     function setCfgFlag(mask, on) { applyConfig({ flags: on ? (cfg.flags | mask) : (cfg.flags & ~mask) }) }
     function applyPage(i, p) {
-        var r = controlSurfaces.apply({ op: "displayPage", index: i, page: p })
-        host.displayStatus = host.result(r)
+        controlSurfaces.apply({ op: "displayPage", index: i, page: p }, function (r) { host.displayStatus = host.result(r) })
     }
     function pageActive(p) { return !!p && (p.flags & cs.dpageActive) !== 0 }
     // "Out 3 Gain", "Out 1 Band 3 Filter Gain": the label the panel renders
@@ -168,6 +167,7 @@ Column {
         detail: ds.st.naks > 0 ? ds.st.naks + " I2C error" + (ds.st.naks === 1 ? "" : "s") + " so far. Check wiring, pull-up resistors, and the address."
                                : "Reported by the device."
         Text {
+            textFormat: Text.PlainText
             text: ds.st.init === 2 ? "Running" : ds.st.init === 1 ? "Starting up" : ds.st.init === 3 ? "Not responding" : "Not started"
             font.pixelSize: 12
             color: isMacOS ? (ds.st.init === 2 ? MacColors.green : ds.st.init === 3 ? MacColors.orange : MacColors.secondaryLabel) : ds.st.init === 2 ? "#32d74b" : ds.st.init === 3 ? "#ff9f0a" : Qt.rgba(1, 1, 1, 0.5)
@@ -320,6 +320,7 @@ Column {
             Repeater {
                 model: [ds.showLarge ? "Large" : "", ds.showBar ? "Bar" : ""].filter(function (t) { return t !== "" })
                 Text {
+                    textFormat: Text.PlainText
                     width: 40
                     horizontalAlignment: Text.AlignHCenter
                     text: modelData
@@ -353,6 +354,7 @@ Column {
             // The page on screen now is picked out in the number column
             Text {
                 id: number
+                textFormat: Text.PlainText
                 x: 14
                 y: 4 + (28 - height) / 2
                 width: 18
@@ -459,6 +461,7 @@ Column {
                                                         flags: ds.cs.dpageActive })
         }
         Text {
+            textFormat: Text.PlainText
             visible: ds.firstFreePage < 0
             anchors.right: parent.right
             anchors.rightMargin: 14

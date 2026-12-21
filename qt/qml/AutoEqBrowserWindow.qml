@@ -145,6 +145,7 @@ AppWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 3
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     elide: Text.ElideRight
                     text: model.name
@@ -165,6 +166,7 @@ AppWindow {
                         }
                         Text {
                             id: sourceLabel
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: model.sourceName
                             font.pixelSize: 11
@@ -172,6 +174,7 @@ AppWindow {
                         }
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: model.formFactor
                         font.pixelSize: 11
                         color: isMacOS ? (row.isSelected ? Qt.rgba(1, 1, 1, 0.8) : MacColors.secondaryLabel) : row.isSelected ? Qt.rgba(1, 1, 1, 0.8) : Qt.rgba(1, 1, 1, 0.5)
@@ -211,6 +214,7 @@ AppWindow {
         }
 
         Text {
+            textFormat: Text.PlainText
             visible: list.count === 0
             anchors.centerIn: parent
             width: parent.width - 40
@@ -239,6 +243,7 @@ AppWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
                 text: win.message !== "" ? win.message
@@ -248,6 +253,7 @@ AppWindow {
                 color: isMacOS ? (win.message !== "" ? MacColors.orange : win.selected.name ? MacColors.label : MacColors.secondaryLabel) : win.message !== "" ? "#ff9f0a" : win.selected.name ? "white" : Qt.rgba(1, 1, 1, 0.5)
             }
             Text {
+                textFormat: Text.PlainText
                 visible: !!win.selected.name && win.message === ""
                 text: (win.selected.source || "") + "  ·  " + (win.selected.formFactor || "")
                 font.pixelSize: 11

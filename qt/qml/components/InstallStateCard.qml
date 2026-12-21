@@ -29,6 +29,7 @@ Rectangle {
             Icon { anchors.centerIn: parent; visible: !card.spin; name: card.icon; size: card.iconSize; color: card.tint }
         }
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: card.title
@@ -37,6 +38,7 @@ Rectangle {
             color: isMacOS ? MacColors.label : "white"
         }
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap

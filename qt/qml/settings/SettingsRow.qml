@@ -83,6 +83,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 2
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.WordWrap
             text: row.title
@@ -90,6 +91,7 @@ Item {
             color: row.titleColor
         }
         Text {
+            textFormat: Text.PlainText
             visible: row.detail !== ""
             width: parent.width
             wrapMode: Text.WordWrap
@@ -110,6 +112,7 @@ Item {
                 color: isMacOS ? MacColors.orange : "#ff9f0a"
             }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width - warnMark.width - 4
                 wrapMode: Text.WordWrap
                 text: row.warning

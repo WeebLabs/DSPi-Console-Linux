@@ -1,4 +1,5 @@
 #include "BackgroundMode.h"
+#include "ExecQuote.h"
 #include "DSPiBridge.h"
 #include "LinkController.h"
 
@@ -58,6 +59,25 @@ BackgroundMode::BackgroundMode(DSPiBridge *bridge, LinkController *link, QObject
     connect(m_link, &LinkController::statusChanged, this, &BackgroundMode::updateTray);
     connect(m_bridge, &DSPiBridge::statusChanged, this, &BackgroundMode::updateMenu);
     updateTray();
+    if (!m_trayAvailable) {
+        m_trayWatch.setInterval(1000);
+        connect(&m_trayWatch, &QTimer::timeout, this, &BackgroundMode::checkTray);
+        m_trayWatch.start();
+    }
+}
+
+// The tray came up after this started (the panel at login): the icon shows,
+// close goes to it, and a launch that was meant to start in the tray goes
+// there now; the window showed only because there was nowhere else
+void BackgroundMode::checkTray()
+{
+    if (++m_trayChecks >= 60) m_trayWatch.stop();
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+    m_trayWatch.stop();
+    m_trayAvailable = true;
+    updateTray();
+    emit changed();
+    if (m_showInTray && m_startHidden && m_trayChecks <= 30 && m_window && !m_minimised) minimise();
 }
 
 BackgroundMode::~BackgroundMode()
@@ -229,19 +249,7 @@ QString BackgroundMode::autostartPath()
 
 QString BackgroundMode::quoteExecArg(const QString &arg)
 {
-    bool plain = !arg.isEmpty();
-    for (const QChar c : arg)
-        if (!(c.isLetterOrNumber() || QStringLiteral("/._-+,@").contains(c))) { plain = false; break; }
-    if (plain) return arg;
-    QString out = "\"";
-    for (const QChar c : arg) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') out += '\\';
-        out += c;
-    }
-    out += '"';
-    // A literal percent is written %% in an Exec line, and the string escape
-    // is applied over the quoting: each backslash is written twice
-    return out.replace('%', QStringLiteral("%%")).replace('\\', QStringLiteral("\\\\"));
+    return ::quoteExecArg(arg);
 }
 
 QString BackgroundMode::execLine()

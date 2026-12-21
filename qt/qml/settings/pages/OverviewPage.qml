@@ -100,6 +100,7 @@ SettingsPage {
                         color: isMacOS ? (owner ? page.roleColor(owner.role) : MacColors.opacity(MacColors.secondaryLabel, 0.12)) : owner ? Qt.darker(page.roleColor(owner.role), 1.15) : Qt.rgba(1, 1, 1, 0.05)
                         border.color: isMacOS ? "transparent" : owner ? Qt.lighter(page.roleColor(owner.role), 1.3) : Qt.rgba(1, 1, 1, 0.08)
                         Text {
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: "GP" + modelData
                             font.pixelSize: 11
@@ -131,7 +132,7 @@ SettingsPage {
                     Row {
                         spacing: 5
                         Rectangle { width: 10; height: 10; radius: 3; color: modelData.color; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: modelData.title; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.6) }
+                        Text { textFormat: Text.PlainText; text: modelData.title; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.6) }
                     }
                 }
             }

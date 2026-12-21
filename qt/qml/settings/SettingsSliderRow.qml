@@ -32,6 +32,7 @@ SettingsRow {
             }
         }
         Text {
+            textFormat: Text.PlainText
             width: 96
             horizontalAlignment: Text.AlignRight
             text: row.format(slider.value)

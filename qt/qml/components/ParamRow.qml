@@ -35,6 +35,7 @@ Column {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 1
             Text {
+                textFormat: Text.PlainText
                 text: row.label
                 font.pixelSize: 13
                 color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
@@ -49,6 +50,7 @@ Column {
                 ToolTip.text: row.tip
             }
             Text {
+                textFormat: Text.PlainText
                 visible: row.subtitle !== ""
                 text: row.subtitle
                 font.pixelSize: 11
@@ -98,11 +100,12 @@ Column {
         visible: row.leftHint !== "" || row.rightHint !== ""
         width: parent.width
         height: 14
-        Text { text: row.leftHint; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
-        Text { anchors.right: parent.right; text: row.rightHint; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+        Text { textFormat: Text.PlainText; text: row.leftHint; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+        Text { textFormat: Text.PlainText; anchors.right: parent.right; text: row.rightHint; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: row.caption !== ""
         width: parent.width
         wrapMode: Text.WordWrap

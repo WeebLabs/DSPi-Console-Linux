@@ -143,6 +143,7 @@ Rectangle {
         spacing: 10
         Icon { name: parent.icon; size: 16; color: isMacOS ? MacColors.accent : "#3a96ff" }
         Text {
+            textFormat: Text.PlainText
             width: parent.width - 26
             wrapMode: Text.WordWrap
             text: parent.text
@@ -169,8 +170,8 @@ Rectangle {
             anchors.leftMargin: 10
             anchors.verticalCenter: tile.verticalCenter
             spacing: 1
-            Text { text: "Getting Started"; font.pixelSize: 14; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
-            Text { text: "Step " + (wiz.stage + 1) + " of " + wiz.stages.length; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+            Text { textFormat: Text.PlainText; text: "Getting Started"; font.pixelSize: 14; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+            Text { textFormat: Text.PlainText; text: "Step " + (wiz.stage + 1) + " of " + wiz.stages.length; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
         }
         StepStrip {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -201,6 +202,7 @@ Rectangle {
             spacing: 16
 
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: wiz.stage === 0 ? "Welcome to DSPi Console" : wiz.stage === 1 ? wiz.boardTitle : "You are set up"
@@ -209,6 +211,7 @@ Rectangle {
                 color: isMacOS ? MacColors.label : "white"
             }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: wiz.stage === 0

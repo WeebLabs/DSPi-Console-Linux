@@ -47,7 +47,7 @@ PopoverWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 8
             Icon { visible: sr.icon !== ""; name: sr.icon; size: 15; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.65); anchors.verticalCenter: parent.verticalCenter }
-            Text { text: sr.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+            Text { textFormat: Text.PlainText; text: sr.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
         }
         ToggleSwitch {
             anchors.right: parent.right
@@ -76,7 +76,7 @@ PopoverWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 8
             Icon { name: ar.icon; size: 15; color: isMacOS ? (arMouse.containsMouse ? "white" : MacColors.label) : arMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.65); anchors.verticalCenter: parent.verticalCenter }
-            Text { text: ar.text; font.pixelSize: 13; color: isMacOS ? (arMouse.containsMouse ? "white" : MacColors.label) : arMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+            Text { textFormat: Text.PlainText; text: ar.text; font.pixelSize: 13; color: isMacOS ? (arMouse.containsMouse ? "white" : MacColors.label) : arMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
         }
         Icon {
             visible: ar.chevron
@@ -104,7 +104,7 @@ PopoverWindow {
         width: (parent ? parent.width : 0) - 24
         height: 26
         opacity: enabled ? 1 : 0.4
-        Text { id: slLabel; width: 70; text: slr.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+        Text { textFormat: Text.PlainText; id: slLabel; width: 70; text: slr.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
         StyledSlider {
             id: slider
             anchors.left: slLabel.right
@@ -116,6 +116,7 @@ PopoverWindow {
         }
         Text {
             id: slValue
+            textFormat: Text.PlainText
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             width: 46
@@ -165,6 +166,7 @@ PopoverWindow {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: !rta.supported || !bridge.connected
                     width: parent.width
                     wrapMode: Text.WordWrap
@@ -203,6 +205,7 @@ PopoverWindow {
                                 spacing: 6
                                 Rectangle { width: 7; height: 7; radius: 3.5; color: isMacOS ? MacColors.opacity(chip.tint, chip.on ? 1.0 : 0.4) : chip.tint; anchors.verticalCenter: parent.verticalCenter }
                                 Text {
+                                    textFormat: Text.PlainText
                                     width: parent.width - 13
                                     elide: Text.ElideRight
                                     text: bridge.channelName(chip.app)
@@ -231,6 +234,7 @@ PopoverWindow {
                     visible: rta.supported && bridge.connected
                     width: parent.width
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         font.pixelSize: 11
                         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -308,7 +312,7 @@ PopoverWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 2
                     Icon { name: "chev-left"; size: 12; color: isMacOS ? MacColors.accent : backMouse.containsMouse ? "white" : "#3a96ff"; anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: "Back"; font.pixelSize: 12; color: isMacOS ? MacColors.accent : backMouse.containsMouse ? "white" : "#3a96ff"; anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: "Back"; font.pixelSize: 12; color: isMacOS ? MacColors.accent : backMouse.containsMouse ? "white" : "#3a96ff"; anchors.verticalCenter: parent.verticalCenter }
                 }
                 MouseArea { id: backMouse; anchors.fill: backRow; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pop.page = 0 }
             }
@@ -349,7 +353,7 @@ PopoverWindow {
                 x: 12
                 width: parent.width - 24
                 height: 30
-                Text { id: freqLabel; width: 70; text: "Frequency"; font.pixelSize: 12; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+                Text { textFormat: Text.PlainText; id: freqLabel; width: 70; text: "Frequency"; font.pixelSize: 12; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
                 Row {
                     anchors.left: freqLabel.right
                     anchors.verticalCenter: parent.verticalCenter
@@ -364,7 +368,7 @@ PopoverWindow {
                         currentIndex: pop.app ? values.indexOf(pop.app.graphMinFreq) : 1
                         onActivated: pop.app.graphMinFreq = values[index]
                     }
-                    Text { text: "to"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: "to"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.verticalCenter: parent.verticalCenter }
                     StyledComboBox {
                         width: 80
                         leftPadding: 0

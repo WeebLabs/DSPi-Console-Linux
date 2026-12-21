@@ -57,6 +57,7 @@ Item {
             ToolTip.text: chooser.pending >= 0 ? "Back to shapes" : chooser.backTip
         }
         Text {
+            textFormat: Text.PlainText
             x: 19
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width - 25
@@ -130,6 +131,7 @@ Item {
                 color: isMacOS ? (marked ? Qt.rgba(1, 1, 1, 0.16) : orderMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.07)) : marked ? Qt.rgba(chooser.markColor.r, chooser.markColor.g, chooser.markColor.b, 0.22)
                      : orderMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(1, 1, 1, 0.07)
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: parent.shape && parent.shape.t2 === 7 ? (parent.order === 1 ? "180°" : "360°") : (parent.order === 1 ? "6 dB" : "12 dB")
                     font.pixelSize: 10

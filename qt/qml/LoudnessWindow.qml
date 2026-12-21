@@ -192,6 +192,7 @@ AppWindow {
                         color: isMacOS ? MacColors.opacity(MacColors.accent, 0.8) : Qt.rgba(0.04, 0.49, 1, 0.85)
                         Text {
                             id: curveTag
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: "Curve at " + win.curveVolumeDB + " dB"
                             font.pixelSize: 11

@@ -93,6 +93,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: leftName
                         font.pixelSize: 11
                         font.weight: Font.Bold
@@ -100,6 +101,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: leftDescriptor
                         font.pixelSize: 8
                         font.weight: Font.Bold
@@ -130,6 +132,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: rightName
                         font.pixelSize: 11
                         font.weight: Font.Bold
@@ -137,6 +140,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: rightDescriptor
                         font.pixelSize: 8
                         font.weight: Font.Bold
@@ -147,6 +151,7 @@ Item {
             }
             // Delay readouts at the right of each half (output cards)
             Text {
+                textFormat: Text.PlainText
                 visible: cardRoot.leftDelay >= 0
                 x: (isStereo ? parent.width / 2 : parent.width - cardRoot.gearSlot) - width - 10
                 Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.InOutQuad } }
@@ -157,6 +162,7 @@ Item {
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
             }
             Text {
+                textFormat: Text.PlainText
                 visible: isStereo && cardRoot.rightDelay >= 0
                 x: parent.width - cardRoot.gearSlot - width - 10
                 Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.InOutQuad } }
@@ -188,6 +194,7 @@ Item {
 
                     // Band number
                     Text {
+                        textFormat: Text.PlainText
                         width: 20
                         text: (index + 1).toString()
                         font.pixelSize: 10
@@ -203,6 +210,7 @@ Item {
                         height: parent.height
 
                         Text {
+                            textFormat: Text.PlainText
                             anchors.left: parent.left
                             anchors.verticalCenter: parent.verticalCenter
                             width: 24
@@ -220,6 +228,7 @@ Item {
                             spacing: 8
 
                             Text {
+                                textFormat: Text.PlainText
                                 visible: cardRoot.ft(leftChannel, index) > 0
                                 text: cardRoot.ff(leftChannel, index).toFixed(1) + " Hz"
                                 font.pixelSize: 10
@@ -229,6 +238,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 visible: cardRoot.ft(leftChannel, index) > 0
                                 text: cardRoot.fg(leftChannel, index).toFixed(1) + " dB"
                                 font.pixelSize: 10
@@ -238,6 +248,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 visible: cardRoot.ft(leftChannel, index) > 0
                                 text: "Q " + cardRoot.fq(leftChannel, index).toFixed(3)
                                 font.pixelSize: 10
@@ -256,6 +267,7 @@ Item {
                         height: parent.height
 
                         Text {
+                            textFormat: Text.PlainText
                             anchors.left: parent.left
                             anchors.verticalCenter: parent.verticalCenter
                             width: 24
@@ -273,6 +285,7 @@ Item {
                             spacing: 8
 
                             Text {
+                                textFormat: Text.PlainText
                                 visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
                                 text: cardRoot.ff(rightChannel, index).toFixed(1) + " Hz"
                                 font.pixelSize: 10
@@ -282,6 +295,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
                                 text: cardRoot.fg(rightChannel, index).toFixed(1) + " dB"
                                 font.pixelSize: 10
@@ -291,6 +305,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
                                 text: "Q " + cardRoot.fq(rightChannel, index).toFixed(3)
                                 font.pixelSize: 10

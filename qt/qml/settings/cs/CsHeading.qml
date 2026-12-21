@@ -9,6 +9,7 @@ Item {
     height: 30
     Rectangle { x: 14 + parent.indent; width: parent.width - x; height: 1; color: isMacOS ? Qt.rgba(1, 1, 1, 0.047) : Qt.rgba(1, 1, 1, 0.07) }
     Text {
+        textFormat: Text.PlainText
         x: 14 + parent.indent
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 5

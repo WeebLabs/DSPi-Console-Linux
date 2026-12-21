@@ -190,8 +190,16 @@ QUrl AppUpdater::feedUrl() const
 bool AppUpdater::trustedUrl(const QUrl &url) const
 {
     if (url.scheme() == "https") return true;
-    // A local feed (the override) may point at local files
-    return !setting("feedURLOverride", QString()).toString().isEmpty() && url.isValid();
+    // A local feed (the override) may point at local files, nothing else
+    return !setting("feedURLOverride", QString()).toString().isEmpty() && url.isValid() && url.isLocalFile();
+}
+
+QByteArray AppUpdater::signedStatement(const QString &tag, const QByteArray &sha256)
+{
+    QString version = tag.trimmed();
+    if (version.startsWith('v') || version.startsWith('V')) version.remove(0, 1);
+    return "DSPi Console for Linux update\nversion: " + version.toLower().toUtf8()
+        + "\nsha256: " + sha256.toHex() + "\n";
 }
 
 QNetworkRequest AppUpdater::request(const QUrl &url, const char *accept) const
@@ -317,7 +325,7 @@ void AppUpdater::cleanupDownload()
 
 void AppUpdater::install(bool relaunchAfter)
 {
-    if (installing() || m_state == "ready" || !m_hasAvailable) return;
+    if (installing() || !m_hasAvailable) return;
     m_installing = m_available;
     m_assets = signedAppImage(m_installing);
     m_relaunchAfter = relaunchAfter;
@@ -329,6 +337,12 @@ void AppUpdater::install(bool relaunchAfter)
 
     if (!m_assets.valid) {
         fail("This release has no signed AppImage, so it can't be installed automatically. Download it from the release page.");
+        return;
+    }
+    // Never a downgrade, whatever the list says (the signature binds the
+    // version below; this binds it to "newer than what runs")
+    if (!(m_installing.version() > AppVersion::parse(QCoreApplication::applicationVersion()))) {
+        fail("This release isn't newer than the DSPi Console you have, so it was not installed.");
         return;
     }
     if (m_publicKey.size() != Ed25519Verifier::PublicKeySize) {
@@ -447,9 +461,10 @@ void AppUpdater::verifyAndInstall()
     const QByteArray signature = QByteArray::fromBase64(m_signatureText.trimmed());
     const QByteArray key = m_publicKey;
     const QByteArray sha256 = sha256FromDigest(m_assets.image.digest);
+    const QString tag = m_installing.tag;
     auto error = std::make_shared<QString>();
 
-    QThread *worker = QThread::create([path, signature, key, sha256, error]() {
+    QThread *worker = QThread::create([path, signature, key, sha256, tag, error]() {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) {
             *error = QString("The update couldn't be read back (%1).").arg(file.errorString());
@@ -461,8 +476,6 @@ void AppUpdater::verifyAndInstall()
             *error = "The download isn't a DSPi Console AppImage, so it was discarded.";
             return;
         }
-        Ed25519Verifier verifier;
-        verifier.begin(signature, key);
         QCryptographicHash hash(QCryptographicHash::Sha256);
         QByteArray buffer(1 << 20, Qt::Uninitialized);
         for (;;) {
@@ -472,14 +485,17 @@ void AppUpdater::verifyAndInstall()
                 return;
             }
             if (n == 0) break;
-            verifier.addData(buffer.constData(), n);
             hash.addData(buffer.constData(), int(n));
         }
-        if (!sha256.isEmpty() && hash.result() != sha256) {
+        const QByteArray digest = hash.result();
+        if (!sha256.isEmpty() && digest != sha256) {
             *error = "The download doesn't match the checksum GitHub publishes for it, so it was discarded.";
             return;
         }
-        if (!verifier.finish()) *error = "The download's signature doesn't match, so it was discarded.";
+        // The signature covers this file's digest and the version the release
+        // is published as: a genuine older AppImage under a newer tag fails
+        if (!Ed25519Verifier::verify(signedStatement(tag, digest), signature, key))
+            *error = "The download's signature doesn't match this release, so it was discarded.";
     });
     connect(worker, &QThread::finished, this, [this, worker, error]() {
         worker->deleteLater();
@@ -565,6 +581,16 @@ QProcessEnvironment AppUpdater::relaunchEnvironment(const QProcessEnvironment &e
     return out;
 }
 
+QStringList AppUpdater::relaunchArguments(qint64 pid, const QString &target, const QStringList &args)
+{
+    // This instance's own options (--profile, --no-usb, --link-port) go to
+    // the new copy, or a second instance would come back as the default one
+    QStringList out { "-c",
+        "pid=$1; app=$2; shift 2; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; exec \"$app\" \"$@\"",
+        "dspi-relaunch", QString::number(pid), target };
+    return out + args;
+}
+
 void AppUpdater::onAboutToQuit()
 {
     if (!m_relaunch || m_target.isEmpty()) return;
@@ -573,8 +599,8 @@ void AppUpdater::onAboutToQuit()
     const QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     QProcess helper;
     helper.setProgram("/bin/sh");
-    helper.setArguments({"-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"",
-                         "dspi-relaunch", QString::number(QCoreApplication::applicationPid()), m_target});
+    helper.setArguments(relaunchArguments(QCoreApplication::applicationPid(), m_target,
+                                          QCoreApplication::arguments().mid(1)));
     helper.setProcessEnvironment(relaunchEnvironment(env, env.value("APPDIR")));
     const QString owd = env.value("OWD");
     helper.setWorkingDirectory(!owd.isEmpty() && QFileInfo(owd).isDir() ? owd : QDir::homePath());

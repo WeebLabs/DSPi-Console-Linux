@@ -275,6 +275,7 @@ SettingsPage {
                             color: page.statusError ? MacColors.orange : MacColors.green
                         }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.verticalCenter: parent.verticalCenter
                             width: Math.min(implicitWidth, parent.parent.width - resetText.width - 46)
                             elide: Text.ElideRight
@@ -330,6 +331,7 @@ SettingsPage {
                 color: slotRow.dotColor
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 width: 56
                 text: page.slotName(slotRow.slot)

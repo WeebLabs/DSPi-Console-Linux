@@ -105,8 +105,17 @@ fn flag(v: &Value, key: &str, def: bool) -> bool {
 fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
+/// A byte array: `[6, 7, 8]`, or the base64 string earlier Windows builds
+/// wrote (`ByteArrayAsNumbersConverter`). Every caller reads a byte array.
 fn ints(v: &Value, key: &str) -> Option<Vec<i64>> {
-    v.get(key).and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)).unwrap_or(0)).collect())
+    match v.get(key)? {
+        Value::Array(a) => Some(a.iter().map(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)).unwrap_or(0)).collect()),
+        Value::String(s) => {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(s.trim()).ok().map(|b| b.into_iter().map(i64::from).collect())
+        }
+        _ => None,
+    }
 }
 fn floats(v: &Value, key: &str) -> Option<Vec<f32>> {
     v.get(key).and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
@@ -315,6 +324,8 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
 
 /// Parse a document; Err is the message to show.
 pub fn parse(text: &str) -> std::result::Result<Value, String> {
+    // A UTF-8 byte-order mark is skipped, as Windows does.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Not a valid configuration file: {e}."))?;
     let version = int(&v, "schemaVersion", 0);
     let has_channels = v.get("channels").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
@@ -396,7 +407,10 @@ impl DspiCore {
             .unwrap_or_else(|| Ok(ImportReport { locked_out: true, ..ImportReport::default() }))
     }
 
-    fn import_preset_unlocked(&mut self, v: &Value, options: u32) -> Result<ImportReport> {
+    /// The apply itself, for a flow that already holds the device lock (a
+    /// device backup or restore): taking it again would release it at the
+    /// end, since a release is not counted.
+    pub(crate) fn import_preset_unlocked(&mut self, v: &Value, options: u32) -> Result<ImportReport> {
         let old = self.state.clone();
         let mut ns = self.state.clone();
         let rp2350 = ns.platform_id == 1;
@@ -583,9 +597,15 @@ impl DspiCore {
                 ns.output_gain_db[o] = f(c, "gainDb", 0.0).clamp(-60.0, 12.0);
                 ns.output_muted[o] = flag(c, "muted", false);
                 ns.output_enabled[o] = flag(c, "enabled", true);
-                if c.get("outputDelayMs").is_some() {
-                    ns.output_delay_ms[o] = f(c, "outputDelayMs", 0.0).clamp(0.0, max_delay);
-                }
+                // The firmware's output delay is the channel delay of this
+                // output (bulk SET writes `outputs[o].delay_ms` over it), so
+                // `delayMs` sets it and `outputDelayMs`, when the file has it,
+                // overrides (macOS `applyChannel`: setDelay, then
+                // setOutputDelay; Windows `OutputDelayMs ?? DelayMs`).
+                // 1.1.6 files carry only `delayMs`.
+                let delay = if c.get("outputDelayMs").is_some() { f(c, "outputDelayMs", 0.0) } else { f(c, "delayMs", 0.0) };
+                ns.output_delay_ms[o] = delay.clamp(0.0, max_delay);
+                ns.channel_delays[w] = ns.output_delay_ms[o];
                 let xs = c.get("crossover").and_then(Value::as_array).cloned().unwrap_or_default();
                 if !xs.is_empty() {
                     for b in 0..MAX_XOVER_BANDS {
@@ -999,6 +1019,46 @@ mod tests {
         let r = c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
         assert!(!skipped(&r).contains("Bluetooth"), "{}", skipped(&r));
         assert_eq!(sets(&t, &vc::INPUT::SOURCE), vec![(0, vec![7u8])]);
+    }
+
+    /// Earlier Windows builds wrote pin arrays as base64 strings; they are
+    /// read like number arrays (Windows `ByteArrayAsNumbersConverter`).
+    #[test]
+    fn base64_pin_arrays_read_like_number_arrays() {
+        let v = serde_json::json!({"a": [6, 7, 8], "b": "BgcI", "c": "not base64!", "d": 3});
+        assert_eq!(ints(&v, "a"), Some(vec![6, 7, 8]));
+        assert_eq!(ints(&v, "b"), Some(vec![6, 7, 8]));
+        assert_eq!(ints(&v, "c"), None);
+        assert_eq!(ints(&v, "d"), None);
+        assert_eq!(ints(&v, "e"), None);
+    }
+
+    /// A 1.1.6 file has no `outputDelayMs`: an output's `delayMs` is its
+    /// delay (macOS `applyChannel` sets it, Windows `OutputDelayMs ??
+    /// DelayMs`). With `outputDelayMs` present, that one wins.
+    #[test]
+    fn an_output_delay_comes_from_delay_ms_when_the_file_has_no_output_delay() {
+        let mut doc = parse(MAC_116).unwrap();
+        {
+            let chans = doc["channels"].as_array_mut().unwrap();
+            let out2 = chans.iter_mut().find(|c| c["isOutput"] == true && c["outputIndex"] == 2).unwrap();
+            out2["delayMs"] = serde_json::json!(2.5);
+            assert!(out2.get("outputDelayMs").is_none());
+        }
+        let (mut c, t) = core();
+        c.state.output_delay_ms[2] = 0.0;
+        c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
+        let w = written(&t);
+        assert_eq!(w.output_delay_ms[2], 2.5);
+        assert_eq!(c.state.output_delay_ms[2], 2.5);
+
+        // outputDelayMs overrides delayMs
+        let chans = doc["channels"].as_array_mut().unwrap();
+        let out2 = chans.iter_mut().find(|c| c["isOutput"] == true && c["outputIndex"] == 2).unwrap();
+        out2["outputDelayMs"] = serde_json::json!(4.0);
+        let (mut c, t) = core();
+        c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
+        assert_eq!(written(&t).output_delay_ms[2], 4.0);
     }
 
     #[test]

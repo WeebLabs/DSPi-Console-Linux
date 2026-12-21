@@ -82,9 +82,10 @@ pub const STATUS_BUSY: u8 = 0x17;
 /// `VC_ERR_STATE`: the SET would be refused whatever pin is sent.
 /// cbindgen:ignore
 pub const STATUS_STATE: u8 = 0x18;
-/// `CS_STATUS_BUSY`: a Control Surfaces revert is running.
+/// `CS_STATUS_BUSY` (firmware control_surfaces.h): a Control Surfaces
+/// revert is running.
 /// cbindgen:ignore
-pub const CS_STATUS_BUSY: u8 = 4;
+pub const CS_STATUS_BUSY: u8 = 0x1B;
 
 const HEADER: usize = 8;
 /// `CS.BINDING_PIN_AVAIL` is always this long: four mask pairs laid out for
@@ -1257,6 +1258,29 @@ mod tests {
         assert_eq!(busy.refresh_pin_map(true) & PINMAP_RETRY_SOON, PINMAP_RETRY_SOON);
         let (mut locked, _t) = mock(|_| Err(VcStatus::Timeout));
         assert_eq!(locked.refresh_pin_map(true), PINMAP_RETRY_LATER);
+    }
+
+    /// A Control Surfaces pin answer taken during a revert carries the CS
+    /// busy status (0x1B, firmware control_surfaces.h) and is asked again soon.
+    #[test]
+    fn a_cs_pin_answer_during_a_revert_is_retried() {
+        let (mut c, _t) = mock(|r| {
+            if r.id() == vc::SYS::PIN_STATE.id {
+                return Ok(state_reply(2, 0, 0xFF));
+            }
+            if r.id() == vc::SYS::PIN_CLAIMS.id {
+                return Ok(claims_reply(2, &[]));
+            }
+            if r.id() == vc::CS::BINDING_PIN_AVAIL.id {
+                let mut d = avail_reply(0x1B, 0, 2, &[(0xFF, 0x0F), (0, 0)], 1, 2);
+                d.resize(CS_REPLY_SIZE, 0);
+                return Ok(d);
+            }
+            Err(VcStatus::VcUnknown)
+        });
+        c.cs.types = vec![(0, 0, 0), (1, 1, 0)];
+        c.pin_map.watch_cs(0, true);
+        assert_eq!(c.refresh_pin_map(true) & PINMAP_RETRY_SOON, PINMAP_RETRY_SOON);
     }
 
     #[test]

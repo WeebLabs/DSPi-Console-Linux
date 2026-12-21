@@ -92,6 +92,7 @@ SettingsPage {
                 spacing: 4
                 Text {
                     id: titleText
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: page.statusTitle
@@ -100,6 +101,7 @@ SettingsPage {
                     color: isMacOS ? MacColors.label : "white"
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: page.statusDetail

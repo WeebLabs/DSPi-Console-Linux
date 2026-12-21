@@ -298,6 +298,7 @@ Popup {
                     color: isMacOS ? (row.hot ? "white" : row.usable ? MenuStyle.iconColor : MacColors.tertiaryLabel) : row.hot ? "white" : row.usable ? MenuStyle.iconColor : Qt.rgba(1, 1, 1, 0.25)
                 }
                 Text {
+                    textFormat: Text.PlainText
                     anchors.left: groupIcon.right
                     anchors.leftMargin: 10
                     anchors.verticalCenter: parent.verticalCenter

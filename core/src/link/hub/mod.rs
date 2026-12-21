@@ -17,6 +17,7 @@ pub mod poll;
 pub mod registry;
 pub mod relay;
 pub mod router;
+pub mod slot;
 pub mod snapshot;
 
 #[cfg(test)]
@@ -38,10 +39,11 @@ use self::auth::{AuthEvent, AuthStore};
 use self::clock::{Clock, SystemClock, ThreadTimers, Timers};
 use self::device::{cmd, decode_name_field, HubDevice, HubDeviceInfo, DEVICE_NAME_LEN};
 use self::poll::{PollConfig, PollGrant, PollRequest, PollScheduler};
-use self::registry::{board_name, board_name_payload, DeviceRegistry, RegisteredDevice, RegistryEvent, RenameOutcome};
+use self::registry::{board_name, board_name_payload, DeviceRegistry, OfflineNote, RegisteredDevice, RegistryEvent, RenameOutcome};
 use self::relay::{NotifyRelay, RelayItem, RelayQueue, Waker};
 use self::router::{session_ids, CommandRouter, RouterConfig, RouterSession};
 pub use self::router::LocalAdmission;
+use self::slot::HubLinkSlot;
 use self::snapshot::{DeviceSnapshot, SnapshotCache};
 
 /// The longest lock a session may take (spec 7.7).
@@ -172,7 +174,10 @@ impl std::fmt::Debug for HubSession {
 
 #[derive(Default)]
 struct Attachment {
+    /// The slot below, as the router and scheduler see it.
     device: Option<Arc<dyn HubDevice>>,
+    /// The link under the attachment, replaceable without a new handle.
+    slot: Option<Arc<HubLinkSlot>>,
     router: Option<CommandRouter>,
     scheduler: Option<PollScheduler>,
     handle: u8,
@@ -327,9 +332,13 @@ impl LinkHub {
     /// Attaches a board: registers it, builds its router and scheduler,
     /// takes its notifications, and warms the snapshot if a client is
     /// connected. Replaces a board already attached.
-    pub fn attach_device(&self, device: Arc<dyn HubDevice>) {
+    pub fn attach_device(&self, link: Arc<dyn HubDevice>) {
         self.detach_device();
-        let info = device.info();
+        let info = link.info();
+        // The router holds the slot, so the link under it can change (USB to
+        // Wi-Fi and back) with the handle, polls and lock kept (spec 9.1.2).
+        let slot = HubLinkSlot::new(link, info.clone());
+        let device: Arc<dyn HubDevice> = slot.clone();
         let returning = self.registry.device_by_serial(&info.serial).is_some();
         let registered = self.registry.device_online(info.clone());
         let handle = registered.handle;
@@ -368,6 +377,7 @@ impl LinkHub {
             let mut a = self.attachment.lock().unwrap();
             *a = Attachment {
                 device: Some(Arc::clone(&device)),
+                slot: Some(slot),
                 router: Some(router.clone()),
                 scheduler: Some(scheduler),
                 handle,
@@ -407,6 +417,12 @@ impl LinkHub {
     /// Detaches the board: queued commands answer NO_DEVICE, polls stop, the
     /// lock goes, and the device is listed offline. A no-op with none.
     pub fn detach_device(&self) {
+        self.detach_device_because(None);
+    }
+
+    /// [`LinkHub::detach_device`] saying why, so clients can show it (spec
+    /// 7.4 `offline_reason`, `holder`; macOS `detachDevice(offlineReason:)`).
+    pub fn detach_device_because(&self, note: Option<OfflineNote>) {
         let a = std::mem::take(&mut *self.attachment.lock().unwrap());
         let Some(device) = a.device else { return };
         device.set_notification_sink(None);
@@ -417,9 +433,54 @@ impl LinkHub {
             r.set_other_session_polls(None);
             r.shutdown();
         }
-        self.registry.device_offline(&a.serial);
+        self.registry.device_offline_because(&a.serial, note);
         self.snapshot.invalidate();
         self.changed();
+    }
+
+    /// The attached board as its current link describes it.
+    pub fn attached_info(&self) -> Option<HubDeviceInfo> {
+        let slot = self.attachment.lock().unwrap().slot.clone();
+        slot.map(|s| s.info())
+    }
+
+    /// True while the attached board's link was taken away for a failover
+    /// and nothing replaced it yet.
+    pub fn attached_link_is_empty(&self) -> bool {
+        let slot = self.attachment.lock().unwrap().slot.clone();
+        slot.is_some_and(|s| s.is_empty())
+    }
+
+    /// Moves the attached board to another link (USB to Wi-Fi or back), or
+    /// takes its link away while a failover finds the other one (`None`).
+    /// The handle, router, polls and lock stay; commands queued for the old
+    /// link answer NO_DEVICE. With a new link, clients get `device.changed`
+    /// (its `link`) and RESYNC reason 1, and the snapshot is read again
+    /// (macOS `LinkHub.switchLink`, spec 9.1.2). False, and nothing changes,
+    /// when no board with `info.serial` is attached.
+    pub fn switch_link(&self, link: Option<Arc<dyn HubDevice>>, info: HubDeviceInfo) -> bool {
+        let (slot, handle) = {
+            let mut a = self.attachment.lock().unwrap();
+            let Some(slot) = a.slot.clone() else { return false };
+            if !a.serial.eq_ignore_ascii_case(&info.serial) {
+                return false;
+            }
+            // The new link's first event may follow a gap the old one never
+            // delivered; the re-read below covers it.
+            a.last_seq = None;
+            (slot, a.handle)
+        };
+        let back = link.is_some();
+        slot.replace(link, info.clone());
+        if !back {
+            return true;
+        }
+        self.registry.device_online(info);
+        self.snapshot.invalidate();
+        self.changed();
+        self.warm_snapshot(0);
+        self.relay.resync_all(handle, resync_reason::DEVICE_REATTACHED, &HashSet::from([session_ids::LOCAL]));
+        true
     }
 
     pub fn is_device_attached(&self) -> bool {

@@ -219,6 +219,12 @@ impl Default for BrowserTuning {
 /// Resolve failures in a row before the responder is asked to reconfirm.
 pub const RECONFIRM_AFTER_FAILURES: u32 = 3;
 
+/// Services followed at once. A network can announce any number of names
+/// (a misbehaving or hostile responder); past this many, new ones are
+/// ignored until some go, so the list, the resolves and their retries stay
+/// bounded. Far more than any real network has hubs.
+pub const MAX_BROWSED_SERVICES: usize = 64;
+
 /// The outcome of adding a typed address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddOutcome {
@@ -461,6 +467,10 @@ impl HubBrowser {
     fn service_added(&self, name: String) {
         let (resolve, verify) = {
             let mut s = self.state.lock().unwrap();
+            if !s.present.contains(&name) && s.present.len() >= MAX_BROWSED_SERVICES {
+                log::warn!("hub browser: more than {MAX_BROWSED_SERVICES} services announced; {name:?} ignored");
+                return;
+            }
             s.present.insert(name.clone());
             if let Some(seen) = &mut s.seen_since_refresh {
                 seen.insert(name.clone());

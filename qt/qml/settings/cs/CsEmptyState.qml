@@ -24,6 +24,7 @@ Rectangle {
             width: parent.width
             spacing: 3
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 text: empty.title
@@ -32,6 +33,7 @@ Rectangle {
                 color: isMacOS ? MacColors.label : "white"
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: Math.min(340, parent.width - 40)
                 horizontalAlignment: Text.AlignHCenter

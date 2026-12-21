@@ -103,6 +103,7 @@ Popup {
                             }
                         }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.horizontalCenter: parent.horizontalCenter
                             text: index === 0 ? "Auto" : index
                             font.pixelSize: 10
@@ -124,6 +125,7 @@ Popup {
             }
         }
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.WordWrap
             text: pop.chosen === 0 ? "Fits as many cards per row as the window allows."

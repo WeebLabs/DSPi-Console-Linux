@@ -91,6 +91,10 @@ pub struct RestoreReport {
     pub presets_restored: Vec<String>,
     /// Presets removed because the backup left their slots empty.
     pub presets_removed: Vec<String>,
+    /// The input-pair links of the last preset document applied (app state
+    /// the documents carry; Windows sets them per applied document), for the
+    /// GUI to take on. None when no applied document had them.
+    pub input_links: Option<u8>,
     skipped: CountedLines,
     failed: CountedLines,
     notes: CountedLines,
@@ -152,6 +156,7 @@ impl RestoreReport {
             wrote_anything: self.wrote_anything,
             presets_restored: self.presets_restored.clone(),
             presets_removed: self.presets_removed.clone(),
+            input_links: self.input_links,
             preset_skips: self.preset_skips(),
             skipped: self.skipped(),
             failed: self.failed(),
@@ -172,6 +177,7 @@ struct ReportJson {
     wrote_anything: bool,
     presets_restored: Vec<String>,
     presets_removed: Vec<String>,
+    input_links: Option<u8>,
     preset_skips: Vec<String>,
     skipped: Vec<String>,
     failed: Vec<String>,

@@ -195,9 +195,26 @@ impl NotificationSink for NotifyHub {
     }
 }
 
+/// How long after our own preset load its BULK_INVALIDATED is taken as the
+/// one it caused (the firmware sends it in the main-loop pass that applies
+/// the load, well within this).
+const OWN_LOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl DspiCore {
     /// Apply every queued notification to the state.
     pub fn process_notifications(&mut self) -> NotifyResult {
+        self.process_notifications_with(true)
+    }
+
+    /// The same for packets held back while a device backup or restore ran
+    /// (`dspi_process_stale_notifications`): a preset load among them still
+    /// re-reads the state, but the run kept the baseline itself.
+    pub fn process_notifications_keeping_baseline(&mut self) -> NotifyResult {
+        self.own_load_refreshed = None;
+        self.process_notifications_with(false)
+    }
+
+    fn process_notifications_with(&mut self, may_rebaseline: bool) -> NotifyResult {
         let mut r = NotifyResult::default();
         let hub = self.device_manager.notify_hub();
         let (packets, overflow) = hub.drain();
@@ -215,8 +232,16 @@ impl DspiCore {
         // into one BULK_INVALIDATED (its synthetic packet carries seq 0):
         // checking again here would re-read twice.
         let remote = self.device_manager.transport().is_some_and(|t| t.caps().is_remote);
+        // Our own load's BULK_INVALIDATED within this long is the one it caused
+        let own_load = self.own_load_refreshed.filter(|t| t.elapsed() < OWN_LOAD_WINDOW).is_some();
+        let mut own_load_seen = false;
         for n in &packets {
             let p = &n.packet;
+            // Every packet has the 4-byte header; a short one (possible over
+            // Wi-Fi or a hub, never over USB) is dropped
+            if p.len() < 4 {
+                continue;
+            }
             let own = is_own_write(n.origin, session);
             if !remote && hub.sequence_gap(p[3]) {
                 refresh = true;
@@ -237,6 +262,15 @@ impl DspiCore {
                     r.flags |= NOTIFY_STATE | classify(off, &mut r.filter_channels);
                 }
                 EVT_BULK_INVALIDATED => {
+                    // The first PRESET-sourced one after our own load, which
+                    // already re-read the state: no second read
+                    if own_load && !own_load_seen && p.len() > 4 && p[4] == SRC_PRESET {
+                        own_load_seen = true;
+                        self.own_load_refreshed = None;
+                        r.flags |= NOTIFY_PIN_RESYNC | NOTIFY_STATE;
+                        rebaseline = true;
+                        continue;
+                    }
                     refresh = true;
                     r.flags |= NOTIFY_PIN_RESYNC;
                     if p.len() > 4 && p[4] != 0 {
@@ -326,6 +360,7 @@ impl DspiCore {
             }
         }
 
+        let rebaseline = rebaseline && may_rebaseline;
         if refresh && usable {
             // Supersedes any patches.
             if self.refresh_params().is_ok() {
@@ -335,9 +370,15 @@ impl DspiCore {
                 }
                 r.flags |= NOTIFY_STATE | NOTIFY_CURVES | NOTIFY_REFRESHED;
             }
-        } else if let Some(img) = image {
-            if decode_bulk(&img, &mut self.state).is_err() {
-                warn!("Could not apply a parameter notification");
+        } else {
+            if let Some(img) = image {
+                if decode_bulk(&img, &mut self.state).is_err() {
+                    warn!("Could not apply a parameter notification");
+                }
+            }
+            // Our own load's state was read by the load; it is the preset
+            if rebaseline && usable && own_load_seen {
+                self.capture_baseline();
             }
         }
         r
@@ -557,6 +598,86 @@ mod tests {
         assert_eq!(p[1].base[UPMIX_PARAM_STRENGTH as usize], 60.0);
         assert_eq!((p[1].routes[5].out_mask, p[1].routes[5].trim_db(), p[1].routes[5].invert), (0x30, -3.0, true));
         assert_eq!((p[0].src_a, p[0].src_b), (4, 5));
+    }
+
+    /// A core on a mock board whose bulk image is `device`.
+    fn core_on(device: &crate::state::DspState) -> (DspiCore, std::sync::Arc<crate::transport::mock::MockTransport>) {
+        let t = crate::transport::mock::MockTransport::new(|r| Ok(vec![0; r.w_length as usize]));
+        *t.bulk.lock().unwrap() = encode_bulk(device);
+        let mut c = core();
+        c.device_manager.attach_for_test(t.clone());
+        c.state.bulk_valid = true;
+        (c, t)
+    }
+
+    fn bulk_invalidated(seq: u8, source: u8) -> Vec<u8> {
+        vec![0x02, EVT_BULK_INVALIDATED, 0, seq, source, 0, 0, 0]
+    }
+
+    /// A device backup's own preset loads announce BULK_INVALIDATED(PRESET)
+    /// while the GUI holds notifications back; replayed after the run (which
+    /// put the unsaved changes back and kept the baseline itself) they re-read
+    /// the state but do not make it the baseline (review M3).
+    #[test]
+    fn stale_preset_loads_after_a_backup_keep_the_unsaved_changes() {
+        let saved = core().state;
+        let mut live = saved.clone();
+        live.filters[0][0].gain = 6.0;
+        let (mut c, _t) = core_on(&live);
+        c.state = saved.clone();
+        c.capture_baseline();
+        c.state = live.clone();
+        assert!(!c.preset_changes().is_empty());
+        deliver(&c, bulk_invalidated(1, SRC_PRESET));
+        let r = c.process_notifications_keeping_baseline();
+        assert_ne!(r.flags & NOTIFY_REFRESHED, 0);
+        assert_eq!(c.state.filters[0][0].gain, 6.0);
+        assert!(!c.preset_changes().is_empty(), "the unsaved changes must stay unsaved");
+
+        // A live preset load (someone else's, or a knob) is the preset
+        deliver(&c, bulk_invalidated(2, SRC_PRESET));
+        c.process_notifications();
+        assert!(c.preset_changes().is_empty());
+    }
+
+    /// Our own load already re-read the state: its BULK_INVALIDATED(PRESET)
+    /// does not read it again, but the loaded state is the baseline (m2).
+    #[test]
+    fn our_own_load_is_not_read_twice() {
+        let loaded = core().state;
+        let (mut c, t) = core_on(&loaded);
+        c.state = loaded.clone();
+        c.own_load_refreshed = Some(std::time::Instant::now());
+        // Were the device read again, this would show
+        let mut later = loaded.clone();
+        later.filters[1][1].gain = -3.0;
+        *t.bulk.lock().unwrap() = encode_bulk(&later);
+        deliver(&c, bulk_invalidated(1, SRC_PRESET));
+        let r = c.process_notifications();
+        assert_ne!(r.flags & NOTIFY_PIN_RESYNC, 0);
+        assert_eq!(r.flags & NOTIFY_REFRESHED, 0);
+        assert_ne!(c.state.filters[1][1].gain, -3.0);
+        assert!(c.baseline.is_some() && c.preset_changes().is_empty());
+        // Only the first one is taken as ours
+        deliver(&c, bulk_invalidated(2, SRC_PRESET));
+        let r = c.process_notifications();
+        assert_ne!(r.flags & NOTIFY_REFRESHED, 0);
+        assert_eq!(c.state.filters[1][1].gain, -3.0);
+        // A stale mark is ignored
+        c.own_load_refreshed = Some(std::time::Instant::now() - OWN_LOAD_WINDOW);
+        deliver(&c, bulk_invalidated(3, SRC_PRESET));
+        assert_ne!(c.process_notifications().flags & NOTIFY_REFRESHED, 0);
+    }
+
+    /// A packet shorter than the 4-byte header (possible over Wi-Fi or a hub)
+    /// is dropped, not indexed past its end.
+    #[test]
+    fn a_short_packet_is_dropped() {
+        let mut c = core();
+        for p in [vec![0x02], vec![0x02, EVT_BULK_INVALIDATED], vec![0x02, EVT_PARAM_CHANGED, 0]] {
+            c.device_manager.notify_hub().deliver(&p, 7);
+        }
+        assert_eq!(c.process_notifications().flags, 0);
     }
 
     #[test]

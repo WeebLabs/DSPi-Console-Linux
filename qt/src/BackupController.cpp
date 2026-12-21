@@ -205,6 +205,10 @@ void BackupController::finish()
     }
     m_target.clear();
     m_restoreText.clear();
+    // The input-pair links the restored documents carry (app state; Windows
+    // sets them per applied document)
+    if (m_kind == QLatin1String("restore") && r.contains("inputLinks") && !r.value("inputLinks").isNull())
+        m_bridge->restoreInputLinks(uint8_t(r.value("inputLinks").toUInt()));
     // The device was walked through its presets or rewritten: show what it
     // holds now
     m_bridge->refreshAll();

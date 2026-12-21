@@ -157,6 +157,7 @@ Rectangle {
                             border.color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.55) : Qt.rgba(1, 1, 1, 0.45)
                         }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.left: dot.right
                             anchors.leftMargin: 8
                             anchors.right: parent.right

@@ -44,6 +44,7 @@ Item {
                 }
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: modelData
                 font.pixelSize: 10

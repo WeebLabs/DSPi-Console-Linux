@@ -18,21 +18,32 @@
 //!   BULK_SET 2) so the echo of an edit is dropped.
 //! - Each connection is a new generation, unless it continues a USB one
 //!   (failover) and adopts that generation.
+//! - **Shared through this Console's DSPi Link hub** (`set_link_tap`), it
+//!   records every write's session (the local UI's and each hub client's) as
+//!   it is queued to the device, in the order the device gets them, and
+//!   gives each of our own notifications (UDP, BULK_SET) to the oldest
+//!   writer within the window, as the USB transport does (macOS: the hub
+//!   drives the Wi-Fi link and the local UI is its session 1). The hub's
+//!   lock and analyser arbitration apply to the local UI's commands.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::clock::{Clock, SystemClock};
 use super::engine::{Answer, Delivery, Identity, LinkEvent, Submit, Tuning};
 use super::link::{LinkSnapshot, Listener, UdpLink};
 use super::telemetry::{Step, Telemetry};
 use super::wire::{self, AccessProblem, Liveness, PacketType};
+use crate::attribution::{WriterFifo, WriterToken, ATTRIBUTION_WINDOW};
+use crate::link::client::notices::{self, lock_text};
+use crate::link::hub::router::is_non_notifying_set;
 use crate::protocol::parse_platform;
 use crate::registry::vc;
 use crate::transport::{
-    attributed_origin, next_generation, CmdRequest, CommandSet, Dir, NotificationSink, ProtocolState, SessionId, Transport,
-    TransportCaps, VcStatus, PARAM_SRC_BULK_SET, PARAM_SRC_UDP, PROTOCOL_MAGIC, USB_SESSION,
+    attributed_origin, attribution_source, next_generation, CmdRequest, CommandSet, Dir, LinkTap, LocalAdmission,
+    NotificationSink, ProtocolState, SessionId, Transport, TransportCaps, VcStatus, PARAM_SRC_BULK_SET, PARAM_SRC_UDP,
+    PROTOCOL_MAGIC, USB_SESSION,
 };
 use crate::types::PlatformInfo;
 
@@ -132,6 +143,56 @@ pub struct WifiDeviceInfo {
 
 type SinkCell = Arc<Mutex<Option<Arc<dyn NotificationSink>>>>;
 
+/// This Console's hub sharing the device, and who wrote what while it does.
+#[derive(Default)]
+struct Share {
+    tap: Mutex<Option<Arc<dyn LinkTap>>>,
+    /// Held while a request is recorded and queued, so the queue's order is
+    /// the order the link sends them in.
+    writers: Mutex<WriterFifo>,
+}
+
+impl Share {
+    fn tap(&self) -> Option<Arc<dyn LinkTap>> {
+        self.tap.lock().unwrap().clone()
+    }
+
+    /// The origin of one notification: unshared, any of our own sources is
+    /// the local UI's; shared, the oldest writer within the window.
+    fn origin(&self, p: &[u8], shared: bool) -> SessionId {
+        if !shared {
+            return attributed_origin(p, USB_SESSION, &OWN_SOURCES);
+        }
+        match attribution_source(p) {
+            Some(src) if OWN_SOURCES.contains(&src) => self.writers.lock().unwrap().consume(Instant::now(), ATTRIBUTION_WINDOW),
+            _ => 0,
+        }
+    }
+
+    /// Queues a request on `link`, first recording `session` as the writer
+    /// of `req` if it is a SET the device notifies and the device is shared.
+    /// `done` is made with the recorded token (to give back on failure).
+    fn submit(
+        &self,
+        link: &UdpLink,
+        req: &CmdRequest,
+        session: SessionId,
+        s: Submit,
+        done: impl FnOnce(Option<WriterToken>) -> super::link::Done,
+    ) -> super::engine::RequestId {
+        let mut w = self.writers.lock().unwrap();
+        let token = (req.dir == Dir::Set && !is_non_notifying_set(req.id()) && self.tap.lock().unwrap().is_some())
+            .then(|| w.record(session, req.id(), req.w_value as u32, Instant::now()));
+        link.submit(s, done(token))
+    }
+
+    fn rollback(&self, token: Option<WriterToken>) {
+        if let Some(t) = token {
+            self.writers.lock().unwrap().rollback(t);
+        }
+    }
+}
+
 pub struct WifiTransport {
     link: Arc<UdpLink>,
     sink: SinkCell,
@@ -146,6 +207,10 @@ pub struct WifiTransport {
     last_traffic: Arc<AtomicU64>,
     ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
     ui_thread: Option<std::thread::ThreadId>,
+    share: Arc<Share>,
+    /// One bulk transfer at a time: the local UI's and a hub client's would
+    /// share the device's one chunk session for this source.
+    bulk: Mutex<()>,
 }
 
 fn submit_of(req: &CmdRequest, delivery: Delivery) -> Submit {
@@ -184,15 +249,34 @@ impl WifiTransport {
         let telemetry = Arc::new(Mutex::new(Telemetry::new(opts.tuning.clone())));
         let serial_cell: Arc<Mutex<String>> = Arc::new(Mutex::new(opts.serial.clone().unwrap_or_default()));
         let sink_cell: SinkCell = Arc::new(Mutex::new(opts.sink.clone()));
+        let share = Arc::new(Share::default());
         let listener: Listener = {
-            let (tel, sink, events, clock, serial) =
-                (Arc::clone(&telemetry), Arc::clone(&sink_cell), opts.events.clone(), Arc::clone(&opts.clock), Arc::clone(&serial_cell));
+            let (tel, sink, events, clock, serial, share) = (
+                Arc::clone(&telemetry),
+                Arc::clone(&sink_cell),
+                opts.events.clone(),
+                Arc::clone(&opts.clock),
+                Arc::clone(&serial_cell),
+                Arc::clone(&share),
+            );
             Arc::new(move |ev: LinkEvent| match ev {
                 LinkEvent::Notification(p) => {
                     let sink = sink.lock().unwrap().clone();
                     if let Some(s) = &sink {
                         s.record(&p);
-                        s.deliver(&p, attributed_origin(&p, USB_SESSION, &OWN_SOURCES));
+                    }
+                    // Header and sequence number, as from USB: the state
+                    // reader indexes them.
+                    if p.len() < 4 {
+                        return;
+                    }
+                    let tap = share.tap();
+                    let origin = share.origin(&p, tap.is_some());
+                    if let Some(s) = &sink {
+                        s.deliver(&p, origin);
+                    }
+                    if let Some(tap) = tap {
+                        tap.notification(&p, origin);
                     }
                 }
                 LinkEvent::Telemetry(t) => tel.lock().unwrap().on_push(clock.now(), &t),
@@ -260,6 +344,8 @@ impl WifiTransport {
             last_traffic: Arc::new(AtomicU64::new(0)),
             ticker: Mutex::new(None),
             ui_thread: opts.ui_thread,
+            share,
+            bulk: Mutex::new(()),
         });
         t.start_ticker(opts.tuning.clone(), opts.sink.is_some() || opts.identity.is_some());
         Ok(t)
@@ -296,15 +382,17 @@ impl WifiTransport {
         self.link.take_control();
     }
 
-    /// Say BYE (when holding) and stop. Idempotent.
+    /// Say BYE (when holding) and stop. Idempotent. The link stops first,
+    /// so a ticker waiting on a telemetry round trip is answered at once
+    /// rather than after its resend budget.
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.link.stop();
         if let Some(t) = self.ticker.lock().unwrap().take() {
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
             }
         }
-        self.link.stop();
     }
 
     /// The 250 ms telemetry tick and the 3 s keepalive, on one thread.
@@ -377,6 +465,77 @@ impl WifiTransport {
         self.last_traffic.store(self.clock.now().as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// The hub's checks for a command of the local UI, while it shares the
+    /// device.
+    fn admit_local(&self, req: &CmdRequest) -> LocalAdmission {
+        match self.share.tap() {
+            Some(tap) => tap.admit_local(req),
+            None => LocalAdmission::Run,
+        }
+    }
+
+    /// One request as `session`'s, recorded as its writer while shared.
+    fn exec_recorded(&self, req: &CmdRequest, session: SessionId) -> Result<Vec<u8>, VcStatus> {
+        if refused_over_wifi(req) {
+            return Err(VcStatus::VcBlocked);
+        }
+        self.note_traffic();
+        let mut token = None;
+        let o = self.link.round_trip_submitted(submit_of(req, Delivery::Reliable), self.wait_limit(), |link, s, done| {
+            self.share.submit(link, req, session, s, |t| {
+                token = t;
+                done
+            })
+        });
+        let r = result_of(o);
+        if r.is_err() {
+            self.share.rollback(token);
+        }
+        r
+    }
+
+    fn read_bulk_unchecked(&self, len: usize) -> Result<Vec<u8>, VcStatus> {
+        let _one = self.bulk.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        let mut restarts = 0;
+        'again: loop {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let off = out.len();
+                let n = wire::CHUNK_MAX.min(len - off);
+                match self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16)) {
+                    Ok((d, _)) if d.is_empty() => return Err(VcStatus::Error),
+                    Ok((d, _)) => out.extend_from_slice(&d),
+                    Err(VcStatus::VcState) if restarts < 2 => {
+                        restarts += 1;
+                        continue 'again;
+                    }
+                    Err(s) => return Err(s),
+                }
+            }
+            out.truncate(len);
+            return Ok(out);
+        }
+    }
+
+    fn write_bulk_recorded(&self, blob: &[u8], session: SessionId) -> VcStatus {
+        let _one = self.bulk.lock().unwrap_or_else(|e| e.into_inner());
+        // One image, one BULK_INVALIDATED (source BULK_SET) once the last
+        // chunk lands: one writer, as over USB.
+        let token = self.share.tap().is_some().then(|| {
+            let whole = CmdRequest::set(&vc::STORE::ALL_PARAMS, 0, &[]);
+            self.share.writers.lock().unwrap().record(session, whole.id(), 0, Instant::now())
+        });
+        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
+        for (i, part) in blob.chunks(wire::CHUNK_MAX).enumerate() {
+            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * wire::CHUNK_MAX) as u16, part)) {
+                self.share.rollback(token);
+                return s;
+            }
+        }
+        VcStatus::Ok
+    }
+
     fn chunk(&self, req: &CmdRequest) -> Result<(Vec<u8>, u32), VcStatus> {
         let end = std::time::Instant::now() + Duration::from_secs(3);
         loop {
@@ -425,12 +584,25 @@ impl Transport for WifiTransport {
         s.running && s.access.as_ref().is_none_or(|a| !a.is_terminal())
     }
 
+    /// The local UI's command. While the device is shared, the hub's lock
+    /// and analyser arbitration apply to it as to any session.
     fn exec(&self, req: &CmdRequest) -> Result<Vec<u8>, VcStatus> {
-        if refused_over_wifi(req) {
-            return Err(VcStatus::VcBlocked);
+        match self.admit_local(req) {
+            LocalAdmission::Run => self.exec_recorded(req, USB_SESSION),
+            LocalAdmission::AnswerOk => Ok(Vec::new()),
+            LocalAdmission::Locked => {
+                notices::shared().post_lock(lock_text::LOCKED);
+                Err(VcStatus::Locked)
+            }
         }
-        self.note_traffic();
-        result_of(self.link.round_trip_within(submit_of(req, Delivery::Reliable), self.wait_limit()))
+    }
+
+    /// A hub session's command; the hub's router already checked it.
+    fn exec_as(&self, req: &CmdRequest, session: SessionId) -> Result<Vec<u8>, VcStatus> {
+        if session == USB_SESSION {
+            return self.exec(req);
+        }
+        self.exec_recorded(req, session)
     }
 
     fn exec_poll(&self, req: &CmdRequest) -> Result<Vec<u8>, VcStatus> {
@@ -439,6 +611,10 @@ impl Transport for WifiTransport {
         }
         if refused_over_wifi(req) {
             return Err(VcStatus::VcBlocked);
+        }
+        if self.admit_local(req) == LocalAdmission::Locked {
+            notices::shared().post_lock(lock_text::LOCKED);
+            return Err(VcStatus::Locked);
         }
         let now = self.clock.now();
         {
@@ -459,54 +635,102 @@ impl Transport for WifiTransport {
         true
     }
 
+    /// The local UI's write, queued; the hub's checks apply while shared.
     fn exec_queued(&self, req: &CmdRequest, done: Box<dyn FnOnce(VcStatus) + Send>) {
         if refused_over_wifi(req) {
             done(VcStatus::VcBlocked);
             return;
         }
+        match self.admit_local(req) {
+            LocalAdmission::Run => {}
+            LocalAdmission::AnswerOk => return done(VcStatus::Ok),
+            LocalAdmission::Locked => {
+                notices::shared().post_lock(lock_text::LOCKED);
+                return done(VcStatus::Locked);
+            }
+        }
         self.note_traffic();
-        self.link.submit(submit_of(req, Delivery::Reliable), Box::new(move |o| {
-            done(match result_of(o) {
-                Ok(_) => VcStatus::Ok,
-                Err(s) => s,
+        let share = Arc::clone(&self.share);
+        self.share.submit(&self.link, req, USB_SESSION, submit_of(req, Delivery::Reliable), move |token| {
+            Box::new(move |o| {
+                let status = match result_of(o) {
+                    Ok(_) => VcStatus::Ok,
+                    Err(s) => s,
+                };
+                if status != VcStatus::Ok {
+                    share.rollback(token);
+                }
+                done(status)
             })
-        }));
+        });
     }
 
     /// STORE.ALL_PARAMS_CHUNK reads at increasing offsets. A chunk answered
     /// VC_STATE after a resend means the session was reset under it (the
-    /// resend reopened it): the read starts over, twice at most.
+    /// resend reopened it): the read starts over, twice at most. The hub's
+    /// lock applies while shared.
     fn read_bulk(&self, len: usize) -> Result<Vec<u8>, VcStatus> {
-        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        let mut restarts = 0;
-        'again: loop {
-            let mut out = Vec::with_capacity(len);
-            while out.len() < len {
-                let off = out.len();
-                let n = wire::CHUNK_MAX.min(len - off);
-                match self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16)) {
-                    Ok((d, _)) if d.is_empty() => return Err(VcStatus::Error),
-                    Ok((d, _)) => out.extend_from_slice(&d),
-                    Err(VcStatus::VcState) if restarts < 2 => {
-                        restarts += 1;
-                        continue 'again;
-                    }
-                    Err(s) => return Err(s),
-                }
-            }
-            out.truncate(len);
-            return Ok(out);
+        if self.admit_local(&CmdRequest::get(&vc::STORE::ALL_PARAMS, 0, len.min(u16::MAX as usize) as u16)) == LocalAdmission::Locked {
+            notices::shared().post_lock(lock_text::LOCKED);
+            return Err(VcStatus::Locked);
         }
+        self.read_bulk_unchecked(len)
+    }
+
+    fn read_bulk_as(&self, len: usize, session: SessionId) -> Result<Vec<u8>, VcStatus> {
+        if session == USB_SESSION {
+            return self.read_bulk(len);
+        }
+        self.read_bulk_unchecked(len)
     }
 
     fn write_bulk(&self, blob: &[u8]) -> VcStatus {
-        let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        for (i, part) in blob.chunks(wire::CHUNK_MAX).enumerate() {
-            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * wire::CHUNK_MAX) as u16, part)) {
-                return s;
+        let whole = CmdRequest::set(&vc::STORE::ALL_PARAMS, 0, &[]);
+        match self.admit_local(&whole) {
+            LocalAdmission::Run | LocalAdmission::AnswerOk => self.write_bulk_recorded(blob, USB_SESSION),
+            LocalAdmission::Locked => {
+                notices::shared().post_lock(lock_text::LOCKED);
+                VcStatus::Locked
             }
         }
-        VcStatus::Ok
+    }
+
+    fn write_bulk_as(&self, blob: &[u8], session: SessionId) -> VcStatus {
+        if session == USB_SESSION {
+            return self.write_bulk(blob);
+        }
+        self.write_bulk_recorded(blob, session)
+    }
+
+    fn set_link_tap(&self, tap: Option<Arc<dyn LinkTap>>) {
+        *self.share.tap.lock().unwrap() = tap;
+        // Writers recorded for another hub (or none) are nobody's now.
+        *self.share.writers.lock().unwrap() = WriterFifo::default();
+    }
+
+    fn attributes_writes(&self) -> bool {
+        true
+    }
+
+    /// The hub's lock, as the local UI, while the device is shared.
+    fn acquire_lock(&self, _reason: &str, timeout: Duration) -> bool {
+        notices::shared().note(lock_text::LOCKED);
+        match self.share.tap() {
+            Some(tap) => {
+                let ok = tap.acquire_local_lock(timeout);
+                if !ok {
+                    notices::shared().post_lock(lock_text::LOCKED);
+                }
+                ok
+            }
+            None => true,
+        }
+    }
+
+    fn release_lock(&self) {
+        if let Some(tap) = self.share.tap() {
+            tap.release_local_lock();
+        }
     }
 
     fn protocol(&self) -> ProtocolState {
@@ -714,6 +938,123 @@ mod tests {
         }
         let got = sink.got.lock().unwrap().clone();
         assert_eq!(got, vec![(ours, USB_SESSION), (theirs, 0)]);
+    }
+
+    /// The hub's side, as the tests see it.
+    #[derive(Default)]
+    struct Tap {
+        got: Mutex<Vec<(Vec<u8>, SessionId)>>,
+        locked: AtomicBool,
+    }
+    impl LinkTap for Tap {
+        fn notification(&self, p: &[u8], origin: SessionId) {
+            self.got.lock().unwrap().push((p.to_vec(), origin));
+        }
+        fn admit_local(&self, _req: &CmdRequest) -> LocalAdmission {
+            if self.locked.load(Ordering::SeqCst) { LocalAdmission::Locked } else { LocalAdmission::Run }
+        }
+        fn acquire_local_lock(&self, _timeout: Duration) -> bool {
+            true
+        }
+        fn release_local_lock(&self) {}
+    }
+
+    fn param_from(source: u8, seq: u8) -> Vec<u8> {
+        vec![2, 2, 0, seq, 1, 0, 0, 0, source, 0]
+    }
+
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// M11: shared through the hub, each of our own notifications goes to
+    /// the session whose write caused it, in the order the writes went out,
+    /// to the local UI and to the hub alike; someone else's has no origin.
+    #[test]
+    fn shared_notifications_carry_the_writers_session() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let sink = Arc::new(Sink::default());
+        let mut o = opts(&dev);
+        o.sink = Some(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let t = WifiTransport::connect(o).unwrap();
+        assert!(t.attributes_writes());
+        let tap = Arc::new(Tap::default());
+        t.set_link_tap(Some(Arc::clone(&tap) as Arc<dyn LinkTap>));
+        // A hub client's write, then the local UI's.
+        assert!(t.exec_as(&CmdRequest::set(&vc::SYS::DEVICE_NAME, 0, b"Den"), 5).is_ok());
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.exec_queued(&CmdRequest::set(&vc::SYS::DEVICE_NAME, 1, b"Hall"), Box::new(move |s| tx.send(s).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), VcStatus::Ok);
+        dev.push_notification(param_from(PARAM_SRC_UDP, 1));
+        dev.push_notification(param_from(PARAM_SRC_UDP, 2));
+        dev.push_notification(param_from(5, 3));
+        wait_for("three", || tap.got.lock().unwrap().len() == 3 && sink.got.lock().unwrap().len() == 3);
+        let origins: Vec<SessionId> = tap.got.lock().unwrap().iter().map(|g| g.1).collect();
+        assert_eq!(origins, vec![5, USB_SESSION, 0]);
+        let local: Vec<SessionId> = sink.got.lock().unwrap().iter().map(|g| g.1).collect();
+        assert_eq!(local, origins, "the local UI applies the client's change and drops its own echo");
+        // Unshared again: our own sources are the local UI's.
+        t.set_link_tap(None);
+        dev.push_notification(param_from(PARAM_SRC_UDP, 4));
+        wait_for("fourth", || sink.got.lock().unwrap().len() == 4);
+        assert_eq!(sink.got.lock().unwrap()[3].1, USB_SESSION);
+        assert_eq!(tap.got.lock().unwrap().len(), 3);
+    }
+
+    /// M11: the hub's lock applies to the local UI's commands while shared;
+    /// a hub session's command is the router's to check.
+    #[test]
+    fn the_hubs_lock_holds_the_local_ui_back() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        let tap = Arc::new(Tap::default());
+        t.set_link_tap(Some(Arc::clone(&tap) as Arc<dyn LinkTap>));
+        tap.locked.store(true, Ordering::SeqCst);
+        dev.clear_received();
+        let name = CmdRequest::set(&vc::SYS::DEVICE_NAME, 0, b"Den");
+        assert_eq!(t.exec(&name), Err(VcStatus::Locked));
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.exec_queued(&name, Box::new(move |s| tx.send(s).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), VcStatus::Locked);
+        assert_eq!(t.read_bulk(16), Err(VcStatus::Locked));
+        assert!(dev.received().iter().all(|r| r.command_id() != vc::SYS::DEVICE_NAME.id), "nothing sent");
+        assert!(t.exec_as(&name, 5).is_ok(), "the router already checked a session's command");
+    }
+
+    /// A notification too short for its header and sequence number never
+    /// reaches the state reader (it indexes them), as from USB.
+    #[test]
+    fn a_runt_notification_is_dropped() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let sink = Arc::new(Sink::default());
+        let mut o = opts(&dev);
+        o.sink = Some(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let _t = WifiTransport::connect(o).unwrap();
+        dev.push_notification(vec![2]);
+        dev.push_notification(vec![2, 2, 0]);
+        dev.push_notification(param_from(5, 1));
+        wait_for("the whole one", || !sink.got.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(sink.got.lock().unwrap().clone(), vec![(param_from(5, 1), 0)]);
+    }
+
+    /// m11: closing never waits out a round trip the ticker has in flight.
+    #[test]
+    fn close_returns_promptly_from_a_silent_device() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        dev.faults().silent = true;
+        // A display read makes the ticker ask about telemetry: a round trip
+        // the silent device never answers.
+        let _ = t.exec_poll(&CmdRequest::get(&vc::MEAS::LEVELS, 0, 41));
+        std::thread::sleep(Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        t.close();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     }
 
     #[test]

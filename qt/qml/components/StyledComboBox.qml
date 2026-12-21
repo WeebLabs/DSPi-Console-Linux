@@ -65,6 +65,7 @@ ComboBox {
     // In the form style the text runs from the left edge to 4 pt before the
     // chevron box, whatever padding the style gives the control
     contentItem: Text {
+        textFormat: Text.PlainText
         leftPadding: box.form || box.borderless ? -box.leftPadding : 10
         rightPadding: box.form ? 22 - box.rightPadding : box.borderless ? 16 - box.rightPadding : 26
         text: box.faceText !== "" ? box.faceText : box.displayText
@@ -110,6 +111,7 @@ ComboBox {
         contentItem: Row {
             spacing: 6
             Text {
+                textFormat: Text.PlainText
                 width: 14
                 text: index === box.currentIndex ? "✓" : ""
                 font.pixelSize: 12
@@ -118,6 +120,7 @@ ComboBox {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+                textFormat: Text.PlainText
                 width: box.noteRole ? box.noteStop : implicitWidth
                 text: box.textRole ? (Array.isArray(box.model) ? modelData[box.textRole] : model[box.textRole]) : modelData
                 font: box.font
@@ -126,6 +129,7 @@ ComboBox {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+                textFormat: Text.PlainText
                 visible: box.noteRole !== ""
                 text: box.noteRole && Array.isArray(box.model) && modelData[box.noteRole] ? modelData[box.noteRole] : ""
                 font: box.font

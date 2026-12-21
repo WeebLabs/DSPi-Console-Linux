@@ -133,6 +133,7 @@ SettingsSection {
                 color: statusPill.c
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: section.live.pill || ""
                 font.pixelSize: 13

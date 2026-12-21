@@ -30,6 +30,8 @@ Item {
     AppDialog {
         id: offer
         icon: "arrow-down-circle"
+        // offerMessage() is markup (line breaks and the release notes link)
+        richMessage: true
         title: "DSPi Console " + updater.availableVersion + " is available"
         buttons: [{ key: "go", text: prompts.installable ? "Install and Relaunch" : "View Release", role: "primary" },
                   { key: "later", text: "Later" },

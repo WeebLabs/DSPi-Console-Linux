@@ -30,6 +30,7 @@ T.ToolTip {
     exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 80 } }
 
     contentItem: Text {
+        textFormat: Text.PlainText
         text: control.text
         font: control.font
         wrapMode: Text.Wrap

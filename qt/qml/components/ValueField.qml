@@ -144,6 +144,7 @@ Row {
     }
 
     Text {
+        textFormat: Text.PlainText
         text: suffix
         font.pixelSize: valueFieldRoot.unitSize
         color: valueFieldRoot.unitColor

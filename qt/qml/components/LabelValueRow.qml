@@ -8,6 +8,7 @@ Row {
     property int labelWidth: 120
     spacing: 8
     Text {
+        textFormat: Text.PlainText
         width: parent.labelWidth
         text: parent.label.toUpperCase()
         font.pixelSize: 10
@@ -17,6 +18,7 @@ Row {
         anchors.verticalCenter: parent.verticalCenter
     }
     Text {
+        textFormat: Text.PlainText
         text: parent.value
         font.pixelSize: 12
         font.weight: Font.Medium

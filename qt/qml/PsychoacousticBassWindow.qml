@@ -50,6 +50,7 @@ AppWindow {
             id: linkRow
             spacing: 4
             Text {
+                textFormat: Text.PlainText
                 text: link.text
                 font.pixelSize: 12
                 color: isMacOS ? MacColors.label : linkMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.75)
@@ -196,9 +197,9 @@ AppWindow {
                             anchors.centerIn: parent
                             spacing: 4
                             Row { spacing: 6; Rectangle { width: 10; height: 8; radius: 2; color: isMacOS ? MacColors.accent : "#2b6fd6"; anchors.verticalCenter: parent.verticalCenter }
-                                  Text { text: "Original"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
+                                  Text { textFormat: Text.PlainText; text: "Original"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
                             Row { spacing: 6; Rectangle { width: 10; height: 8; radius: 2; color: isMacOS ? MacColors.orange : "#e8901f"; anchors.verticalCenter: parent.verticalCenter }
-                                  Text { text: "Harmonics"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
+                                  Text { textFormat: Text.PlainText; text: "Harmonics"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
                         }
                     }
                 }

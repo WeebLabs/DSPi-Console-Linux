@@ -14,6 +14,6 @@ Rectangle {
         anchors.centerIn: parent
         spacing: 5
         Rectangle { width: 6; height: 6; radius: 3; color: pill.tint; anchors.verticalCenter: parent.verticalCenter }
-        Text { text: pill.text; font.pixelSize: 11; font.weight: Font.Medium; color: pill.tint }
+        Text { textFormat: Text.PlainText; text: pill.text; font.pixelSize: 11; font.weight: Font.Medium; color: pill.tint }
     }
 }

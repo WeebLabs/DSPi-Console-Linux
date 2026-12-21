@@ -38,8 +38,8 @@ Rectangle {
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
         spacing: 1
-        Text { width: parent.width; elide: Text.ElideRight; text: hdr.title; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
-        Text { width: parent.width; elide: Text.ElideRight; text: hdr.subtitle; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+        Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: hdr.title; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+        Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: hdr.subtitle; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
     }
     Row {
         id: accessoryRow

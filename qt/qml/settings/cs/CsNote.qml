@@ -21,6 +21,7 @@ Item {
     }
     Text {
         id: label
+        textFormat: Text.PlainText
         x: note.warning ? mark.x + 20 : 14 + note.indent
         y: 7
         width: parent.width - x - 14

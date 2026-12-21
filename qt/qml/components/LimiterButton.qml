@@ -81,7 +81,7 @@ Rectangle {
         Row {
             anchors.centerIn: parent
             spacing: 5
-            Text { text: ob.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
+            Text { textFormat: Text.PlainText; text: ob.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
             Icon { visible: ob.chevron; name: "chev-down"; size: 11; color: Qt.rgba(1, 1, 1, 0.6); anchors.verticalCenter: parent.verticalCenter }
         }
         MouseArea { id: obMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: ob.clicked() }
@@ -151,6 +151,7 @@ Rectangle {
                         color: isMacOS ? MacColors.label : "white"
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: !btn.enabled_ ? "Off"
                             : btn.limiting ? "Reducing by " + btn.reduction.toFixed(1) + " dB"
                             : "On · not limiting"
@@ -251,6 +252,7 @@ Rectangle {
                                 color: isMacOS ? (isCurrent ? Qt.rgba(1, 1, 1, 0.29) : "transparent") : isCurrent ? MenuStyle.highlight
                                      : segMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.centerIn: parent
                                     text: modelData
                                     font.pixelSize: 12

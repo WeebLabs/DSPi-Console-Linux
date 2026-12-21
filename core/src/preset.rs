@@ -53,9 +53,16 @@ impl DspiCore {
     pub(crate) fn save_preset_unlocked(&mut self, slot: u8) -> Result<u8> {
         let status = self.preset_action(&vc::STORE::PRESET_SAVE, slot)?;
         if status == PRESET_OK {
-            // Wait for the flash write: the slot shows up as occupied.
+            // Wait for the flash write: the slot shows up as occupied and
+            // active. Saving over an occupied slot shows it occupied at once,
+            // and the firmware has one pending save that its main loop runs
+            // after a pending load, so a load sent before the save ran would
+            // be saved into this slot (`copy_preset_unlocked` waits the same).
             let bit = 1u16 << slot;
-            self.wait_for(|c| Ok(c.read_preset_directory()?.occupied_mask & bit != 0));
+            self.wait_for(|c| {
+                let d = c.read_preset_directory()?;
+                Ok(d.occupied_mask & bit != 0 && d.last_active == slot)
+            });
             self.state.active_preset_slot = slot;
             self.state.preset_occupied |= bit;
         }
@@ -73,6 +80,7 @@ impl DspiCore {
             // load has run (macOS waits 0.1 s here too).
             thread::sleep(Duration::from_millis(100));
             self.refresh_params()?;
+            self.own_load_refreshed = Some(Instant::now());
         }
         Ok(status)
     }
@@ -251,5 +259,27 @@ mod tests {
         let save = log.iter().position(|r| r.dir == Dir::Set && r.id() == vc::STORE::PRESET_SAVE.id).expect("save sent");
         assert!(busy.load(Ordering::SeqCst) >= 5, "the band was retried until accepted");
         assert!(save > last_band, "the save went out before the band landed");
+    }
+
+    /// Saving over an occupied slot shows it occupied at once: the save is
+    /// done only when the directory also shows it active, or a load sent
+    /// right after could run first and be saved into it (review m1).
+    #[test]
+    fn a_save_over_an_occupied_slot_waits_until_it_is_active() {
+        let reads = Arc::new(AtomicU32::new(0));
+        let n = Arc::clone(&reads);
+        let t = MockTransport::new(move |r| {
+            if r.dir == Dir::Get && r.id() == vc::STORE::DIRECTORY.id {
+                let active = if n.fetch_add(1, Ordering::SeqCst) < 3 { 1 } else { 3 };
+                Ok(vec![0b1010, 0, 0, 0, active, 1, 0])
+            } else {
+                Ok(vec![0; r.w_length as usize])
+            }
+        });
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        assert_eq!(c.save_preset_unlocked(3).unwrap(), crate::protocol::PRESET_OK);
+        assert!(reads.load(Ordering::SeqCst) >= 4, "returned before the save ran");
+        assert_eq!(c.state.active_preset_slot, 3);
     }
 }

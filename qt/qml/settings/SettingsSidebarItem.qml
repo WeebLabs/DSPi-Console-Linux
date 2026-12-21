@@ -36,6 +36,7 @@ Rectangle {
         GradientStop { position: 1; color: item.tint }
     }
     Text {
+        textFormat: Text.PlainText
         anchors.left: tile.right
         anchors.leftMargin: isMacOS ? 6 : 10
         anchors.right: parent.right

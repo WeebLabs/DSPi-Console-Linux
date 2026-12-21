@@ -180,6 +180,7 @@ AppWindow {
             spacing: 8
             Icon { name: "warning"; size: 26; color: win.secondary; anchors.horizontalCenter: parent.horizontalCenter }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
@@ -234,7 +235,7 @@ AppWindow {
                             Row {
                                 id: startRow
                                 spacing: 4
-                                Text { text: "Starting Points"; font.pixelSize: 12; color: startMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.75) }
+                                Text { textFormat: Text.PlainText; text: "Starting Points"; font.pixelSize: 12; color: startMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.75) }
                                 Icon { name: "chev-down"; size: 11; color: Qt.rgba(1, 1, 1, 0.6); anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
@@ -424,6 +425,7 @@ AppWindow {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         width: parent.width
                         wrapMode: Text.WordWrap
                         font.pixelSize: 11
@@ -481,6 +483,7 @@ AppWindow {
                                     anchors.centerIn: parent
                                     spacing: 5
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: index + 1
                                         font.pixelSize: 12
                                         font.weight: Font.DemiBold
@@ -601,8 +604,8 @@ AppWindow {
                                     anchors.rightMargin: 8
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 1
-                                    Text { width: parent.width; height: 17; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10; text: modelData.title; font.pixelSize: 12; font.weight: Font.DemiBold; color: parent.parent.on ? "white" : win.primaryText }
-                                    Text { width: parent.width; elide: Text.ElideRight; text: modelData.detail; font.pixelSize: 10; color: parent.parent.on ? Qt.rgba(1, 1, 1, 0.85) : win.secondary }
+                                    Text { textFormat: Text.PlainText; width: parent.width; height: 17; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10; text: modelData.title; font.pixelSize: 12; font.weight: Font.DemiBold; color: parent.parent.on ? "white" : win.primaryText }
+                                    Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: modelData.detail; font.pixelSize: 10; color: parent.parent.on ? Qt.rgba(1, 1, 1, 0.85) : win.secondary }
                                 }
                                 MouseArea {
                                     id: modeMouse
@@ -694,6 +697,7 @@ AppWindow {
                         color: win.worstBoostDB > 3 ? "#ff9f0a" : win.secondary
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: win.worstBoostDB > 0.05 ? "Can boost by up to " + (win.worstBoostDB >= 0 ? "+" : "") + win.worstBoostDB.toFixed(1) + " dB" : "No boost above the input level"
                         font.pixelSize: 11
                         font.weight: Font.Medium

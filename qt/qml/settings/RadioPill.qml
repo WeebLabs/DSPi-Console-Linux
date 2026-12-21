@@ -25,6 +25,7 @@ Rectangle {
     color: Qt.rgba(c.r, c.g, c.b, 0.15)
     Text {
         id: word
+        textFormat: Text.PlainText
         anchors.centerIn: parent
         text: pill.text
         font.pixelSize: 11

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::registry::{vc, VendorCommand};
-use crate::transport::{VcStatus, Result};
+use crate::transport::{Device, VcStatus, Result};
 use crate::DspiCore;
 
 pub mod catalog;
@@ -377,36 +377,58 @@ impl CsState {
 // Device access
 // ═══════════════════════════════════════════════════════════════════
 
-impl DspiCore {
+/// The device transfers of Control Surfaces, on a board handle and a copy of
+/// the state: they run without the core's lock (a full read is ~180 round
+/// trips, slow over Wi-Fi or a hub; macOS reads off the main thread), and the
+/// caller puts the state back (`dspi_cs_apply`, `dspi_cs_fetch`).
+pub(crate) struct CsIo<'a> {
+    pub dev: &'a Device,
+    pub cs: &'a mut CsState,
+}
+
+impl CsIo<'_> {
     fn cs_get(&self, cmd: &VendorCommand, value: u16) -> Result<Vec<u8>> {
-        self.get(cmd, value)
+        self.dev.get(cmd, value)
     }
 
     /// A parameterless CS action (zero-length SET); its status, unreported.
     fn cs_action(&self, cmd: &VendorCommand, value: u16) -> Result<VcStatus> {
-        Ok(self.dev()?.set(cmd, value, &[], true))
+        Ok(self.dev.set(cmd, value, &[], true))
     }
 
     /// Wait for the main loop to apply the SET tagged `tag`: its status code
-    /// (0 = done), or PENDING if it hasn't finished in 600 ms.
+    /// (0 = done), or PENDING if it hasn't finished. The budget is counted in
+    /// polls, not wall-clock time (macOS `pollCsDeferred`: 25 polls 20 ms
+    /// apart), so a slow link (Wi-Fi, a hub) gets as many reads as USB:
+    /// at least 25 and at least 600 ms.
     fn cs_wait(&mut self, tag: u8) -> u8 {
+        const MIN_POLLS: u32 = 25;
         let start = Instant::now();
+        let mut polls = 0u32;
         loop {
+            polls += 1;
             if let Ok(s) = self.cs_get(&vc::CS::STATUS, 0) {
                 if s.len() >= 2 && s[1] == tag && s[0] != ST_PENDING {
                     self.cs.status = s.clone();
                     return s[0];
                 }
             }
-            if start.elapsed() > Duration::from_millis(600) {
+            if polls >= MIN_POLLS && start.elapsed() > Duration::from_millis(600) {
                 return ST_PENDING;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(if polls < 5 { 5 } else { 20 }));
         }
     }
 
+    /// The SET with its verdict, also over a link that queues writes (Wi-Fi):
+    /// a refused SET never runs its handler, so polling STATUS after one would
+    /// read the previous SET's result under the same tag.
     fn cs_set(&mut self, cmd: &VendorCommand, value: u16, data: &[u8], tag: u8) -> Result<u8> {
-        self.send(cmd, value, data)?;
+        let st = self.dev.set(cmd, value, data, true);
+        self.dev.report(cmd, value, st);
+        if st != VcStatus::Ok {
+            return Err(st.into());
+        }
         Ok(self.cs_wait(tag))
     }
 
@@ -472,10 +494,10 @@ impl DspiCore {
     /// without control surfaces.
     pub fn cs_fetch_all(&mut self) -> Result<()> {
         let clean = self.cs.clean.take();
-        self.cs = CsState { learn: self.cs.learn, ..CsState::default() };
+        *self.cs = CsState { learn: self.cs.learn, ..CsState::default() };
         // Ask for more than the known header: the type table grows with the
         // caps version, and the tail is found from the type count.
-        let h = match self.dev()?.get_len(&vc::CS::CAPS, 0, 64) {
+        let h = match self.dev.get_len(&vc::CS::CAPS, 0, 64) {
             Ok(h) if h.len() >= 4 => h,
             Ok(_) => return Ok(()),
             Err(e) if e.status().is_some_and(|s| s.is_vendor_result()) => return Ok(()),
@@ -533,6 +555,49 @@ impl DspiCore {
             self.cs.mark_clean();
         }
         Ok(())
+    }
+
+    /// The display's config and caps (macOS `fetchCsDisplayCfg`): what a
+    /// config write re-reads, rather than all the pages.
+    fn cs_read_display_config(&mut self) {
+        if self.cs.types.len() <= 8 {
+            return;
+        }
+        if let (Ok(caps), Ok(b)) = (self.cs_get(&vc::CS::DISPLAY_CAPS, 0), self.cs_get(&vc::CS::DISPLAY_CONFIG, 0)) {
+            if caps.len() >= 2 && b.len() >= 12 {
+                self.cs.display_limits = (caps[0], caps[1]);
+                self.cs.display = DisplayConfig::parse(&b);
+            }
+        }
+    }
+
+    fn cs_read_display_status(&mut self) {
+        if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_STATUS, 0) {
+            self.cs.display_status = b;
+        }
+    }
+}
+
+impl DspiCore {
+    /// The Control Surfaces transfers on this core's board, holding its lock
+    /// (tests, the hardware tests and the backup; the GUI goes through
+    /// `dspi_cs_apply`, which releases it).
+    fn cs_io<R>(&mut self, f: impl FnOnce(&mut CsIo) -> Result<R>) -> Result<R> {
+        let dev = self.dev()?;
+        f(&mut CsIo { dev: &dev, cs: &mut self.cs })
+    }
+
+    fn cs_action(&mut self, cmd: &VendorCommand, value: u16) -> Result<VcStatus> {
+        self.cs_io(|io| io.cs_action(cmd, value))
+    }
+
+    fn cs_get(&mut self, cmd: &VendorCommand, value: u16) -> Result<Vec<u8>> {
+        self.cs_io(|io| io.cs_get(cmd, value))
+    }
+
+    /// Read the whole configuration (see `CsIo::cs_fetch_all`).
+    pub fn cs_fetch_all(&mut self) -> Result<()> {
+        self.cs_io(|io| io.cs_fetch_all())
     }
 
     /// The configuration as JSON for the GUI.
@@ -596,11 +661,68 @@ impl DspiCore {
     /// device's result code; 0x16 = still pending) plus op-specific fields.
     pub fn cs_apply(&mut self, op: &Value) -> Result<Value> {
         let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
-        let idx = jn(op, "index").clamp(0, 255) as usize;
-        let done = |st: u8| json!({ "ok": st == 0, "status": st });
         Ok(match kind {
             // The static noun catalogue (names, families, fixed labels); no device needed
             "catalog" => catalog::catalog_json(),
+            "learnArm" => {
+                self.cs.learn = None;
+                // The device lock for the whole learn window (the 10 s the
+                // device listens plus the UI's margin), released by the result,
+                // a cancel, or a refused arm (macOS `csIrLearnArm`)
+                self.ir_learn_lock = None;
+                if let Some(t) = self.device_manager.transport() {
+                    match crate::link::client::lock::acquire(&t, "Learning an IR code", Duration::from_secs(15)) {
+                        Some(guard) => self.ir_learn_lock = Some(guard),
+                        None => return Ok(json!({ "ok": false, "locked": true })),
+                    }
+                }
+                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
+                let r = match self.cs_action(&vc::CS::IR_LEARN_ARM, 0) {
+                    Ok(VcStatus::Ok) => return Ok(json!({ "ok": true })),
+                    Ok(VcStatus::VcBusy) => Ok(json!({ "ok": false, "status": ST_BUSY })),
+                    Ok(_) => Ok(json!({ "ok": false, "status": ST_NO_IR })),
+                    Err(e) => Err(e),
+                };
+                self.ir_learn_lock = None;
+                return r;
+            }
+            "learnCancel" => {
+                let _ = self.cs_action(&vc::CS::IR_LEARN_CANCEL, 0);
+                self.ir_learn_lock = None;
+                json!({ "ok": true })
+            }
+            "learnRead" => {
+                let b = match self.cs_get(&vc::CS::IR_LEARN_STATUS, 0) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        // The UI gives up on the learn after this read
+                        self.ir_learn_lock = None;
+                        return Err(e);
+                    }
+                };
+                if b.len() < 8 {
+                    self.ir_learn_lock = None;
+                    return Ok(json!({ "ok": false }));
+                }
+                // A learn that is no longer armed has ended: its lock goes
+                if b[0] != IR_LEARN_ARMED {
+                    self.ir_learn_lock = None;
+                }
+                json!({ "ok": true, "state": b[0], "protocol": b[1], "code": u32_at(&b, 4) })
+            }
+            _ => self.cs_io(|io| io.apply(op))?,
+        })
+    }
+}
+
+impl CsIo<'_> {
+    /// One device operation (everything but the catalogue and the IR learn,
+    /// which `DspiCore::cs_apply` keeps for its lock): {ok, status, ...}.
+    pub(crate) fn apply(&mut self, op: &Value) -> Result<Value> {
+        let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+        let idx = jn(op, "index").clamp(0, 255) as usize;
+        let done = |st: u8| json!({ "ok": st == 0, "status": st });
+        Ok(match kind {
             "refresh" => {
                 self.cs_fetch_all()?;
                 json!({ "ok": true })
@@ -614,9 +736,8 @@ impl DspiCore {
                 let st = self.cs_set(&vc::CS::BINDING, idx as u16, &b.encode(), idx as u8)?;
                 self.cs_read_binding(idx);
                 self.cs_read_status();
-                if b.kind > 8 || self.cs.bindings[idx].kind > 8 {
-                    self.cs_read_aux();
-                }
+                // Always (macOS): a slot that stops being aux reads 0 there too
+                self.cs_read_aux();
                 if b.kind == 8 {
                     self.cs_read_display();
                 }
@@ -682,20 +803,28 @@ impl DspiCore {
             "displayConfig" => {
                 let d = DisplayConfig::from_json(op.get("config").unwrap_or(&Value::Null), &self.cs.display);
                 let st = self.cs_set(&vc::CS::DISPLAY_CONFIG, 0, &d.encode_for(self.cs.caps_version), 0x50)?;
-                self.cs_read_display();
+                // The config, the status and the panel's state, not every
+                // page (macOS `performDisplayCfgSet`)
+                self.cs_read_display_config();
+                self.cs_read_status();
+                self.cs_read_display_status();
                 done(st)
             }
             "displayPage" if idx < CS_MAX_PAGES => {
                 let p = op.get("page").unwrap_or(&Value::Null);
                 let data = [jn(p, "noun") as u8, jn(p, "target") as u8, jn(p, "index") as u8, jn(p, "flags") as u8];
                 let st = self.cs_set(&vc::CS::DISPLAY_PAGE, idx as u16, &data, 0x50 | idx as u8)?;
-                self.cs_read_display();
+                // That page and the status (macOS `performDisplayPageSet`)
+                if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_PAGE, idx as u16) {
+                    if b.len() >= 4 {
+                        self.cs.pages[idx].copy_from_slice(&b[..4]);
+                    }
+                }
+                self.cs_read_status();
                 done(st)
             }
             "displayStatus" => {
-                if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_STATUS, 0) {
-                    self.cs.display_status = b;
-                }
+                self.cs_read_display_status();
                 json!({ "ok": true })
             }
             "save" | "revert" => {
@@ -717,52 +846,6 @@ impl DspiCore {
                 }
                 done(st)
             }
-            "learnArm" => {
-                self.cs.learn = None;
-                // The device lock for the whole learn window (the 10 s the
-                // device listens plus the UI's margin), released by the result,
-                // a cancel, or a refused arm (macOS `csIrLearnArm`)
-                self.ir_learn_lock = None;
-                if let Some(t) = self.device_manager.transport() {
-                    match crate::link::client::lock::acquire(&t, "Learning an IR code", Duration::from_secs(15)) {
-                        Some(guard) => self.ir_learn_lock = Some(guard),
-                        None => return Ok(json!({ "ok": false, "locked": true })),
-                    }
-                }
-                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
-                let r = match self.cs_action(&vc::CS::IR_LEARN_ARM, 0) {
-                    Ok(VcStatus::Ok) => return Ok(json!({ "ok": true })),
-                    Ok(VcStatus::VcBusy) => Ok(json!({ "ok": false, "status": ST_BUSY })),
-                    Ok(_) => Ok(json!({ "ok": false, "status": ST_NO_IR })),
-                    Err(e) => Err(e),
-                };
-                self.ir_learn_lock = None;
-                return r;
-            }
-            "learnCancel" => {
-                let _ = self.cs_action(&vc::CS::IR_LEARN_CANCEL, 0);
-                self.ir_learn_lock = None;
-                json!({ "ok": true })
-            }
-            "learnRead" => {
-                let b = match self.cs_get(&vc::CS::IR_LEARN_STATUS, 0) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        // The UI gives up on the learn after this read
-                        self.ir_learn_lock = None;
-                        return Err(e);
-                    }
-                };
-                if b.len() < 8 {
-                    self.ir_learn_lock = None;
-                    return Ok(json!({ "ok": false }));
-                }
-                // A learn that is no longer armed has ended: its lock goes
-                if b[0] != IR_LEARN_ARMED {
-                    self.ir_learn_lock = None;
-                }
-                json!({ "ok": true, "state": b[0], "protocol": b[1], "code": u32_at(&b, 4) })
-            }
             "macroFire" => {
                 let st = match self.cs_action(&vc::CS::MACRO_FIRE, idx as u16)? {
                     VcStatus::Ok => 0,
@@ -779,13 +862,13 @@ impl DspiCore {
             }
             "auxState" if idx < 16 => {
                 let on = (jn(op, "on") != 0) as u8;
-                self.send(&vc::CS::AUX_STATE, idx as u16, &[on])?;
+                self.dev.send_ok(&vc::CS::AUX_STATE, idx as u16, &[on])?;
                 self.cs.aux_state[idx] = on;
                 json!({ "ok": true })
             }
             "auxLevel" if idx < 16 => {
                 let q8 = (op.get("percent").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) * 256.0).round() as u16;
-                self.send(&vc::CS::AUX_LEVEL, idx as u16, &q8.to_le_bytes())?;
+                self.dev.send_ok(&vc::CS::AUX_LEVEL, idx as u16, &q8.to_le_bytes())?;
                 self.cs.aux_level[idx] = q8.min(25600);
                 json!({ "ok": true })
             }
@@ -797,6 +880,9 @@ impl DspiCore {
         })
     }
 
+}
+
+impl DspiCore {
     /// GPIOs held by live bindings, as (pin, slot): a binding reserves its
     /// pins only while its active bit is set.
     pub fn cs_pin_uses(&self) -> Vec<(u8, u8)> {
@@ -819,6 +905,54 @@ impl DspiCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over a slow link each STATUS read takes a while: the wait still gets
+    /// its 25 polls (macOS `pollCsDeferred`), not a 600 ms clock that a link
+    /// with 40 ms reads exhausts in about 13 (review m21).
+    #[test]
+    fn a_deferred_set_gets_its_polls_on_a_slow_link() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let reads = Arc::new(AtomicU32::new(0));
+        let n = Arc::clone(&reads);
+        let t = crate::transport::mock::MockTransport::new(move |r| {
+            if r.id() == vc::CS::STATUS.id {
+                thread::sleep(Duration::from_millis(40));
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![if i < 19 { ST_PENDING } else { 0 }, 7, 0, 0])
+            } else {
+                Ok(vec![0; r.w_length as usize])
+            }
+        });
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t);
+        assert_eq!(c.cs_io(|io| Ok(io.cs_wait(7))).unwrap(), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 20);
+    }
+
+    /// Over a link that queues writes (Wi-Fi), a SET the device refuses
+    /// answers that refusal; it does not poll STATUS and take the previous
+    /// SET's result under the same tag for its own.
+    #[test]
+    fn a_refused_set_over_wifi_reports_the_refusal() {
+        use std::sync::atomic::Ordering;
+        let t = crate::transport::mock::MockTransport::new(move |r| {
+            if r.id() == vc::CS::IR_CMD.id && r.dir == crate::transport::Dir::Set {
+                Err(VcStatus::VcValue)
+            } else if r.id() == vc::CS::STATUS.id {
+                // The previous SET under tag 0x80: done, OK
+                Ok(vec![0, 0x80, 0, 0])
+            } else {
+                Ok(vec![0; r.w_length as usize])
+            }
+        });
+        t.queues.store(true, Ordering::SeqCst);
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        let r = c.cs_io(|io| io.cs_set(&vc::CS::IR_CMD, 0, &[0u8; 16], 0x80));
+        assert!(r.is_err(), "the refusal, not the earlier SET's OK: {r:?}");
+        assert!(!t.requests().iter().any(|q| q.id() == vc::CS::STATUS.id), "no STATUS poll after a refusal");
+    }
 
     #[test]
     fn removed_control_is_not_unsaved() {

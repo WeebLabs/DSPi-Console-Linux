@@ -234,7 +234,9 @@ pub struct CtrlIfaceStatus {
 pub struct UpmixStatus {
     /// True while the upmixer is processing audio.
     pub active: bool,
-    /// Why it is idle: 0 active, 1 disabled, 2 input not stereo, 3 rate above 48 kHz.
+    /// Why it is idle (firmware upmix.h): 0 active, 1 disabled, 2 no profile
+    /// serves this input count, 3 rate above 48 kHz, 4 source absent, 5 fading
+    /// out, 6 nothing routed.
     pub parked_reason: u8,
     /// Running L/R correlation, -1..1 (0 with a passive centre).
     pub correlation: f32,
@@ -245,9 +247,9 @@ pub struct UpmixStatus {
     pub rs_gain: f32,
     /// The profile running (wire V35+), -1 for none.
     pub active_profile: i8,
-    /// Bit g: generated channel g clipped since the last read.
+    /// Bit g: generated channel g passed 0 dBFS before its trim in the last second.
     pub gen_clip: u8,
-    /// Peak of each generated channel since the last read, 0..1.
+    /// Peak of each generated channel in the last packet, 0..1.
     pub gen_peak: [f32; 7],
 }
 

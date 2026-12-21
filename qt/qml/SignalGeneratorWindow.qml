@@ -107,8 +107,9 @@ AppWindow {
         signal edited(real v)
         width: parent ? parent.width : 0
         height: caption !== "" ? 44 : 28
-        Text { y: (26 - height) / 2; text: parent.label; font.pixelSize: 12; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+        Text { textFormat: Text.PlainText; y: (26 - height) / 2; text: parent.label; font.pixelSize: 12; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
         Text {
+            textFormat: Text.PlainText
             visible: parent.caption !== ""
             y: 26
             text: parent.caption
@@ -145,8 +146,8 @@ AppWindow {
             anchors.right: optSwitch.left
             anchors.rightMargin: 10
             spacing: 2
-            Text { text: opt.title; font.pixelSize: 12; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-            Text { width: parent.width; text: opt.caption; wrapMode: Text.WordWrap; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+            Text { textFormat: Text.PlainText; text: opt.title; font.pixelSize: 12; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+            Text { textFormat: Text.PlainText; width: parent.width; text: opt.caption; wrapMode: Text.WordWrap; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
         }
         ToggleSwitch {
             id: optSwitch
@@ -194,6 +195,7 @@ AppWindow {
                         }
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: win.stateNames[siggen.state] || "Idle"
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
@@ -212,7 +214,7 @@ AppWindow {
         spacing: 8
         width: 360
         Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "signal"; size: 32; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.35) }
-        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Signal generator not available"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
+        Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; text: "Signal generator not available"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
         Text {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
@@ -275,6 +277,7 @@ AppWindow {
                                     color: isMacOS ? (parent.parent.selected ? MacColors.accent : MacColors.secondaryLabel) : parent.parent.selected ? "#3a96ff" : Qt.rgba(1, 1, 1, 0.6)
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.horizontalCenter: parent.horizontalCenter
                                     text: modelData.tile
                                     font.pixelSize: 10
@@ -329,6 +332,7 @@ AppWindow {
                                 anchors.centerIn: parent
                                 spacing: 4
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: win.outputName(index)
                                     font.pixelSize: 11
                                     font.weight: parent.parent.on ? Font.DemiBold : Font.Normal
@@ -443,7 +447,7 @@ AppWindow {
                     Row {
                         visible: win.d.type === 11
                         spacing: 10
-                        Text { text: "Presets:"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: "Presets:"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                         LinkText { text: "SMPTE 60/7k"; onClicked: { siggen.setParam(0, 60); siggen.setParam(1, 7000); siggen.setParam(2, 4) } }
                         LinkText { text: "CCIF 19k/20k"; onClicked: { siggen.setParam(0, 19000); siggen.setParam(1, 20000); siggen.setParam(2, 1) } }
                     }
@@ -541,6 +545,7 @@ AppWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
                 font.pixelSize: 12
@@ -551,6 +556,7 @@ AppWindow {
                     : "Ready · " + win.typeName(win.d.type)
             }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
                 font.pixelSize: 11
@@ -611,7 +617,7 @@ AppWindow {
                     anchors.centerIn: parent
                     spacing: 6
                     Icon { name: siggen.running ? "stop" : "play"; size: 13; color: isMacOS ? (siggen.running || parent.parent.canStart ? "white" : MacColors.tertiaryLabel) : "white"; anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: siggen.running ? "Stop" : "Start"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? (siggen.running || parent.parent.canStart ? "white" : MacColors.tertiaryLabel) : "white"; anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: siggen.running ? "Stop" : "Start"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? (siggen.running || parent.parent.canStart ? "white" : MacColors.tertiaryLabel) : "white"; anchors.verticalCenter: parent.verticalCenter }
                 }
                 MouseArea {
                     id: mainMouse

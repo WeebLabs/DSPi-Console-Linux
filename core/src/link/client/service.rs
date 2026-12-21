@@ -8,7 +8,7 @@
 //! `EVENT_*`, called on a core thread.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,9 @@ pub struct ClientService {
     composite: Arc<Composite>,
     prefs: Mutex<ClientPrefs>,
     prefs_path: Option<PathBuf>,
-    events: Mutex<Option<EventSink>>,
+    /// Read-locked for each call, so clearing it waits for a call in
+    /// progress: the GUI frees what the sink points at right after.
+    events: RwLock<Option<EventSink>>,
 }
 
 struct Events(Weak<ClientService>);
@@ -188,7 +190,7 @@ impl ClientService {
             composite,
             prefs: Mutex::new(prefs.clone()),
             prefs_path,
-            events: Mutex::new(None),
+            events: RwLock::new(None),
         });
         let weak = Arc::downgrade(&svc);
         svc.composite.set_events(Some(Arc::new(Events(weak.clone()))));
@@ -253,13 +255,15 @@ impl ClientService {
         &self.composite
     }
 
+    /// Set or clear the sink. Clearing returns once no call to the old one
+    /// is in progress.
     pub fn set_event_sink(&self, sink: Option<EventSink>) {
-        *self.events.lock().unwrap() = sink;
+        *self.events.write().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     pub fn emit(&self, bits: u32) {
-        let sink = self.events.lock().unwrap().clone();
-        if let Some(s) = sink {
+        let sink = self.events.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = sink.as_ref() {
             s(bits);
         }
     }

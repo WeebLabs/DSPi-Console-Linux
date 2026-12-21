@@ -150,6 +150,7 @@ Popup {
             onAccepted: sheet.join()
             Keys.onEscapePressed: sheet.close()
             Text {
+                textFormat: Text.PlainText
                 visible: inp.text === ""
                 width: parent.width
                 anchors.verticalCenter: parent.verticalCenter
@@ -181,6 +182,7 @@ Popup {
                 Icon { anchors.centerIn: parent; name: "wifi"; size: 16; color: "white" }
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: wifi.strings.join_title || "Join a Wi-Fi Network"
                 font.pixelSize: 15
@@ -232,6 +234,7 @@ Popup {
                             border.color: Qt.rgba(1, 1, 1, 0.18)
                             Text {
                                 id: scanLabel
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: sheet.networks.length > 0 ? "Scan Again" : "Scan"
                                 font.pixelSize: 12
@@ -271,6 +274,7 @@ Popup {
                         readonly property bool chosen: modelData.ssid === ssidField.text
                         color: chosen ? (isMacOS ? MacColors.accent : "#0a7cff") : netMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
                         Text {
+                            textFormat: Text.PlainText
                             x: 6
                             width: parent.width - signalText.width - lockIcon.width - 28
                             anchors.verticalCenter: parent.verticalCenter
@@ -291,6 +295,7 @@ Popup {
                         }
                         Text {
                             id: signalText
+                            textFormat: Text.PlainText
                             anchors.right: parent.right
                             anchors.rightMargin: 6
                             anchors.verticalCenter: parent.verticalCenter
@@ -315,6 +320,7 @@ Popup {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     visible: sheet.networks.length === 0
                     x: 6
                     width: parent.width - 12
@@ -414,6 +420,7 @@ Popup {
             spacing: 6
             Spinner { anchors.verticalCenter: parent.verticalCenter; size: 13 }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: sheet.stageText(sheet.op.stage, ssidField.text)
                 font.pixelSize: 12
@@ -429,6 +436,7 @@ Popup {
             spacing: 5
             Icon { y: 1; name: "warning"; size: 12; color: isMacOS ? MacColors.red : "#ff453a" }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width - 17
                 wrapMode: Text.WordWrap
                 text: failRow.error.line || failRow.error.message || ""

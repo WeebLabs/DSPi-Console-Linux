@@ -31,6 +31,7 @@ Item {
         visible: row.message !== "" && !row.dirty
         Icon { name: "warning"; size: 14; color: "#ff9f0a"; anchors.verticalCenter: parent.verticalCenter }
         Text {
+            textFormat: Text.PlainText
             width: parent.width - 20
             elide: Text.ElideRight
             text: row.message
@@ -40,6 +41,7 @@ Item {
         }
     }
     Text {
+        textFormat: Text.PlainText
         visible: row.hint !== "" && row.dirty
         x: leadRow.width > 0 ? leadRow.x + leadRow.width + 12 : 14
         width: buttons.x - x - 12

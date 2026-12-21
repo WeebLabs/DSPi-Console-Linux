@@ -17,6 +17,12 @@
 //! - [`HubDevice::generation`] is the transport generation the device was
 //!   bound to; a re-open is a new generation, and the bound device reports
 //!   itself disconnected from then on.
+//! - The binder shares the board the local UI is on: the USB board, or the
+//!   Wi-Fi device this Console holds the control of (macOS `LinkHub`
+//!   `selectWiFiDevice` / `usbDetached` / `usbDeviceReady`, spec 9.1.2). A
+//!   USB board that fails over to Wi-Fi (or comes back) keeps its handle:
+//!   the link under the hub's slot changes. A board reached through another
+//!   hub is never shared.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -28,8 +34,9 @@ use super::hub::device::{
     BULK_HEADER_LEN, DEVICE_NAME_LEN, VENDOR_INTERFACE,
 };
 use super::frames::SessionId;
+use super::hub::registry::OfflineNote;
 use super::hub::{LinkHub, LocalAdmission};
-use super::messages::DeviceProtocol;
+use super::messages::{DeviceProtocol, LinkKind};
 use super::status::LinkStatus;
 use crate::transport::{self as tp, LinkTap, ProtocolState, Transport, VcStatus};
 
@@ -355,8 +362,71 @@ fn identity_from(
 // Binding the USB connection to the hub
 // ═══════════════════════════════════════════════════════════════════
 
-/// Follows the core's USB connection for a hub: probes each new connection
-/// (with backoff) and attaches it, lists a legacy board, detaches on loss.
+/// The Wi-Fi side, as the hub needs it.
+#[derive(Clone, Default)]
+pub enum WifiShare {
+    /// Not on a Wi-Fi device (or its link is offline or refused).
+    #[default]
+    Idle,
+    /// The core is on this Wi-Fi device and this Console holds its control.
+    Driving { transport: Arc<dyn Transport>, serial: String },
+    /// The open USB board left and its Wi-Fi path is being claimed.
+    FailingOver { serial: String },
+    /// Another controller took or holds the device: let go of it, saying so.
+    LetGo { serial: String, note: OfflineNote },
+}
+
+/// What the hub shares.
+pub enum ShareTarget {
+    None,
+    /// The USB board the core has open.
+    Usb { transport: Arc<dyn Transport>, serial_fallback: String },
+    /// The Wi-Fi device the core is on.
+    Wifi { transport: Arc<dyn Transport>, serial: String },
+    /// The USB board `serial` left and Wi-Fi is being tried: the slot stays,
+    /// empty, so its handle and its clients' state survive.
+    FailingOver { serial: String },
+}
+
+impl ShareTarget {
+    /// The Wi-Fi device while the core is on it (or failing over to it),
+    /// else the USB board (macOS: the hub drives the Wi-Fi path; the USB
+    /// board stays open, unattached).
+    pub fn of(usb: Option<(Arc<dyn Transport>, String)>, wifi: &WifiShare) -> ShareTarget {
+        match wifi {
+            WifiShare::Driving { transport, serial } => ShareTarget::Wifi { transport: Arc::clone(transport), serial: serial.clone() },
+            WifiShare::FailingOver { serial } => ShareTarget::FailingOver { serial: serial.clone() },
+            WifiShare::Idle | WifiShare::LetGo { .. } => match usb {
+                Some((transport, serial_fallback)) => ShareTarget::Usb { transport, serial_fallback },
+                None => ShareTarget::None,
+            },
+        }
+    }
+}
+
+/// What the binder has the hub on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bound {
+    Usb { generation: u64 },
+    /// A failover continues the USB generation, so the transport itself
+    /// tells two Wi-Fi connections apart.
+    Wifi { generation: u64, transport: usize },
+    FailingOver { serial: String },
+}
+
+impl Bound {
+    fn is_wifi_side(&self) -> bool {
+        matches!(self, Bound::Wifi { .. } | Bound::FailingOver { .. })
+    }
+}
+
+fn transport_key(t: &Arc<dyn Transport>) -> usize {
+    Arc::as_ptr(t) as *const u8 as usize
+}
+
+/// Follows the board the core is on for a hub: probes each new connection
+/// (with backoff) and attaches it, lists a legacy board, moves a board
+/// between USB and Wi-Fi in place, detaches on loss.
 pub struct UsbBinder {
     hub: Weak<LinkHub>,
     state: Arc<Mutex<BinderState>>,
@@ -366,7 +436,7 @@ pub struct UsbBinder {
 
 #[derive(Default)]
 struct BinderState {
-    generation: Option<u64>,
+    bound: Option<Bound>,
     device: Option<Arc<TransportHubDevice>>,
     /// The transport given the hub's tap, to take it back from.
     tapped: Option<Arc<dyn Transport>>,
@@ -377,6 +447,16 @@ impl BinderState {
         if let Some(t) = self.tapped.take() {
             t.set_link_tap(None);
         }
+    }
+
+    /// Bound to `key` now; the previous binding, or `Err` when unchanged.
+    fn rebind(&mut self, key: Bound) -> Result<Option<Bound>, ()> {
+        if self.bound.as_ref() == Some(&key) {
+            return Err(());
+        }
+        self.device = None;
+        self.untap();
+        Ok(self.bound.replace(key))
     }
 }
 
@@ -394,34 +474,105 @@ impl UsbBinder {
         }
     }
 
-    /// The core's connection changed: `Some` is the open transport (a switch
-    /// between boards is a new generation with no `None` between), `None`
-    /// that it closed. The same open twice is a no-op.
+    /// The core's USB connection changed: `Some` is the open transport (a
+    /// switch between boards is a new generation with no `None` between),
+    /// `None` that it closed. The same open twice is a no-op.
     pub fn connection_changed(&self, transport: Option<Arc<dyn Transport>>, serial_fallback: &str) {
+        let target = match transport {
+            Some(transport) => ShareTarget::Usb { transport, serial_fallback: serial_fallback.to_string() },
+            None => ShareTarget::None,
+        };
+        self.set_target(target);
+    }
+
+    /// The USB board and the Wi-Fi side as the core has them now.
+    pub fn share(&self, usb: Option<(Arc<dyn Transport>, String)>, wifi: &WifiShare) {
+        if let WifiShare::LetGo { serial, note } = wifi {
+            self.let_go(serial, note);
+        }
+        self.set_target(ShareTarget::of(usb, wifi));
+    }
+
+    /// Another controller took or holds the Wi-Fi device the hub has:
+    /// detach it, listed offline with why (macOS `dropWiFi`,
+    /// `detachDevice(offlineReason:)`).
+    fn let_go(&self, serial: &str, note: &OfflineNote) {
         let Some(hub) = self.hub.upgrade() else { return };
-        match transport {
-            Some(t) if t.is_connected() => {
-                let generation = t.generation();
-                {
-                    let mut st = self.state.lock().unwrap();
-                    if st.generation == Some(generation) {
-                        return;
-                    }
-                    st.generation = Some(generation);
-                    st.device = None;
-                    st.untap();
-                }
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.bound.as_ref().is_some_and(Bound::is_wifi_side) || !hub.attached_info().is_some_and(|i| i.serial.eq_ignore_ascii_case(serial)) {
+                return;
+            }
+            st.bound = None;
+            st.device = None;
+            st.untap();
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        hub.detach_device_because(Some(note.clone()));
+    }
+
+    pub fn set_target(&self, target: ShareTarget) {
+        let Some(hub) = self.hub.upgrade() else { return };
+        match target {
+            ShareTarget::Usb { transport, serial_fallback } if transport.is_connected() => {
+                let Ok(previous) = self.state.lock().unwrap().rebind(Bound::Usb { generation: transport.generation() }) else { return };
                 let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                hub.detach_device();
+                // A board held over Wi-Fi stays attached until the probe
+                // decides: the same board moves back to USB in place (macOS
+                // usbConnectionChanged / usbDeviceReady).
+                if !previous.as_ref().is_some_and(Bound::is_wifi_side) {
+                    hub.detach_device();
+                }
                 hub.unlist_legacy();
-                self.probe(t, serial_fallback.to_string(), epoch);
+                self.probe(transport, serial_fallback, epoch, LinkKind::Usb);
+            }
+            ShareTarget::Wifi { transport, serial } if transport.is_connected() => {
+                let key = Bound::Wifi { generation: transport.generation(), transport: transport_key(&transport) };
+                let Ok(previous) = self.state.lock().unwrap().rebind(key) else { return };
+                let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                hub.unlist_legacy();
+                let attached = hub.attached_info().filter(|i| i.serial.eq_ignore_ascii_case(&serial));
+                match attached {
+                    // The board the hub had (a failover, or a reconnect at a
+                    // new address): keep what was read, change the link
+                    // (macOS usbDetached).
+                    Some(mut info) if previous.as_ref().is_some_and(Bound::is_wifi_side) => {
+                        info.link = LinkKind::Wifi;
+                        let device = TransportHubDevice::new(Arc::clone(&transport), info.clone());
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            if self.epoch.load(Ordering::SeqCst) != epoch {
+                                return;
+                            }
+                            st.device = Some(Arc::clone(&device));
+                        }
+                        hub.switch_link(Some(device), info);
+                        self.tap(&hub, &transport, epoch);
+                    }
+                    // A pick: detach whatever is attached, as in any switch.
+                    _ => {
+                        hub.detach_device();
+                        self.probe(transport, serial, epoch, LinkKind::Wifi);
+                    }
+                }
+            }
+            ShareTarget::FailingOver { serial } => {
+                let Ok(_) = self.state.lock().unwrap().rebind(Bound::FailingOver { serial: serial.clone() }) else { return };
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                hub.unlist_legacy();
+                match hub.attached_info().filter(|i| i.serial.eq_ignore_ascii_case(&serial)) {
+                    Some(info) => {
+                        hub.switch_link(None, info);
+                    }
+                    None => hub.detach_device(),
+                }
             }
             _ => {
                 let had = {
                     let mut st = self.state.lock().unwrap();
                     st.device = None;
                     st.untap();
-                    st.generation.take().is_some()
+                    st.bound.take().is_some()
                 };
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 if had {
@@ -443,12 +594,18 @@ impl UsbBinder {
         }
     }
 
-    /// The attached USB device, if any.
+    /// The attached device, if any.
     pub fn device(&self) -> Option<Arc<TransportHubDevice>> {
         self.state.lock().unwrap().device.clone()
     }
 
-    fn probe(&self, transport: Arc<dyn Transport>, fallback: String, epoch: u64) {
+    /// From here the board's notifications reach the hub with their origin,
+    /// and the hub checks the local UI's commands.
+    fn tap(&self, hub: &Arc<LinkHub>, transport: &Arc<dyn Transport>, epoch: u64) {
+        tap_transport(&self.state, &self.epoch, Arc::downgrade(hub), transport, epoch);
+    }
+
+    fn probe(&self, transport: Arc<dyn Transport>, fallback: String, epoch: u64, link: LinkKind) {
         let hub = self.hub.clone();
         let state = Arc::clone(&self.state);
         let current = Arc::clone(&self.epoch);
@@ -464,25 +621,26 @@ impl UsbBinder {
                 }
                 let Some(h) = hub.upgrade() else { return };
                 match read_identity(transport.as_ref(), &fallback) {
-                    Identity::Paged(info) => {
-                        let device = TransportHubDevice::new(Arc::clone(&transport), info);
+                    Identity::Paged(mut info) => {
+                        info.link = link;
+                        let device = TransportHubDevice::new(Arc::clone(&transport), info.clone());
                         let mut st = state.lock().unwrap();
                         if !live() {
                             return;
                         }
                         st.device = Some(Arc::clone(&device));
                         drop(st);
-                        h.attach_device(device);
-                        // From here the board's notifications reach the hub
-                        // with their origin, and the hub checks the local
-                        // UI's commands.
-                        if transport.attributes_writes() {
-                            let mut st = state.lock().unwrap();
-                            if live() {
-                                transport.set_link_tap(Some(Arc::new(HubTap { hub: hub.clone() })));
-                                st.tapped = Some(Arc::clone(&transport));
-                            }
+                        // The board the hub has on the other link (or none
+                        // under it, mid-failover) moves here in place.
+                        let in_place = h
+                            .attached_info()
+                            .is_some_and(|a| a.serial.eq_ignore_ascii_case(&info.serial) && (a.link != info.link || h.attached_link_is_empty()));
+                        if in_place {
+                            h.switch_link(Some(device), info);
+                        } else {
+                            h.attach_device(device);
                         }
+                        tap_transport(&state, &current, hub.clone(), &transport, epoch);
                         return;
                     }
                     Identity::Legacy(info) => {
@@ -495,11 +653,22 @@ impl UsbBinder {
                     Identity::NotReady => continue,
                 }
             }
-            log::info!("link hub: the USB board never answered its identity probe");
+            log::info!("link hub: the board never answered its identity probe");
         });
         if let Err(e) = spawned {
-            log::warn!("link hub: could not start the USB probe: {e}");
+            log::warn!("link hub: could not start the identity probe: {e}");
         }
+    }
+}
+
+fn tap_transport(state: &Mutex<BinderState>, current: &AtomicU64, hub: Weak<LinkHub>, transport: &Arc<dyn Transport>, epoch: u64) {
+    if !transport.attributes_writes() {
+        return;
+    }
+    let mut st = state.lock().unwrap();
+    if current.load(Ordering::SeqCst) == epoch && transport.is_connected() {
+        transport.set_link_tap(Some(Arc::new(HubTap { hub })));
+        st.tapped = Some(Arc::clone(transport));
     }
 }
 
@@ -786,6 +955,138 @@ mod tests {
         binder.connection_changed(None, "");
         assert!(!h.is_device_attached());
         assert!(h.shared_devices().is_empty());
+        h.shutdown();
+    }
+
+    /// M11 (spec 9.1.2, macOS `LinkHub.usbDetached` / `switchLink`): the
+    /// shared USB board fails over to Wi-Fi and comes back, keeping its
+    /// handle; clients see `device.changed` with the link and RESYNC 1, never
+    /// a removal; a client's write over Wi-Fi comes back with its origin.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn a_failover_moves_the_shared_board_to_wifi_and_back_in_place() {
+        use crate::link::frames::{resync_reason, ResyncFrame};
+        use crate::link::hub::registry::RegistryEvent;
+        use crate::link::hub::relay::RelayItem;
+        use crate::link::messages::{DeviceState, OfflineReason};
+        use crate::wifi::fake::{FakeDevice, Model};
+        use crate::wifi::transport::{ConnectOptions, WifiTransport};
+        const SN: &str = "E46058388B1A2E2C";
+        const TOKEN: [u8; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+
+        let h = hub();
+        let events: Arc<Mutex<Vec<RegistryEvent>>> = Arc::default();
+        let e = Arc::clone(&events);
+        let client = h.open_session(
+            Role::Control,
+            None,
+            None,
+            SessionCallbacks { device_event: Some(Arc::new(move |ev: &RegistryEvent| e.lock().unwrap().push(ev.clone()))), ..Default::default() },
+        );
+        let drain = |s: &crate::link::hub::HubSession| std::iter::from_fn(|| s.next_notify()).collect::<Vec<_>>();
+        let binder = UsbBinder::with_delays(&h, vec![Duration::ZERO; 3]);
+        let usb = Switchable::new(MockTransport::new(identity_answers));
+        binder.share(Some((usb.clone() as Arc<dyn Transport>, "fallback".into())), &WifiShare::Idle);
+        assert!(wait_until(|| h.is_device_attached()));
+        let handle = h.attached_handle().unwrap();
+        assert_eq!(h.attached_info().unwrap().link, LinkKind::Usb);
+
+        // Unplugged with a Wi-Fi path: the slot stays, empty, while Wi-Fi is tried.
+        usb.connected.store(false, Ordering::SeqCst);
+        events.lock().unwrap().clear();
+        drain(&client);
+        binder.share(None, &WifiShare::FailingOver { serial: SN.into() });
+        assert_eq!(h.attached_handle(), Some(handle));
+        assert!(h.attached_link_is_empty());
+        assert_eq!(h.shared_devices().len(), 1, "still listed, not removed");
+
+        // Reached over Wi-Fi: the same handle, link "wifi", RESYNC 1.
+        let dev = FakeDevice::start(Model::new(SN), Some(TOKEN));
+        let mut o = ConnectOptions::new(&dev.host(), dev.port());
+        o.serial = Some(SN.into());
+        o.token = TOKEN.to_vec();
+        o.identity = Some(crate::wifi::engine::Identity { client_id: [5; 8], name: "Linux PC".into() });
+        let wifi = WifiTransport::connect(o).unwrap();
+        binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert_eq!(h.attached_handle(), Some(handle));
+        assert!(!h.attached_link_is_empty());
+        assert_eq!(h.attached_info().unwrap().link, LinkKind::Wifi);
+        assert_eq!(h.attached_info().unwrap().board_name.as_deref(), Some("Living Room"), "what USB read is kept");
+        let ev = events.lock().unwrap().clone();
+        assert!(ev.iter().all(|e| matches!(e, RegistryEvent::Changed(_))), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, RegistryEvent::Changed(d) if d.handle == handle && d.to_device_info().link == Some(LinkKind::Wifi))));
+        assert!(drain(&client).contains(&RelayItem::Resync(ResyncFrame { handle, reason: resync_reason::DEVICE_REATTACHED })));
+        // The same again changes nothing.
+        binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert_eq!(h.attached_info().unwrap().link, LinkKind::Wifi);
+
+        // A client's write goes over Wi-Fi; its notification names the client.
+        let volume = CmdRequest::for_command(1, handle, 0x0560, Direction::Set, 0, 4, vec![0, 0, 0xA0, 0xC1]);
+        assert_eq!(h.run(volume, client.id(), Duration::from_secs(5)).status, LinkStatus::OK);
+        assert!(dev.received().iter().any(|r| r.command_id() == 0x0560), "sent over Wi-Fi");
+        dev.push_notification(vec![2, 2, 0, 1, 0x60, 0, 4, 0, tp::PARAM_SRC_UDP, 0, 0, 0, 0, 0, 0xA0, 0xC1]);
+        assert!(wait_until(|| client.pending_notifies() > 0));
+        let origins: Vec<u16> = drain(&client)
+            .into_iter()
+            .filter_map(|i| match i {
+                RelayItem::Notify(n) => Some(n.origin),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(origins, vec![client.id()]);
+
+        // Back on USB: the same board moves back in place.
+        events.lock().unwrap().clear();
+        let usb2 = Switchable::new(MockTransport::new(identity_answers));
+        usb2.generation.store(8, Ordering::SeqCst);
+        binder.share(Some((usb2.clone() as Arc<dyn Transport>, "fallback".into())), &WifiShare::Idle);
+        assert!(wait_until(|| h.attached_info().is_some_and(|i| i.link == LinkKind::Usb)));
+        assert_eq!(h.attached_handle(), Some(handle));
+        assert!(events.lock().unwrap().iter().all(|e| matches!(e, RegistryEvent::Changed(_))));
+
+        // On Wi-Fi again, then taken by another controller: offline, saying who.
+        binder.share(None, &WifiShare::FailingOver { serial: SN.into() });
+        binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert_eq!(h.attached_info().unwrap().link, LinkKind::Wifi);
+        let note = OfflineNote { reason: OfflineReason::Taken, holder: Some("Studio Mac".into()) };
+        binder.share(None, &WifiShare::LetGo { serial: SN.into(), note });
+        assert!(!h.is_device_attached());
+        let d = h.registry.device_by_serial(SN).unwrap();
+        assert_eq!(d.state, DeviceState::Offline);
+        let v = serde_json::to_value(d.to_device_info()).unwrap();
+        assert_eq!((v["offline_reason"].as_str(), v["holder"]["name"].as_str()), (Some("taken"), Some("Studio Mac")));
+        wifi.close();
+        h.shutdown();
+    }
+
+    /// M11: picking a Wi-Fi device while a USB board is shared detaches the
+    /// USB board and attaches the Wi-Fi one by its own identity (macOS
+    /// `connectPicked`).
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn a_picked_wifi_device_is_shared_by_its_own_identity() {
+        use crate::wifi::fake::{FakeDevice, Model};
+        use crate::wifi::transport::{ConnectOptions, WifiTransport};
+        const SN: &str = "AAAA000000000002";
+        let h = hub();
+        let binder = UsbBinder::with_delays(&h, vec![Duration::ZERO; 3]);
+        let usb = Switchable::new(MockTransport::new(identity_answers));
+        binder.share(Some((usb.clone() as Arc<dyn Transport>, "fallback".into())), &WifiShare::Idle);
+        assert!(wait_until(|| h.is_device_attached()));
+        let dev = FakeDevice::start(Model::new(SN), None);
+        let mut o = ConnectOptions::new(&dev.host(), dev.port());
+        o.serial = Some(SN.into());
+        let wifi = WifiTransport::connect(o).unwrap();
+        binder.share(Some((usb.clone() as Arc<dyn Transport>, "fallback".into())), &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert!(wait_until(|| h.attached_info().is_some_and(|i| i.serial == SN)));
+        let info = h.attached_info().unwrap();
+        assert_eq!(info.link, LinkKind::Wifi);
+        assert_eq!(info.firmware.as_deref(), Some("1.1.7"));
+        assert_eq!(h.shared_devices().len(), 1, "the USB board is open but not shared");
+        // Wi-Fi let go with nothing said: back to the USB board.
+        binder.share(Some((usb.clone() as Arc<dyn Transport>, "fallback".into())), &WifiShare::Idle);
+        assert!(wait_until(|| h.attached_info().is_some_and(|i| i.serial == "E46058388B1A2E2C")));
+        wifi.close();
         h.shutdown();
     }
 

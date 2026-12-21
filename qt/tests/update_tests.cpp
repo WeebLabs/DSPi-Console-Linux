@@ -16,6 +16,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -188,6 +189,12 @@ static const QByteArray testImageSig = "5kQLkLmZxhbw166uB18Mv6SpkmtgqEFdGPnh+8WF
 static const QByteArray testImageSha256 = "4d99c0e87f81d6cc2897a2c4cb561f4aeed56a075fc374dce8826e18af2c029b";
 static const QByteArray testPatternSig = "WrbeF/BzP22fjM0R+qy++Zhpepj1nh8ZNIAk6HUQrha8uVs/tSF3aFjDUYpYPJVgzqSAYGE9rqv3wPM7uiGsBg==";
 
+// Another throwaway key, and the release statement it signed for
+// fakeAppImage() as v1.1.7-beta3 (AppUpdater::signedStatement; made with
+// openssl pkeyutl -sign -rawin, as packaging/linux/update-signing.sh does)
+static const QByteArray updateKey = QByteArray::fromBase64("xZjVa/miD6wCSz85Yui0x7bnOZxThWISs99mLW2aBRI=");
+static const QByteArray updateSig = "kZjjFCZSnLINJbGgPZWnEIA1MagJe21DtR6SfimHn7O63fR2uizy8QlVuLefuhJxkSIYbEViKqfnSyzEh316AQ==";
+
 static QByteArray fakeAppImage()
 {
     QByteArray b("\x7f" "ELF\x02\x01\x01\x00" "AI\x02", 11);
@@ -247,6 +254,17 @@ static void signatureTests()
         }
         CHECK(!Ed25519Verifier::verify(hex("72"), sig, rfc2Key));
     });
+    run("the release statement binds the version and the file", [] {
+        const QByteArray digest = QByteArray::fromHex(testImageSha256);
+        CHECK_EQ(QString(AppUpdater::signedStatement("v1.1.7-beta3", digest)),
+                 QString("DSPi Console for Linux update\nversion: 1.1.7-beta3\nsha256: ") + testImageSha256 + "\n");
+        CHECK(AppUpdater::signedStatement("1.1.7-Beta3", digest) == AppUpdater::signedStatement("v1.1.7-beta3", digest));
+        CHECK(Ed25519Verifier::verify(AppUpdater::signedStatement("v1.1.7-beta3", digest), QByteArray::fromBase64(updateSig), updateKey));
+        CHECK(!Ed25519Verifier::verify(AppUpdater::signedStatement("v1.1.8", digest), QByteArray::fromBase64(updateSig), updateKey));
+        QByteArray other = digest;
+        other[0] = char(other[0] ^ 1);
+        CHECK(!Ed25519Verifier::verify(AppUpdater::signedStatement("v1.1.7-beta3", other), QByteArray::fromBase64(updateSig), updateKey));
+    });
     run("the compiled-in release key is an Ed25519 public key", [] {
         const QByteArray key = AppUpdater::releaseKey();
         CHECK_EQ(key.size(), Ed25519Verifier::PublicKeySize);
@@ -285,6 +303,23 @@ static void relaunchTests()
         CHECK_EQ(out.value("QT_QPA_PLATFORMTHEME"), QString("xdgdesktopportal"));
         CHECK_EQ(out.value("HOME"), QString("/home/u"));
         CHECK(!out.contains("ODD"));
+    });
+}
+
+static void relaunchArgumentTests()
+{
+    run("the relaunch keeps this instance's options", [] {
+        const QStringList args = AppUpdater::relaunchArguments(4242, "/home/u/My Apps/DSPi.AppImage",
+                                                               { "--profile", "peer one", "--no-usb", "--link-port", "8790" });
+        // Run the helper with an exited pid and `echo` standing in for the app
+        QStringList probe = args;
+        probe[3] = "999999999";
+        probe[4] = "/bin/echo";
+        QProcess sh;
+        sh.start("/bin/sh", probe);
+        CHECK(sh.waitForFinished(5000));
+        CHECK_EQ(QString::fromUtf8(sh.readAllStandardOutput()).trimmed(), QString("--profile peer one --no-usb --link-port 8790"));
+        CHECK_EQ(args.mid(3, 2), QStringList({ "4242", "/home/u/My Apps/DSPi.AppImage" }));
     });
 }
 
@@ -372,10 +407,10 @@ static void installTests()
     run("an AppImage with a good signature and checksum is installed in place", [&] {
         Feed feed;
         prepare(feed);
-        feed.write(image + ".sig", testImageSig + "\n");
+        feed.write(image + ".sig", updateSig + "\n");
         feed.publish(tag, {{image, "sha256:" + QString(testImageSha256)}, {image + ".sig", ""}});
         AppUpdater u;
-        u.setPublicKey(testKey);
+        u.setPublicKey(updateKey);
         CHECK_EQ(u.installKind(), QString("appimage"));
         CHECK(u.canReplace());
         bool offered = false;
@@ -395,7 +430,7 @@ static void installTests()
         feed.write(image + ".sig", testPatternSig);
         feed.publish(tag, {{image, ""}, {image + ".sig", ""}});
         AppUpdater u;
-        u.setPublicKey(testKey);
+        u.setPublicKey(updateKey);
         CHECK_EQ(checkAndInstall(u), QString("failed"));
         CHECK(u.failure().contains("signature"));
         CHECK(readFile(feed.appImage) == oldImage);
@@ -404,19 +439,72 @@ static void installTests()
     run("a file signed with another key is refused", [&] {
         Feed feed;
         prepare(feed);
-        feed.write(image + ".sig", testImageSig);
+        feed.write(image + ".sig", updateSig);
         feed.publish(tag, {{image, ""}, {image + ".sig", ""}});
         AppUpdater u;   // the compiled-in release key, not the test key
         CHECK_EQ(checkAndInstall(u), QString("failed"));
         CHECK(readFile(feed.appImage) == oldImage);
     });
+    run("a genuine AppImage published as another version is refused", [&] {
+        // Someone who can publish releases but has no key re-tags an older
+        // signed AppImage as v1.1.8: its statement names 1.1.7-beta3
+        Feed feed;
+        prepare(feed);
+        const QString newer = "DSPi-Console-v1.1.8-x86_64.AppImage";
+        feed.write(newer, fakeAppImage());
+        feed.write(newer + ".sig", updateSig);
+        feed.publish("v1.1.8", {{newer, ""}, {newer + ".sig", ""}});
+        AppUpdater u;
+        u.setPublicKey(updateKey);
+        bool offered = false;
+        CHECK_EQ(checkAndInstall(u, &offered), QString("failed"));
+        CHECK(offered);
+        CHECK(u.failure().contains("signature"));
+        CHECK(readFile(feed.appImage) == oldImage);
+    });
+    run("an installed update is not offered again and Install does not run twice", [&] {
+        Feed feed;
+        prepare(feed);
+        feed.write(image + ".sig", updateSig);
+        feed.publish(tag, {{image, ""}, {image + ".sig", ""}});
+        AppUpdater u;
+        u.setPublicKey(updateKey);
+        CHECK_EQ(checkAndInstall(u), QString("ready"));
+        // Waiting for the relaunch counts as installing (macOS
+        // .waitingForQuit): the automatic checks and the offer stand down
+        CHECK(u.installing());
+        bool found = false, started = false;
+        QObject::connect(&u, &AppUpdater::updateFound, [&] { found = true; });
+        QObject::connect(&u, &AppUpdater::installStarted, [&] { started = true; });
+        u.checkInteractively();
+        CHECK(started);
+        CHECK(!found);
+        u.install(false);
+        CHECK_EQ(u.installState(), QString("ready"));
+    });
+    run("with a local feed only https and local files are fetched", [&] {
+        Feed feed;
+        prepare(feed);
+        QJsonArray files;
+        files.append(QJsonObject{{"name", image}, {"browser_download_url", "ftp://example.invalid/" + image}});
+        files.append(QJsonObject{{"name", image + ".sig"}, {"browser_download_url", "http://example.invalid/" + image + ".sig"}});
+        QJsonArray list;
+        list.append(QJsonObject{{"tag_name", tag}, {"html_url", "https://github.com/WeebLabs/DSPi-Console-Linux/releases/tag/" + tag},
+                                {"draft", false}, {"assets", files}});
+        feed.write("releases.json", QJsonDocument(list).toJson());
+        QSettings().setValue("softwareUpdate/feedURLOverride", QUrl::fromLocalFile(feed.path("releases.json")).toString());
+        AppUpdater u;
+        u.setPublicKey(updateKey);
+        CHECK_EQ(checkAndInstall(u), QString("failed"));
+        CHECK(u.failure().contains("secure"));
+    });
     run("a checksum mismatch is refused", [&] {
         Feed feed;
         prepare(feed);
-        feed.write(image + ".sig", testImageSig);
+        feed.write(image + ".sig", updateSig);
         feed.publish(tag, {{image, "sha256:" + QString(64, '0')}, {image + ".sig", ""}});
         AppUpdater u;
-        u.setPublicKey(testKey);
+        u.setPublicKey(updateKey);
         CHECK_EQ(checkAndInstall(u), QString("failed"));
         CHECK(u.failure().contains("checksum"));
         CHECK(readFile(feed.appImage) == oldImage);
@@ -426,7 +514,7 @@ static void installTests()
         prepare(feed);
         feed.publish(tag, {{image, ""}});
         AppUpdater u;
-        u.setPublicKey(testKey);
+        u.setPublicKey(updateKey);
         bool offered = false;
         CHECK_EQ(checkAndInstall(u, &offered), QString("failed"));
         CHECK(offered);
@@ -436,11 +524,11 @@ static void installTests()
     run("an AppImage in a folder it can't write to is not replaced", [&] {
         Feed feed;
         prepare(feed);
-        feed.write(image + ".sig", testImageSig);
+        feed.write(image + ".sig", updateSig);
         feed.publish(tag, {{image, ""}, {image + ".sig", ""}});
         QFile::setPermissions(feed.dir.path(), QFile::ReadOwner | QFile::ExeOwner);
         AppUpdater u;
-        u.setPublicKey(testKey);
+        u.setPublicKey(updateKey);
         CHECK(!u.canReplace());
         CHECK_EQ(checkAndInstall(u), QString("failed"));
         QFile::setPermissions(feed.dir.path(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -490,6 +578,7 @@ int main(int argc, char **argv)
     feedTests();
     signatureTests();
     relaunchTests();
+    relaunchArgumentTests();
     installTests();
 
     std::printf("%d checks, %d failed\n", g_checks, g_failures);

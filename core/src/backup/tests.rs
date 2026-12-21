@@ -127,6 +127,13 @@ fn unknown_properties_are_ignored() {
     assert!(back.control_surfaces.is_some());
 }
 
+/// A leading UTF-8 byte-order mark is skipped (Windows strips it).
+#[test]
+fn a_byte_order_mark_is_skipped() {
+    let back = deserialize("\u{feff}{ \"schemaVersion\": 1, \"deviceSettings\": { \"deviceName\": \"Den\" } }").unwrap();
+    assert_eq!(back.device_settings.as_ref().unwrap().device_name.as_deref(), Some("Den"));
+}
+
 #[test]
 fn missing_sections_stay_null() {
     let back = deserialize(r#"{ "schemaVersion": 1, "deviceSettings": { "deviceName": "Den" } }"#).unwrap();

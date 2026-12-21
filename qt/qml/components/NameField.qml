@@ -73,6 +73,7 @@ Row {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: input.text === ""
                 anchors.verticalCenter: parent.verticalCenter
                 text: nameField.placeholder

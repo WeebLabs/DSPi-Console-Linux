@@ -251,9 +251,24 @@ ApplicationWindow {
         selection = "overview"
         selectedChannel = -1
         selectedOutput = -1
-        if (dashboardVisibility !== null) {
+        if (dashboardVisibility === "defaults") {
+            bridge.applyDefaultVisibility()
+            dashboardVisibility = null
+        } else if (dashboardVisibility !== null) {
             for (var c = 0; c < 17; c++) bridge.setChannelVisible(c, dashboardVisibility[c])
             dashboardVisibility = null
+        }
+    }
+
+    // Decoding started or stopped on the S/PDIF input (two inputs become six
+    // or back): the dashboard shows the new defaults, and a channel page
+    // returns to them rather than to its stale snapshot (macOS
+    // resetDefaultVisibility / restoreOverviewVisibility)
+    Connections {
+        target: bridge
+        function onDefaultVisibilityReset() {
+            if (root.selection === "overview") bridge.applyDefaultVisibility()
+            else root.dashboardVisibility = "defaults"
         }
     }
 
@@ -416,6 +431,7 @@ ApplicationWindow {
 
                     Text {
                         id: compatText
+                        textFormat: Text.PlainText
                         anchors.fill: parent
                         anchors.margins: 10
                         wrapMode: Text.WordWrap
@@ -449,6 +465,7 @@ ApplicationWindow {
                     }
                     Text {
                         id: versionText
+                        textFormat: Text.PlainText
                         anchors.left: versionIcon.right
                         anchors.leftMargin: 9
                         anchors.right: versionButtons.left
@@ -476,7 +493,7 @@ ApplicationWindow {
                                 radius: 7
                                 color: isMacOS ? (bannerMouse.pressed ? MacColors.opacity(MacColors.control, 1.6) : MacColors.control) : bannerMouse.pressed ? Qt.rgba(1, 1, 1, 0.13) : bannerMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
                                 border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                                Text { id: label; anchors.centerIn: parent; text: modelData; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white" }
+                                Text { textFormat: Text.PlainText; id: label; anchors.centerIn: parent; text: modelData; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white" }
                                 MouseArea {
                                     id: bannerMouse
                                     anchors.fill: parent
@@ -675,6 +692,7 @@ ApplicationWindow {
                     color: wifiLine.tint
                 }
                 Text {
+                    textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
                     readonly property real room: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24
                                                            - (takeButton.visible ? takeButton.width + 8 : 0) - 17)
@@ -750,6 +768,7 @@ ApplicationWindow {
             }
             Text {
                 id: noticeLabel
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 readonly property bool twoLines: bridge.noticeLines > 1
                 width: Math.min(implicitWidth, twoLines ? 300 : notice.maxWidth - 17)

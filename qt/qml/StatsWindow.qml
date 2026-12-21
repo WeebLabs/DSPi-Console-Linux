@@ -95,8 +95,9 @@ AppWindow {
         ToolTip.delay: 600
         ToolTip.text: infoRow.tip
         // macOS: the starvation section's per-output and timer rows have secondary titles
-        Text { anchors.verticalCenter: parent.verticalCenter; text: parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? (/^(Out \d|Time )/.test(parent.title) ? MacColors.secondaryLabel : MacColors.label) : Qt.rgba(1, 1, 1, 0.75) }
+        Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? (/^(Out \d|Time )/.test(parent.title) ? MacColors.secondaryLabel : MacColors.label) : Qt.rgba(1, 1, 1, 0.75) }
         Text {
+            textFormat: Text.PlainText
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             text: parent.value
@@ -112,13 +113,13 @@ AppWindow {
         property color dot: win.grey
         width: parent ? parent.width : 0
         height: 22
-        Text { anchors.verticalCenter: parent.verticalCenter; text: parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.75) }
+        Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.75) }
         Row {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: 6
             Rectangle { width: 6; height: 6; radius: 3; color: parent.parent.dot; anchors.verticalCenter: parent.verticalCenter }
-            Text { text: parent.parent.text; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6) }
+            Text { textFormat: Text.PlainText; text: parent.parent.text; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6) }
         }
     }
     // Over / underrun counters: orange overruns, red underruns when non-zero
@@ -133,8 +134,8 @@ AppWindow {
         Column {
             id: counterTitle
             anchors.verticalCenter: parent.verticalCenter
-            Text { text: parent.parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
-            Text { text: parent.parent.subtitle; font.pixelSize: 10; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+            Text { textFormat: Text.PlainText; text: parent.parent.title; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
+            Text { textFormat: Text.PlainText; text: parent.parent.subtitle; font.pixelSize: 10; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
         }
         Row {
             anchors.right: parent.right
@@ -142,24 +143,26 @@ AppWindow {
             spacing: 14
             Column {
                 Text {
+                    textFormat: Text.PlainText
                     anchors.right: parent.right
                     text: win.num(parent.parent.parent.over)
                     font.pixelSize: 14
                     font.weight: Font.Bold
                     color: isMacOS ? ((parent.parent.parent.over || 0) > 0 ? win.orange : MacColors.label) : (parent.parent.parent.over || 0) > 0 ? win.orange : Qt.rgba(1, 1, 1, 0.9)
                 }
-                Text { anchors.right: parent.right; text: "over"; font.pixelSize: 9; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                Text { textFormat: Text.PlainText; anchors.right: parent.right; text: "over"; font.pixelSize: 9; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
             }
             Column {
                 visible: parent.parent.hasUnder
                 Text {
+                    textFormat: Text.PlainText
                     anchors.right: parent.right
                     text: win.num(parent.parent.parent.under)
                     font.pixelSize: 14
                     font.weight: Font.Bold
                     color: isMacOS ? ((parent.parent.parent.under || 0) > 0 ? win.red : MacColors.label) : (parent.parent.parent.under || 0) > 0 ? win.red : Qt.rgba(1, 1, 1, 0.9)
                 }
-                Text { anchors.right: parent.right; text: "under"; font.pixelSize: 9; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                Text { textFormat: Text.PlainText; anchors.right: parent.right; text: "under"; font.pixelSize: 9; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
             }
         }
     }
@@ -189,8 +192,9 @@ AppWindow {
                 border.width: 1.5
                 border.color: br.tint
             }
-            Text { anchors.verticalCenter: parent.verticalCenter; text: br.title; font.pixelSize: 10; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
+            Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: br.title; font.pixelSize: 10; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: br.levels.min !== undefined && br.levels.max >= br.levels.min ? br.levels.min + "–" + br.levels.max + "%" : ""
                 font.pixelSize: 9
@@ -202,6 +206,7 @@ AppWindow {
             }
         }
         Text {
+            textFormat: Text.PlainText
             anchors.right: parent.right
             anchors.rightMargin: 8
             y: 2
@@ -350,7 +355,7 @@ AppWindow {
                     Item {
                         width: parent.width
                         height: 26
-                        Text { anchors.verticalCenter: parent.verticalCenter; text: "Total"; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.75) }
+                        Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: "Total"; font.pixelSize: 11; font.weight: Font.Medium; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.75) }
                         Row {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
@@ -362,9 +367,10 @@ AppWindow {
                                 radius: 3
                                 color: isMacOS ? MacColors.opacity(MacColors.red, 0.15) : Qt.rgba(1, 0.27, 0.23, 0.15)
                                 anchors.verticalCenter: parent.verticalCenter
-                                Text { id: deltaText; anchors.centerIn: parent; text: "+" + win.info.starvationDelta; font.pixelSize: 10; font.weight: Font.Bold; color: win.red }
+                                Text { textFormat: Text.PlainText; id: deltaText; anchors.centerIn: parent; text: "+" + win.info.starvationDelta; font.pixelSize: 10; font.weight: Font.Bold; color: win.red }
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: win.num(win.info.starvationTotal)
                                 font.pixelSize: 14
                                 font.weight: Font.Bold
@@ -398,7 +404,7 @@ AppWindow {
                         radius: 6
                         color: isMacOS ? (resetMouse.pressed ? MacColors.opacity(MacColors.control, 1.6) : MacColors.control) : resetMouse.pressed ? Qt.rgba(1, 1, 1, 0.14) : resetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
                         border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                        Text { id: resetText; anchors.centerIn: parent; text: "Reset Watermarks"; font.pixelSize: 10; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
+                        Text { textFormat: Text.PlainText; id: resetText; anchors.centerIn: parent; text: "Reset Watermarks"; font.pixelSize: 10; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
                         MouseArea { id: resetMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: stats.resetWatermarks() }
                     }
                 }
@@ -409,7 +415,7 @@ AppWindow {
                         Row {
                             spacing: 5
                             Rectangle { width: 6; height: 6; radius: 3; color: modelData.on ? win.green : win.grey; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: modelData.t; font.pixelSize: 10; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
+                            Text { textFormat: Text.PlainText; text: modelData.t; font.pixelSize: 10; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
                         }
                     }
                 }
@@ -445,6 +451,7 @@ AppWindow {
                 readonly property var i2s: win.info.i2sSlave
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: !parent.rx && !parent.lg && !parent.adat && !parent.i2s
                     width: parent.inner
                     wrapMode: Text.WordWrap
@@ -576,7 +583,7 @@ AppWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 7
             Rectangle { width: 6; height: 6; radius: 3; anchors.verticalCenter: parent.verticalCenter; color: bridge.connected ? win.green : win.red }
-            Text { text: bridge.connected ? "Connected" : "Disconnected"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
+            Text { textFormat: Text.PlainText; text: bridge.connected ? "Connected" : "Disconnected"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
         }
         Text {
             anchors.right: parent.right

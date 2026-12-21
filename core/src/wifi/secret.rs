@@ -6,10 +6,15 @@
 //! so other tools find them). The session is "plain": the secret travels on
 //! the local session bus, as every Secret Service client without DH does.
 //!
-//! Nothing here ever asks the person anything: an operation that would need
-//! a prompt (a locked collection) fails with `Locked` instead, and the
-//! caller keeps working without the token. Every call is bounded (3 s).
+//! An operation that would need a prompt (a locked collection) fails with
+//! `Locked`, and the caller keeps working without the token, unless a
+//! person started it on the calling thread ([`allow_prompts`]: Set Up,
+//! Forget, the Wireless resets):
+//! then the keyring's own unlock prompt is shown and waited for (as the
+//! macOS Keychain asks), for two minutes at most. Every other call is
+//! bounded (3 s).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -23,6 +28,23 @@ const SERVICE: &str = "org.freedesktop.Secret.Service";
 const ITEM: &str = "org.freedesktop.Secret.Item";
 const COLLECTION: &str = "org.freedesktop.Secret.Collection";
 const TIMEOUT: Duration = Duration::from_secs(3);
+const PROMPT: &str = "org.freedesktop.Secret.Prompt";
+/// How long a person has to answer the keyring's unlock prompt.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+thread_local! {
+    static PROMPTS_ALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets this thread's keyring calls show the keyring's unlock prompt: only
+/// for an action a person started, on a thread that may wait for them.
+pub fn allow_prompts(on: bool) {
+    PROMPTS_ALLOWED.with(|c| c.set(on));
+}
+
+pub(crate) fn prompts_allowed() -> bool {
+    PROMPTS_ALLOWED.with(|c| c.get())
+}
 
 /// (session, parameters, value, content type)
 type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
@@ -103,12 +125,53 @@ impl SecretServiceTokens {
         Ok(path)
     }
 
+    /// Shows `prompt` and waits for the person's answer; `Locked` when they
+    /// dismiss it or do not answer.
+    async fn complete_prompt(&self, prompt: &str) -> Result<(), StoreError> {
+        use futures_util::StreamExt;
+        let unavailable = |e: zbus::Error| StoreError::Unavailable(format!("prompt: {e}"));
+        let proxy = zbus::Proxy::new(&self.conn, BUS, prompt.to_string(), PROMPT).await.map_err(unavailable)?;
+        let mut completed = proxy.receive_signal("Completed").await.map_err(unavailable)?;
+        call::<_, ()>(&self.conn, prompt, PROMPT, "Prompt", &("",)).await?;
+        match tokio::time::timeout(PROMPT_TIMEOUT, completed.next()).await {
+            Ok(Some(msg)) => match msg.body().deserialize::<(bool, OwnedValue)>() {
+                Ok((false, _)) => Ok(()),
+                _ => Err(StoreError::Locked),
+            },
+            _ => {
+                let _ = call::<_, ()>(&self.conn, prompt, PROMPT, "Dismiss", &()).await;
+                Err(StoreError::Locked)
+            }
+        }
+    }
+
+    /// A prompt the service asks for: shown when a person started this
+    /// call, else dismissed.
+    async fn prompt_or_refuse(&self, prompt: &OwnedObjectPath, allow: bool) -> Result<(), StoreError> {
+        if prompt.as_str() == "/" {
+            return Ok(());
+        }
+        if allow {
+            return self.complete_prompt(prompt.as_str()).await;
+        }
+        let _ = call::<_, ()>(&self.conn, prompt.as_str(), PROMPT, "Dismiss", &()).await;
+        Err(StoreError::Locked)
+    }
+
     async fn search(&self, serial: &str) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), StoreError> {
         call(&self.conn, PATH, SERVICE, "SearchItems", &(attributes(serial),)).await
     }
 
-    async fn get_async(&self, serial: &str) -> Result<Option<Token>, StoreError> {
-        let (unlocked, locked) = self.search(serial).await?;
+    async fn get_async(&self, serial: &str, allow: bool) -> Result<Option<Token>, StoreError> {
+        let (mut unlocked, locked) = self.search(serial).await?;
+        if unlocked.is_empty() && !locked.is_empty() {
+            if !allow {
+                return Err(StoreError::Locked);
+            }
+            let (_done, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = call(&self.conn, PATH, SERVICE, "Unlock", &(&locked,)).await?;
+            self.prompt_or_refuse(&prompt, allow).await?;
+            unlocked = self.search(serial).await?.0;
+        }
         let Some(item) = unlocked.first() else {
             return if locked.is_empty() { Ok(None) } else { Err(StoreError::Locked) };
         };
@@ -122,7 +185,7 @@ impl SecretServiceTokens {
         }))
     }
 
-    async fn set_async(&self, serial: &str, token: &Token) -> Result<(), StoreError> {
+    async fn set_async(&self, serial: &str, token: &Token, allow: bool) -> Result<(), StoreError> {
         let collection: OwnedObjectPath = call(&self.conn, PATH, SERVICE, "ReadAlias", &("default",)).await?;
         if collection.as_str() == "/" {
             return Err(StoreError::Locked);
@@ -135,38 +198,44 @@ impl SecretServiceTokens {
         let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) =
             call(&self.conn, collection.as_str(), COLLECTION, "CreateItem", &(props, secret, true)).await?;
         let _ = call::<_, ()>(&self.conn, session.as_str(), "org.freedesktop.Secret.Session", "Close", &()).await;
-        if prompt.as_str() != "/" {
-            // It would ask the person to unlock: never.
-            let _ = call::<_, ()>(&self.conn, prompt.as_str(), "org.freedesktop.Secret.Prompt", "Dismiss", &()).await;
-            return Err(StoreError::Locked);
-        }
-        Ok(())
+        // A locked collection asks the person to unlock it: only when they
+        // started this.
+        self.prompt_or_refuse(&prompt, allow).await
     }
 
-    async fn remove_async(&self, serial: &str) -> Result<(), StoreError> {
+    async fn remove_async(&self, serial: &str, allow: bool) -> Result<(), StoreError> {
         let (unlocked, locked) = self.search(serial).await?;
         for item in unlocked {
             let prompt: OwnedObjectPath = call(&self.conn, item.as_str(), ITEM, "Delete", &()).await?;
-            if prompt.as_str() != "/" {
-                let _ = call::<_, ()>(&self.conn, prompt.as_str(), "org.freedesktop.Secret.Prompt", "Dismiss", &()).await;
-                return Err(StoreError::Locked);
-            }
+            self.prompt_or_refuse(&prompt, allow).await?;
         }
-        if locked.is_empty() { Ok(()) } else { Err(StoreError::Locked) }
+        if locked.is_empty() {
+            return Ok(());
+        }
+        if !allow {
+            return Err(StoreError::Locked);
+        }
+        let (_done, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = call(&self.conn, PATH, SERVICE, "Unlock", &(&locked,)).await?;
+        self.prompt_or_refuse(&prompt, allow).await?;
+        for item in self.search(serial).await?.0 {
+            let prompt: OwnedObjectPath = call(&self.conn, item.as_str(), ITEM, "Delete", &()).await?;
+            self.prompt_or_refuse(&prompt, allow).await?;
+        }
+        Ok(())
     }
 }
 
 impl TokenBackend for SecretServiceTokens {
     fn get(&self, serial: &str) -> Result<Option<Token>, StoreError> {
-        run(self.get_async(serial))
+        run(self.get_async(serial, prompts_allowed()))
     }
 
     fn set(&self, serial: &str, token: &Token) -> Result<(), StoreError> {
-        run(self.set_async(serial, token))
+        run(self.set_async(serial, token, prompts_allowed()))
     }
 
     fn remove(&self, serial: &str) -> Result<(), StoreError> {
-        run(self.remove_async(serial))
+        run(self.remove_async(serial, prompts_allowed()))
     }
 
     fn kind(&self) -> &'static str {

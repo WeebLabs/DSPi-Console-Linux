@@ -18,6 +18,7 @@ Item {
     }
     Text {
         id: label
+        textFormat: Text.PlainText
         x: 36
         width: parent.width - 50
         anchors.verticalCenter: parent.verticalCenter

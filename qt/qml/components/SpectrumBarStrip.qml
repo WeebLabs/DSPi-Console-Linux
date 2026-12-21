@@ -73,6 +73,7 @@ Item {
                         spacing: 5
                         Rectangle { width: 5; height: 5; radius: 2.5; color: bridge.channelColor(parent.parent.app); anchors.verticalCenter: parent.verticalCenter }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.verticalCenter: parent.verticalCenter
                             text: bridge.channelName(parent.parent.app)
                             font.pixelSize: 11
@@ -196,6 +197,7 @@ Item {
                                 }
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 text: tile.cols
                                 font.pixelSize: 10
@@ -224,7 +226,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
                     Icon { name: "spectrum"; size: 15; color: isMacOS ? (openMouse.containsMouse ? "white" : MacColors.label) : openMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.65); anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: "Open in Window"; font.pixelSize: 13; color: isMacOS ? (openMouse.containsMouse ? "white" : MacColors.label) : openMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: "Open in Window"; font.pixelSize: 13; color: isMacOS ? (openMouse.containsMouse ? "white" : MacColors.label) : openMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
                 }
                 MouseArea {
                     id: openMouse

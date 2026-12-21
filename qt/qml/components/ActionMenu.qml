@@ -167,6 +167,7 @@ Popup {
                      : row.danger ? MenuStyle.dangerText : MenuStyle.iconColor
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.left: rowIcon.right
                 anchors.leftMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
@@ -176,6 +177,7 @@ Popup {
                      : row.danger ? MenuStyle.dangerText : MenuStyle.text
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.right: parent.right
                 anchors.rightMargin: MenuStyle.sideInset
                 anchors.verticalCenter: parent.verticalCenter

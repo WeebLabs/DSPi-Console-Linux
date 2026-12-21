@@ -26,6 +26,13 @@ Requirements
 64-bit x86 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
 Fedora 36, or anything newer). X11 and Wayland are both supported.
 
+DSPi Link hubs are found and advertised through the Avahi daemon
+(avahi-daemon, on by default on most desktops); without it the app does
+its own mDNS, and a hub can always be added by its address.
+
+The tray icon (Settings > Networking) needs a panel with StatusNotifierItem
+support: KDE and most panels have it; GNOME needs the AppIndicator extension.
+
 If the AppImage won't start with a FUSE error, run it with
 --appimage-extract-and-run, or install your distribution's FUSE package
 (libfuse2 / fuse).

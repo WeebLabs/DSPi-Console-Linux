@@ -66,12 +66,14 @@ AppWindow {
                 anchors.rightMargin: 12
                 spacing: 10
                 Text {
+                    textFormat: Text.PlainText
                     text: !win.app || win.app.onDashboard ? "Dashboard" : bridge.channelName(win.app.openChannelId)
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: win.sel.tap === 0 ? "Inputs" : "Outputs"
                     font.pixelSize: 12
                     color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -105,6 +107,7 @@ AppWindow {
                                         opacity: parent.parent.hidden ? 0.25 : 1
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: win.nameOf(modelData)
                                         font.pixelSize: 12
                                         font.strikeout: parent.parent.hidden
@@ -155,8 +158,8 @@ AppWindow {
                 anchors.centerIn: parent
                 spacing: 8
                 Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "spectrum"; size: 28; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.35) }
-                Text { anchors.horizontalCenter: parent.horizontalCenter; text: body.notice; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.7) }
-                Text { anchors.horizontalCenter: parent.horizontalCenter; visible: text !== ""; text: body.noticeDetail; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; text: body.notice; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.7) }
+                Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; visible: text !== ""; text: body.noticeDetail; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
             }
 
             ColumnLayout {
@@ -260,7 +263,7 @@ AppWindow {
                                 height: 16
                                 spacing: 5
                                 Rectangle { width: 6; height: 6; radius: 3; color: win.colorOf(modelData); anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: win.nameOf(modelData); font.pixelSize: 12; font.weight: Font.DemiBold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.65); anchors.verticalCenter: parent.verticalCenter }
+                                Text { textFormat: Text.PlainText; text: win.nameOf(modelData); font.pixelSize: 12; font.weight: Font.DemiBold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.65); anchors.verticalCenter: parent.verticalCenter }
                             }
                             SpectrumBarsItem {
                                 width: parent.width
@@ -300,7 +303,7 @@ AppWindow {
                 Row {
                     spacing: 6
                     Rectangle { width: 6; height: 6; radius: 3; color: isMacOS ? (rta.running ? MacColors.green : MacColors.opacity(MacColors.secondaryLabel, 0.5)) : rta.running ? "#32d74b" : Qt.rgba(1, 1, 1, 0.3); anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: rta.running ? "Running" : "Idle"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
+                    Text { textFormat: Text.PlainText; text: rta.running ? "Running" : "Idle"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
                 }
                 Stat {
                     text: rta.liveCount + (rta.liveCount === 1 ? " channel" : " channels") + ", each refreshed every "
@@ -318,6 +321,7 @@ AppWindow {
                     compact: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     visible: rta.configRejected || dspiLink.rtaSharing.following !== true
                     readonly property bool shaded: win.mode !== 0 && rta.running && rta.appliedOrder < rta.orderMax && rta.lowestShadedHz > 0
                     font.pixelSize: 11

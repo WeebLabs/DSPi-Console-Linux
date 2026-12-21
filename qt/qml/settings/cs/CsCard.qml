@@ -103,6 +103,7 @@ Rectangle {
                     }
                     Text {
                         id: placeholderText
+                        textFormat: Text.PlainText
                         visible: nameInput.text === "" && !nameInput.activeFocus
                         x: 4
                         anchors.verticalCenter: parent.verticalCenter
@@ -119,6 +120,7 @@ Rectangle {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     elide: Text.ElideRight
                     text: card.summary

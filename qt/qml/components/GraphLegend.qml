@@ -91,6 +91,7 @@ Item {
             }
 
             Text {
+                textFormat: Text.PlainText
                 text: label
                 font.pixelSize: 10
                 font.weight: Font.Bold

@@ -143,6 +143,7 @@ AppWindow {
                                 anchors.centerIn: parent
                                 spacing: 2
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.horizontalCenter: parent.horizontalCenter
                                     width: colWidth - 6
                                     horizontalAlignment: Text.AlignHCenter
@@ -152,6 +153,7 @@ AppWindow {
                                     color: isMacOS ? MacColors.secondaryLabel : "white"
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.horizontalCenter: parent.horizontalCenter
                                     text: "OUT" + (index + 1)
                                     font.pixelSize: 10; font.weight: Font.Bold
@@ -225,6 +227,7 @@ AppWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 spacing: 4
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.horizontalCenter: parent.horizontalCenter
                                     width: labelWidth - 10
                                     horizontalAlignment: Text.AlignHCenter

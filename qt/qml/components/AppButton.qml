@@ -16,6 +16,7 @@ Rectangle {
     border.color: isMacOS ? "transparent" : primary ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
     Text {
         id: label
+        textFormat: Text.PlainText
         anchors.centerIn: parent
         text: btn.text
         font.pixelSize: 13

@@ -64,6 +64,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             visible: input.text === "" && !input.activeFocus
             width: parent.width
             horizontalAlignment: entry.alignment

@@ -72,10 +72,11 @@ SettingsPage {
         setMap("messages", m, undefined)
     }
     function applyMacro(m) {
-        var r = controlSurfaces.apply({ op: "macro", index: m, macro: drafts[m] })
-        var st = r && r.status !== undefined ? r.status : 0xFF
-        setDraft(m, cs.copy(cs.macros[m]))
-        setMap("messages", m, st !== 0 ? cs.statusMessage(st) : undefined)
+        controlSurfaces.apply({ op: "macro", index: m, macro: drafts[m] }, function (r) {
+            var st = r && r.status !== undefined ? r.status : 0xFF
+            setDraft(m, cs.copy(cs.macros[m]))
+            setMap("messages", m, st !== 0 ? cs.statusMessage(st) : undefined)
+        })
     }
     function removeMacro(m) {
         setMap("messages", m, undefined)
@@ -176,6 +177,7 @@ SettingsPage {
                             Rectangle { x: 14; width: parent.width - 14; height: 1; color: isMacOS ? Qt.rgba(1, 1, 1, 0.047) : Qt.rgba(1, 1, 1, 0.07) }
                             Text {
                                 id: num
+                                textFormat: Text.PlainText
                                 x: 14
                                 width: 16
                                 horizontalAlignment: Text.AlignRight
@@ -186,6 +188,7 @@ SettingsPage {
                                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.left: num.right
                                 anchors.leftMargin: 10
                                 anchors.right: stepButtons.left
@@ -229,6 +232,7 @@ SettingsPage {
                         onClicked: page.addStep(card.m)
                     }
                     Text {
+                        textFormat: Text.PlainText
                         visible: card.d.steps.length >= cs.stepCount
                         anchors.right: parent.right
                         anchors.rightMargin: 14
@@ -260,6 +264,7 @@ SettingsPage {
                 onClicked: page.addMacro()
             }
             Text {
+                textFormat: Text.PlainText
                 visible: page.firstFree < 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter

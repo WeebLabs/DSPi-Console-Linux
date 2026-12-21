@@ -38,8 +38,8 @@ AppWindow {
         property string text: ""
         property string note: ""
         spacing: 6
-        Text { id: rt; text: parent.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-        Text { text: parent.note; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.baseline: rt.baseline }
+        Text { textFormat: Text.PlainText; id: rt; text: parent.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+        Text { textFormat: Text.PlainText; text: parent.note; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.baseline: rt.baseline }
     }
 
     ToolHeader {
@@ -143,7 +143,7 @@ AppWindow {
             Column {
                 width: parent.width
                 spacing: 6
-                Text { text: "Speed"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                Text { textFormat: Text.PlainText; text: "Speed"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
                 Rectangle {
                     width: parent.width
                     height: 26
@@ -163,6 +163,7 @@ AppWindow {
                                 color: isMacOS ? (isCurrent ? MacColors.control : "transparent") : isCurrent ? MenuStyle.highlight
                                      : speedMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.centerIn: parent
                                     text: modelData
                                     font.pixelSize: 12
@@ -181,6 +182,7 @@ AppWindow {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: speedCaptions[Math.max(0, Math.min(2, bridge.levellerSpeed))]
@@ -217,8 +219,8 @@ AppWindow {
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 2
-                    Text { text: "Lookahead"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-                    Text { width: parent.width; wrapMode: Text.WordWrap; text: "Adds 5 ms latency. Improves transient handling."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                    Text { textFormat: Text.PlainText; text: "Lookahead"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                    Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WordWrap; text: "Adds 5 ms latency. Improves transient handling."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                 }
                 ToggleSwitch {
                     id: lookSwitch

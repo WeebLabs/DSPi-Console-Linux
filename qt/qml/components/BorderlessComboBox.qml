@@ -14,6 +14,7 @@ ComboBox {
     }
 
     contentItem: Text {
+        textFormat: Text.PlainText
         text: comboRoot.displayText
         font: comboRoot.font
         color: isMacOS ? (comboRoot.enabled ? Qt.rgba(1, 1, 1, 0.89) : Qt.rgba(1, 1, 1, 0.35)) : comboRoot.enabled ? "white" : Qt.rgba(1, 1, 1, 0.4)
@@ -24,6 +25,7 @@ ComboBox {
     }
 
     indicator: Text {
+        textFormat: Text.PlainText
         text: "\u25B4\u25BE" // up/down triangles
         font.pixelSize: 8
         font.weight: Font.Bold
@@ -60,6 +62,7 @@ ComboBox {
         height: 24
 
         contentItem: Text {
+            textFormat: Text.PlainText
             text: modelData
             font.pixelSize: 11
             color: isMacOS ? (highlighted ? "white" : MacColors.label) : highlighted ? "white" : Qt.rgba(1, 1, 1, 0.8)

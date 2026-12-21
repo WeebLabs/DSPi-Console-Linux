@@ -28,6 +28,7 @@ Flickable {
         spacing: 14
 
         Text {
+            textFormat: Text.PlainText
             visible: !isMacOS && page.subtitle !== ""
             width: parent.width
             leftPadding: 4

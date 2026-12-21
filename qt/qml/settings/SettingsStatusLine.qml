@@ -18,6 +18,7 @@ Row {
         anchors.verticalCenter: parent.verticalCenter
     }
     Text {
+        textFormat: Text.PlainText
         width: line.width - mark.width - line.spacing
         wrapMode: Text.WordWrap
         text: line.text

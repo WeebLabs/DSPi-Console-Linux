@@ -1043,6 +1043,8 @@ pub(crate) mod mock {
         pub caps: Mutex<TransportCaps>,
         /// The device lock: (granted, taken, released)
         pub lock: Mutex<(bool, u32, u32)>,
+        /// Take writes like the Wi-Fi link (queued, verdict later)
+        pub queues: std::sync::atomic::AtomicBool,
     }
 
     impl MockTransport {
@@ -1056,6 +1058,7 @@ pub(crate) mod mock {
                 bulk: Mutex::new(Vec::new()),
                 caps: Mutex::new(TransportCaps::default()),
                 lock: Mutex::new((true, 0, 0)),
+                queues: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1107,6 +1110,9 @@ pub(crate) mod mock {
         }
         fn implements(&self, cmd: &VendorCommand, set: bool) -> Option<bool> {
             self.commands.lock().unwrap().as_ref().and_then(|c| c.implements(cmd, set))
+        }
+        fn queues_writes(&self) -> bool {
+            self.queues.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 

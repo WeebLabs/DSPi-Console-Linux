@@ -84,12 +84,13 @@ Column {
                 channels: root.rtaDrawn.channels
                 subscribes: root.rtaFollowed === null
                 colors: channels.map(function (c) { return bridge.channelColor(rta.appChannel(tap, c)) })
-                // The spectrum is locked to the graph's dB grid: at the default view
-                // (50 dB about 0) the plot spans the analyser's floor to its ceiling,
-                // and zooming or panning the graph's dB axis moves the spectrum with it.
-                readonly property real dbfsPerDb: (root.rtaCeilingDb - root.rtaFloorDb) / 50.0
-                floorDb: root.rtaFloorDb + (bodePlot.dbBottom + 25) * dbfsPerDb
-                ceilingDb: root.rtaFloorDb + (bodePlot.dbTop + 25) * dbfsPerDb
+                // The spectrum is on the graph's dB grid, one dB to one dB: the
+                // analyser's ceiling sits at the top of the default view (+25 dB),
+                // and zooming or panning the graph's dB axis moves and scales the
+                // spectrum with the gridlines. Levels below the view are clipped.
+                readonly property real dbfsOffset: root.rtaCeilingDb - 25
+                floorDb: bodePlot.dbBottom + dbfsOffset
+                ceilingDb: bodePlot.dbTop + dbfsOffset
                 minFreq: root.graphMinFreq
                 maxFreq: root.graphMaxFreq
                 strength: root.rtaGraphOpacity

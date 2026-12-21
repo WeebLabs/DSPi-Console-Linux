@@ -26,6 +26,7 @@ AppWindow {
             spacing: 10
             Spinner { visible: autoeq.rebuilding; size: 18; anchors.verticalCenter: parent.verticalCenter }
             Text {
+                textFormat: Text.PlainText
                 text: autoeq.rebuildStatus || "Connecting to GitHub..."
                 font.pixelSize: 13
                 color: isMacOS ? MacColors.secondaryLabel : "white"

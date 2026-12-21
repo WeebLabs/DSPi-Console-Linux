@@ -77,10 +77,11 @@ SettingsPage {
         setMap("messages", g, undefined)
     }
     function applyGroup(g) {
-        var r = controlSurfaces.apply({ op: "group", index: g, group: drafts[g] })
-        var st = r && r.status !== undefined ? r.status : 0xFF
-        setDraft(g, cs.copy(cs.groups[g]))
-        setMap("messages", g, st !== 0 ? cs.statusMessage(st) : undefined)
+        controlSurfaces.apply({ op: "group", index: g, group: drafts[g] }, function (r) {
+            var st = r && r.status !== undefined ? r.status : 0xFF
+            setDraft(g, cs.copy(cs.groups[g]))
+            setMap("messages", g, st !== 0 ? cs.statusMessage(st) : undefined)
+        })
     }
     function removeGroup(g) {
         setMap("messages", g, undefined)
@@ -215,6 +216,7 @@ SettingsPage {
                 onClicked: page.addGroup()
             }
             Text {
+                textFormat: Text.PlainText
                 visible: page.firstFree < 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -226,6 +228,7 @@ SettingsPage {
     }
 
     Text {
+        textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
         leftPadding: 4

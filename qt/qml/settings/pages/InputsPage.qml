@@ -220,6 +220,7 @@ SettingsPage {
                 color: page.lockColor(lockRow.lockState, lockRow.adat)
             }
             Text {
+                textFormat: Text.PlainText
                 text: page.lockText(lockRow.lockState, lockRow.adat)
                 font.pixelSize: 13
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.75)
@@ -299,6 +300,7 @@ SettingsPage {
                          : (isMacOS ? MacColors.gray : Qt.rgba(1, 1, 1, 0.35))
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: page.dec.badge || "PCM"
                     font.pixelSize: 13
                     color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.75)

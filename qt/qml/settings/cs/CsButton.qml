@@ -37,6 +37,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
         }
         Text {
+            textFormat: Text.PlainText
             visible: btn.text !== ""
             text: btn.text
             font.pixelSize: 13

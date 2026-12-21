@@ -62,6 +62,7 @@ AppWindow {
                         height: headline.height
                         Text {
                             id: headline
+                            textFormat: Text.PlainText
                             width: parent.width - version.width - 12
                             wrapMode: Text.WordWrap
                             text: modelData.headline
@@ -71,6 +72,7 @@ AppWindow {
                         }
                         Text {
                             id: version
+                            textFormat: Text.PlainText
                             anchors.right: parent.right
                             text: modelData.version
                             font.pixelSize: 11
@@ -82,8 +84,9 @@ AppWindow {
                         Row {
                             width: notes.width
                             spacing: 8
-                            Text { text: "•"; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                            Text { textFormat: Text.PlainText; text: "•"; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width - 16
                                 wrapMode: Text.WordWrap
                                 text: modelData

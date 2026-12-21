@@ -33,6 +33,7 @@ AppWindow {
         width: parent.width - 32
         spacing: 8
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.WordWrap
             text: {
@@ -49,6 +50,7 @@ AppWindow {
             color: isMacOS ? MacColors.label : "white"
         }
         Text {
+            textFormat: Text.PlainText
             visible: text !== ""
             width: parent.width
             wrapMode: Text.WordWrap

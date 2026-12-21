@@ -37,11 +37,6 @@ impl DspiCore {
         self.dev()?.send_ok(cmd, value, data)
     }
 
-    /// GET with the registry reply length.
-    pub(crate) fn get(&self, cmd: &VendorCommand, value: u16) -> Result<Vec<u8>> {
-        self.dev()?.get(cmd, value)
-    }
-
     /// GET that must answer at least `min` bytes.
     pub(crate) fn get_min(&self, cmd: &VendorCommand, value: u16, min: usize) -> Result<Vec<u8>> {
         self.dev()?.get_min(cmd, value, min)
@@ -740,8 +735,7 @@ impl DspiCore {
     /// FX.UPMIX_STATUS (32 bytes): the v1 telemetry, then the running
     /// profile, clip bits and the generated channels' peaks.
     pub fn fetch_upmix_status(&self) -> Result<UpmixStatus> {
-        let d = self.dev()?.poll(&vc::FX::UPMIX_STATUS, 0, 32)?;
-        parse_upmix_status(&d)
+        read_upmix_status(&self.dev()?)
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -865,18 +859,12 @@ impl DspiCore {
 
     /// How far the current settings can push the signal above its input, dB.
     pub fn fetch_subharm_headroom(&self) -> Result<f32> {
-        self.dev()?.get_f32(&vc::FX::SUBHARM_HEADROOM, 0)
+        read_subharm_headroom(&self.dev()?)
     }
 
     /// Decaying peak of the synthesized sub on each output, 0..1.
     pub fn fetch_subharm_meter(&self) -> Result<[f32; MAX_OUTPUTS]> {
-        let n = (self.state.num_output_channels as usize).min(MAX_OUTPUTS);
-        let d = self.dev()?.poll(&vc::FX::SUBHARM_METER, 0, (n * 2) as u16)?;
-        let mut out = [0.0f32; MAX_OUTPUTS];
-        for (o, v) in out.iter_mut().enumerate().take(n.min(d.len() / 2)) {
-            *v = read_u16_le(&d, o * 2) as f32 / 32767.0;
-        }
-        Ok(out)
+        read_subharm_meter(&self.dev()?, self.state.num_output_channels as usize)
     }
 
     /// Set tube parameter `idx` (`TUBE_PARAM_*`), clamped. Mirrors the
@@ -945,8 +933,7 @@ impl DspiCore {
     /// Read the latency status (12 bytes; a refusal or short reply means the
     /// firmware predates the setting).
     pub fn fetch_latency_status(&self) -> Result<LatencyStatus> {
-        let d = self.dev()?.get_len(&vc::OUTPUT::LATENCY_STATUS, 0, 12)?;
-        LatencyStatus::parse(&d).ok_or(DeviceError::ShortRead { expected: 12, actual: d.len() })
+        read_latency_status(&self.dev()?)
     }
 
     /// Read the latency status and option table into the state. A failed
@@ -1738,10 +1725,13 @@ impl DspiCore {
     /// Under the device lock: `PRESET_STATUS_LOCKED`, nothing sent, when
     /// another session holds it.
     pub fn save_output_config(&mut self) -> Result<u8> {
-        self.with_device_lock("Saving output configuration", Duration::from_secs(5), |c| {
-            c.legacy(&vc::STORE::OUTPUT_CONFIG_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
-        })
-        .unwrap_or(Ok(PRESET_STATUS_LOCKED))
+        self.with_device_lock("Saving output configuration", Duration::from_secs(5), |c| c.save_output_config_unlocked())
+            .unwrap_or(Ok(PRESET_STATUS_LOCKED))
+    }
+
+    /// The save itself, for a flow that already holds the device lock.
+    pub(crate) fn save_output_config_unlocked(&mut self) -> Result<u8> {
+        self.legacy(&vc::STORE::OUTPUT_CONFIG_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
     }
 
     /// Runs `body` holding the device lock (spec 7.7; macOS
@@ -2281,4 +2271,37 @@ pub fn read_limiter_meter(dev: &Device, outputs: usize) -> Result<[f32; MAX_OUTP
         *v = u16::from_le_bytes([data[2 * k], data[2 * k + 1]]) as f32 / 100.0;
     }
     Ok(gr)
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Meter reads on a board handle, for callers that read without the core's
+// lock (the FFI's meter and status polls, from a worker over a hub or Wi-Fi)
+// ═══════════════════════════════════════════════════════════════════
+
+/// The upmixer's live telemetry (FX.UPMIX_STATUS).
+pub(crate) fn read_upmix_status(dev: &Device) -> Result<UpmixStatus> {
+    let d = dev.poll(&vc::FX::UPMIX_STATUS, 0, 32)?;
+    parse_upmix_status(&d)
+}
+
+/// The subharmonic synth's headroom in dB.
+pub(crate) fn read_subharm_headroom(dev: &Device) -> Result<f32> {
+    dev.get_f32(&vc::FX::SUBHARM_HEADROOM, 0)
+}
+
+/// Decaying peak of the synthesized sub on each of `outputs`, 0..1.
+pub(crate) fn read_subharm_meter(dev: &Device, outputs: usize) -> Result<[f32; MAX_OUTPUTS]> {
+    let n = outputs.min(MAX_OUTPUTS);
+    let d = dev.poll(&vc::FX::SUBHARM_METER, 0, (n * 2) as u16)?;
+    let mut out = [0.0f32; MAX_OUTPUTS];
+    for (o, v) in out.iter_mut().enumerate().take(n.min(d.len() / 2)) {
+        *v = read_u16_le(&d, o * 2) as f32 / 32767.0;
+    }
+    Ok(out)
+}
+
+/// The output latency status (cheap; polled for `pending` after a set).
+pub(crate) fn read_latency_status(dev: &Device) -> Result<LatencyStatus> {
+    let d = dev.get_len(&vc::OUTPUT::LATENCY_STATUS, 0, 12)?;
+    LatencyStatus::parse(&d).ok_or(DeviceError::ShortRead { expected: 12, actual: d.len() })
 }

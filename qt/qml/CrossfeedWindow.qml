@@ -191,9 +191,9 @@ AppWindow {
                             anchors.centerIn: parent
                             spacing: 3
                             Row { spacing: 6; Rectangle { width: 12; height: 2; radius: 1; color: isMacOS ? MacColors.accent : "#0a7cff"; anchors.verticalCenter: parent.verticalCenter }
-                                  Text { text: "Direct"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
+                                  Text { textFormat: Text.PlainText; text: "Direct"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
                             Row { spacing: 6; Rectangle { width: 12; height: 2; radius: 1; color: isMacOS ? MacColors.orange : "#ff9f0a"; anchors.verticalCenter: parent.verticalCenter }
-                                  Text { text: "Crossfeed"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
+                                  Text { textFormat: Text.PlainText; text: "Crossfeed"; font.pixelSize: 11; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) } }
                         }
                     }
                 }
@@ -236,12 +236,14 @@ AppWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 spacing: 1
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: modelData.name
                                     font.pixelSize: 13
                                     font.weight: parent.parent.isCurrent ? Font.DemiBold : Font.Normal
                                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     width: parent.width
                                     elide: Text.ElideRight
                                     text: modelData.detail
@@ -312,8 +314,8 @@ AppWindow {
                         anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
-                        Text { text: "Interaural Time Delay"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-                        Text { width: parent.width; wrapMode: Text.WordWrap; text: "Simulates a ~220 µs path difference via an all-pass filter"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: "Interaural Time Delay"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                        Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WordWrap; text: "Simulates a ~220 µs path difference via an all-pass filter"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                     }
                     ToggleSwitch {
                         id: itdSwitch

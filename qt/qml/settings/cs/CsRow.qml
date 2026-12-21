@@ -31,6 +31,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 2
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.WordWrap
             text: row.title
@@ -38,6 +39,7 @@ Item {
             color: isMacOS ? MacColors.label : "white"
         }
         Text {
+            textFormat: Text.PlainText
             visible: row.detail !== ""
             width: parent.width
             wrapMode: Text.WordWrap

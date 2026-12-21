@@ -94,6 +94,11 @@ pub struct Destinations {
 
 /// One DISCOVER round: send, listen `listen`, first reply per host wins.
 pub fn discover_round(dest: &Destinations, listen: Duration) -> Vec<Advert> {
+    discover_round_until(dest, listen, &AtomicBool::new(false))
+}
+
+/// [`discover_round`] that ends early (within ~100 ms) once `stop` is set.
+pub fn discover_round_until(dest: &Destinations, listen: Duration, stop: &AtomicBool) -> Vec<Advert> {
     let only_loopback = !dest.broadcast && dest.hosts.iter().all(|h| h.ip().is_loopback());
     let bind = if only_loopback { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(bind, 0)) else { return Vec::new() };
@@ -120,10 +125,10 @@ pub fn discover_round(dest: &Destinations, listen: Duration) -> Vec<Advert> {
     let mut buf = [0u8; wire::MAX_DATAGRAM];
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || stop.load(Ordering::SeqCst) {
             break;
         }
-        let _ = sock.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        let _ = sock.set_read_timeout(Some(left.clamp(Duration::from_millis(1), Duration::from_millis(100))));
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(from))) => {
                 let host = from.ip().to_string();
@@ -137,7 +142,8 @@ pub fn discover_round(dest: &Destinations, listen: Duration) -> Vec<Advert> {
                 }
             }
             Ok(_) => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+            // A slice of the wait ran out; the loop checks the time and stop.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => {}
         }
     }
@@ -430,7 +436,11 @@ impl Discovery {
             .spawn(move || {
                 while !me.stop.load(Ordering::SeqCst) {
                     let dest = Destinations { broadcast: tuning.broadcast, hosts: me.known.lock().unwrap().clone(), port: wire::DEFAULT_PORT };
-                    let found = if dest.broadcast || !dest.hosts.is_empty() { discover_round(&dest, tuning.listen) } else { Vec::new() };
+                    let found =
+                        if dest.broadcast || !dest.hosts.is_empty() { discover_round_until(&dest, tuning.listen, &me.stop) } else { Vec::new() };
+                    if me.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let before = me.devices();
                     me.sightings.lock().unwrap().round(me.origin.elapsed(), found);
                     if me.devices() != before {
@@ -616,5 +626,17 @@ mod tests {
         let f = d.devices();
         assert_eq!(f[0].id, "sn:CCCC000000000003");
         assert!(f[0].via_dns_sd);
+    }
+
+    /// m11: stopping never waits out a DISCOVER round's listen.
+    #[test]
+    fn stop_does_not_wait_out_a_round() {
+        let d = Discovery::new();
+        d.set_known_hosts(vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)]);
+        d.start(DiscoveryTuning { round_every: Duration::from_secs(5), listen: Duration::from_secs(3), broadcast: false }, None, Arc::new(|| {}));
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        d.stop();
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
     }
 }

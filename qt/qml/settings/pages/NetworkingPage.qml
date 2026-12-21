@@ -43,6 +43,7 @@ SettingsPage {
         }
         Text {
             id: warnText
+            textFormat: Text.PlainText
             x: 33
             width: parent.width - 47
             anchors.verticalCenter: parent.verticalCenter
@@ -151,6 +152,7 @@ SettingsPage {
                         color: isMacOS ? MacColors.green : "#32d74b"
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: page.statusLine
                         font.pixelSize: 12
                         color: page.secondary
@@ -183,6 +185,7 @@ SettingsPage {
                 spacing: 5
                 Icon { y: 1; name: "warning"; size: 12; color: page.orange }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width - 17
                     wrapMode: Text.WordWrap
                     text: page.st.last_error || ""
@@ -275,6 +278,7 @@ SettingsPage {
                     selectionColor: isMacOS ? MacColors.selectedControl : "#0a7cff"
                 }
                 Text {
+                    textFormat: Text.PlainText
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "Expires in " + page.countdown()
                     font.pixelSize: 11
@@ -387,6 +391,7 @@ SettingsPage {
                             spacing: 3
                             Icon { anchors.verticalCenter: parent.verticalCenter; name: parent.parent.open ? "lock-open" : "lock"; size: 11; color: parent.parent.c }
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: parent.parent.open ? "Open" : "Private"
                                 font.pixelSize: 11

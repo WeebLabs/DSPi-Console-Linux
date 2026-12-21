@@ -211,20 +211,42 @@ pub trait TokenBackend: Send + Sync {
     fn set(&self, serial: &str, token: &Token) -> Result<(), StoreError>;
     fn remove(&self, serial: &str) -> Result<(), StoreError>;
     fn kind(&self) -> &'static str;
+    /// The store is locked (a keyring waiting for its password): tokens it
+    /// holds cannot be read, so adopted devices are not listed.
+    fn is_locked(&self) -> bool {
+        false
+    }
 }
+
+/// What the status shows while the keyring is locked.
+pub const KEYRING_LOCKED_MESSAGE: &str = "Your keyring is locked. Unlock it to use the Wi-Fi devices set up on this computer.";
+
+/// A locked keyring is asked again this long after it said so.
+const LOCKED_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// A backend with reads remembered: the device list asks for every
 /// device's token on each change, and a Secret Service lookup is a D-Bus
-/// round trip. Writes go through and update the cache; a failed read is not
-/// cached.
+/// round trip. Writes go through and update the cache. A failed read is not
+/// cached, except that a locked keyring is asked again only every 15 s (or
+/// at once by an action a person started, which may show its prompt).
 pub struct CachedTokens {
     inner: Arc<dyn TokenBackend>,
     cache: Mutex<std::collections::HashMap<String, Option<Token>>>,
+    locked_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl CachedTokens {
     pub fn new(inner: Arc<dyn TokenBackend>) -> CachedTokens {
-        CachedTokens { inner, cache: Mutex::default() }
+        CachedTokens { inner, cache: Mutex::default(), locked_at: Mutex::new(None) }
+    }
+
+    fn note(&self, r: &Result<impl Sized, StoreError>) {
+        let mut l = self.locked_at.lock().unwrap();
+        match r {
+            Err(StoreError::Locked) => *l = Some(std::time::Instant::now()),
+            Ok(_) => *l = None,
+            Err(_) => {}
+        }
     }
 }
 
@@ -233,12 +255,19 @@ impl TokenBackend for CachedTokens {
         if let Some(t) = self.cache.lock().unwrap().get(serial) {
             return Ok(*t);
         }
-        let t = self.inner.get(serial)?;
+        let recently_locked = self.locked_at.lock().unwrap().is_some_and(|at| at.elapsed() < LOCKED_RECHECK);
+        if recently_locked && !super::secret::prompts_allowed() {
+            return Err(StoreError::Locked);
+        }
+        let r = self.inner.get(serial);
+        self.note(&r);
+        let t = r?;
         self.cache.lock().unwrap().insert(serial.to_string(), t);
         Ok(t)
     }
     fn set(&self, serial: &str, token: &Token) -> Result<(), StoreError> {
         let r = self.inner.set(serial, token);
+        self.note(&r);
         // Unknown after a failed write.
         let mut c = self.cache.lock().unwrap();
         match &r {
@@ -249,6 +278,7 @@ impl TokenBackend for CachedTokens {
     }
     fn remove(&self, serial: &str) -> Result<(), StoreError> {
         let r = self.inner.remove(serial);
+        self.note(&r);
         let mut c = self.cache.lock().unwrap();
         match &r {
             Ok(()) => c.insert(serial.to_string(), None),
@@ -258,6 +288,9 @@ impl TokenBackend for CachedTokens {
     }
     fn kind(&self) -> &'static str {
         self.inner.kind()
+    }
+    fn is_locked(&self) -> bool {
+        self.locked_at.lock().unwrap().is_some()
     }
 }
 
@@ -411,6 +444,48 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// m17: a locked keyring is asked again only every so often (each route
+    /// rebuild would otherwise search it over D-Bus), says so, and an action
+    /// a person started asks at once.
+    #[test]
+    fn a_locked_keyring_is_remembered_and_shown() {
+        let inner = Arc::new(MemoryTokens::default());
+        *inner.fail.lock().unwrap() = Some(StoreError::Locked);
+        struct Counting(Arc<MemoryTokens>, Mutex<u32>);
+        impl TokenBackend for Counting {
+            fn get(&self, s: &str) -> Result<Option<Token>, StoreError> {
+                *self.1.lock().unwrap() += 1;
+                self.0.get(s)
+            }
+            fn set(&self, s: &str, t: &Token) -> Result<(), StoreError> {
+                self.0.set(s, t)
+            }
+            fn remove(&self, s: &str) -> Result<(), StoreError> {
+                self.0.remove(s)
+            }
+            fn kind(&self) -> &'static str {
+                "counting"
+            }
+        }
+        let counting = Arc::new(Counting(Arc::clone(&inner), Mutex::new(0)));
+        let c = CachedTokens::new(Arc::clone(&counting) as Arc<dyn TokenBackend>);
+        assert!(!c.is_locked());
+        assert_eq!(c.get("A"), Err(StoreError::Locked));
+        assert_eq!(c.get("B"), Err(StoreError::Locked));
+        assert_eq!(*counting.1.lock().unwrap(), 1, "asked once");
+        assert!(c.is_locked());
+        // Unlocked, and a person started something: asked at once.
+        *inner.fail.lock().unwrap() = None;
+        inner.set("A", &[1; 8]).unwrap();
+        let got = std::thread::spawn(move || {
+            super::super::secret::allow_prompts(true);
+            c.get("A").map(|t| (t, c.is_locked()))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(got, Ok((Some([1; 8]), false)));
     }
 
     #[test]

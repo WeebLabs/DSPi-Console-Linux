@@ -21,6 +21,10 @@ Popup {
     id: dlg
     property string title: ""
     property string message: ""
+    // The message is shown as plain text unless the dialog's own text asks
+    // for markup (a link): names that came over the network are never
+    // rendered as markup
+    property bool richMessage: false
     property string icon: ""
     property color iconTint: "#0a7cff"
     property var buttons: []
@@ -133,6 +137,7 @@ Popup {
                 width: parent.width - (dlg.icon !== "" ? 52 : 0)
                 spacing: 6
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: dlg.title
@@ -144,6 +149,7 @@ Popup {
                     width: parent.width
                     wrapMode: Text.WordWrap
                     visible: dlg.message !== "" && !dlg.longMessage
+                    textFormat: dlg.richMessage ? Text.StyledText : Text.PlainText
                     text: dlg.message
                     font.pixelSize: 13
                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.65)
@@ -183,6 +189,7 @@ Popup {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     topPadding: 4
                     wrapMode: Text.WordWrap
@@ -256,6 +263,7 @@ Popup {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     visible: dlg.hasInput && dlg.inputCaption !== ""
                     width: parent.width
                     wrapMode: Text.WordWrap
@@ -287,6 +295,7 @@ Popup {
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: modelData.text
                                     font.pixelSize: 12
                                     color: Qt.rgba(1, 1, 1, 0.8)
@@ -332,8 +341,8 @@ Popup {
                                     anchors.leftMargin: 9
                                     anchors.right: parent.right
                                     y: 4
-                                    Text { width: parent.width; wrapMode: Text.WordWrap; text: modelData.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-                                    Text { visible: !!modelData.detail; width: parent.width; wrapMode: Text.WordWrap; text: modelData.detail || ""; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.5) }
+                                    Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WordWrap; text: modelData.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                                    Text { textFormat: Text.PlainText; visible: !!modelData.detail; width: parent.width; wrapMode: Text.WordWrap; text: modelData.detail || ""; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.5) }
                                 }
                                 MouseArea { anchors.fill: parent; enabled: parent.usable; cursorShape: Qt.PointingHandCursor; onClicked: dlg.toggleCheck(modelData.key) }
                             }
@@ -381,6 +390,7 @@ Popup {
                     opacity: !usable ? 0.4 : isMacOS ? 1.0 : filled && btnMouse.containsMouse && !btnMouse.pressed ? 0.9 : 1.0
                     Text {
                         id: btnText
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         width: parent.width - 12
                         horizontalAlignment: Text.AlignHCenter

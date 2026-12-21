@@ -30,6 +30,7 @@ Rectangle {
 
     Text {
         id: label
+        textFormat: Text.PlainText
         x: 10
         width: parent.width - 36
         anchors.verticalCenter: parent.verticalCenter

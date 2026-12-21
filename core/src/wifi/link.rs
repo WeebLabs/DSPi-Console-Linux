@@ -127,9 +127,16 @@ impl UdpLink {
     /// one second, as the Link transport): past it the request is abandoned
     /// and answers TIMEOUT, so it is never sent late either.
     pub fn round_trip_within(&self, s: Submit, limit: Option<Duration>) -> Outcome {
+        self.round_trip_submitted(s, limit, |link, s, done| link.submit(s, done))
+    }
+
+    /// [`UdpLink::round_trip_within`] with the submit done by `submit`
+    /// (which must call [`UdpLink::submit`] once), so a caller can record
+    /// something in the same breath as the request is queued.
+    pub fn round_trip_submitted(&self, s: Submit, limit: Option<Duration>, submit: impl FnOnce(&UdpLink, Submit, Done) -> RequestId) -> Outcome {
         let disposable = s.delivery == Delivery::Disposable;
         let (tx, rx) = mpsc::sync_channel(1);
-        let id = self.submit(s, Box::new(move |o| {
+        let id = submit(self, s, Box::new(move |o| {
             let _ = tx.send(o);
         }));
         let mut bound = if disposable { Duration::from_secs(2) } else { self.budget } + Duration::from_secs(5);

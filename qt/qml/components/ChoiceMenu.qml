@@ -215,6 +215,7 @@ Popup {
             width: scroller.width
 
             Text {
+                textFormat: Text.PlainText
                 visible: menu.heading !== ""
                 text: menu.heading.toUpperCase()
                 font.pixelSize: 10
@@ -240,6 +241,7 @@ Popup {
                     readonly property bool selected: !isHeader && (opens ? menu.subContains(index) : modelData.value === menu.currentValue)
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: row.isHeader
                         anchors.bottom: parent.bottom
                         anchors.bottomMargin: 4
@@ -270,6 +272,7 @@ Popup {
                     }
                     Text {
                         id: rowPrefix
+                        textFormat: Text.PlainText
                         visible: menu.hasPrefix && !row.isHeader
                         x: rowIcon.visible ? rowIcon.x + rowIcon.width + 8 : 10
                         width: 14
@@ -288,12 +291,14 @@ Popup {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 1
                         Text {
+                            textFormat: Text.PlainText
                             text: modelData.text || ""
                             font.pixelSize: 13
                             font.weight: row.selected ? Font.DemiBold : Font.Normal
                             color: isMacOS ? (row.hot ? "white" : row.usable ? MacColors.label : MacColors.tertiaryLabel) : row.usable ? "white" : Qt.rgba(1, 1, 1, 0.3)
                         }
                         Text {
+                            textFormat: Text.PlainText
                             visible: !!modelData.detail
                             width: parent.width
                             elide: Text.ElideRight
@@ -304,6 +309,7 @@ Popup {
                     }
                     Text {
                         id: check
+                        textFormat: Text.PlainText
                         anchors.right: parent.right
                         anchors.rightMargin: 12
                         anchors.verticalCenter: parent.verticalCenter

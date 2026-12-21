@@ -32,7 +32,7 @@ use super::hub::{HubConfig, LinkHub};
 use super::messages::AuthMode;
 use super::policy::{Policy, Role};
 use super::server::{self, net, LinkServer, ServerConfig};
-use super::usb_device::UsbBinder;
+use super::usb_device::{UsbBinder, WifiShare};
 use crate::transport::Transport;
 
 /// Sharing state, the hub name or mode, sessions, pairing window,
@@ -98,6 +98,8 @@ enum Msg {
     Changed { bits: u32, advertise: bool },
     /// The advertiser's status moved (host name, registered name, error).
     Advertiser,
+    /// Take or drop the sleep inhibitor as the preference and sharing say.
+    KeepAwake,
     Stop,
 }
 
@@ -117,8 +119,9 @@ pub struct LinkService {
     live: Mutex<Live>,
     /// Serializes start/stop so two callers cannot interleave them.
     lifecycle: Mutex<()>,
-    /// The open board as the app last reported it.
-    usb: Mutex<(Option<Arc<dyn Transport>>, String)>,
+    /// The open USB board and the Wi-Fi side as the app last reported them;
+    /// held while the binder follows them, so changes apply in order.
+    shared: Mutex<Shared>,
     tx: Mutex<mpsc::Sender<Msg>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     sink: Mutex<Option<EventSink>>,
@@ -152,7 +155,7 @@ impl LinkService {
             prefs: Mutex::new(prefs.clone()),
             live: Mutex::new(Live { running: false, last_error: None, advertiser: None, inhibitor: None }),
             lifecycle: Mutex::new(()),
-            usb: Mutex::new((None, String::new())),
+            shared: Mutex::new(Shared::default()),
             tx: Mutex::new(tx),
             worker: Mutex::new(None),
             sink: Mutex::new(None),
@@ -285,14 +288,14 @@ impl LinkService {
             a.publish(self.advertisement(bound));
             a
         });
-        let inhibitor = (self.config.inhibit && self.prefs().keep_awake).then(Inhibitor::take).flatten();
         {
             let mut live = self.live.lock().unwrap();
             live.running = true;
             live.advertiser = advertiser;
-            live.inhibitor = inhibitor;
         }
-        self.bind_usb();
+        // logind can take seconds to answer: the service thread asks it.
+        self.post_keep_awake();
+        self.bind();
         log::info!("link hub listening on port {bound}");
         self.post(EVENT_STATUS, false);
         Ok(())
@@ -321,6 +324,7 @@ impl LinkService {
         drop(inhibitor);
         self.server.stop();
         if !self.config.fake_device {
+            let _held = self.shared.lock().unwrap();
             self.binder.connection_changed(None, "");
         }
         if was {
@@ -345,14 +349,29 @@ impl LinkService {
         }
     }
 
-    // ── USB ──
+    // ── The shared board ──
 
     /// The app's open board changed (opened, closed, another selected).
     pub fn usb_changed(&self, transport: Option<Arc<dyn Transport>>, serial: Option<&str>) {
-        *self.usb.lock().unwrap() = (transport, serial.unwrap_or_default().to_string());
-        if self.is_running() {
-            self.bind_usb();
+        self.shared.lock().unwrap().usb = (transport, serial.unwrap_or_default().to_string());
+        self.bind();
+    }
+
+    /// The open USB board and the Wi-Fi side together (one change).
+    pub fn board_changed(&self, transport: Option<Arc<dyn Transport>>, serial: Option<&str>, wifi: WifiShare) {
+        {
+            let mut sh = self.shared.lock().unwrap();
+            sh.usb = (transport, serial.unwrap_or_default().to_string());
+            sh.wifi = wifi;
         }
+        self.bind();
+    }
+
+    /// The Wi-Fi side changed: the hub shares the Wi-Fi device the local UI
+    /// is on, follows a failover in place, or lets the device go.
+    pub fn wifi_changed(&self, wifi: WifiShare) {
+        self.shared.lock().unwrap().wifi = wifi;
+        self.bind();
     }
 
     /// A notification packet the app read from the board.
@@ -362,12 +381,16 @@ impl LinkService {
         }
     }
 
-    fn bind_usb(&self) {
+    fn bind(&self) {
         if self.config.fake_device {
             return;
         }
-        let (t, serial) = self.usb.lock().unwrap().clone();
-        self.binder.connection_changed(t, &serial);
+        let sh = self.shared.lock().unwrap();
+        if !self.is_running() {
+            return;
+        }
+        let (t, serial) = sh.usb.clone();
+        self.binder.share(t.map(|t| (t, serial)), &sh.wifi);
     }
 
     // ── Hub settings ──
@@ -381,20 +404,35 @@ impl LinkService {
         self.hub.auth.set_auth_mode(mode);
     }
 
+    /// The preference is saved at once; the inhibitor is taken (logind may
+    /// take seconds to answer) on the service thread, which then reports
+    /// the status again.
     pub fn set_keep_awake(&self, on: bool) {
         self.update_prefs(|p| p.keep_awake = on);
-        let take = on && self.config.inhibit && self.is_running();
-        let new = if take { Inhibitor::take() } else { None };
-        let old = {
-            let mut live = self.live.lock().unwrap();
-            if take && live.inhibitor.is_some() {
-                None
-            } else {
-                std::mem::replace(&mut live.inhibitor, new)
-            }
-        };
-        drop(old);
+        self.post_keep_awake();
         self.post(EVENT_STATUS, false);
+    }
+
+    fn post_keep_awake(&self) {
+        let _ = self.tx.lock().unwrap().send(Msg::KeepAwake);
+    }
+
+    /// Holds the inhibitor while sharing runs with keep-awake on; drops it
+    /// otherwise. On the service thread.
+    fn apply_keep_awake(&self) {
+        let wanted = || self.config.inhibit && self.prefs().keep_awake && self.is_running();
+        let have = self.live.lock().unwrap().inhibitor.is_some();
+        if wanted() && !have {
+            let taken = Inhibitor::take();
+            let mut live = self.live.lock().unwrap();
+            // Stopped or switched off meanwhile: dropped here.
+            if wanted() && live.inhibitor.is_none() {
+                live.inhibitor = taken;
+            }
+        } else if !wanted() && have {
+            let old = self.live.lock().unwrap().inhibitor.take();
+            drop(old);
+        }
     }
 
     // ── Pairing and clients ──
@@ -529,6 +567,7 @@ fn worker(service: Weak<LinkService>, rx: mpsc::Receiver<Msg>) {
         let mut bits = 0;
         let mut advertise = false;
         let mut advertiser_moved = false;
+        let mut keep_awake = false;
         let mut stop = false;
         for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             match m {
@@ -537,6 +576,7 @@ fn worker(service: Weak<LinkService>, rx: mpsc::Receiver<Msg>) {
                     advertise |= a;
                 }
                 Msg::Advertiser => advertiser_moved = true,
+                Msg::KeepAwake => keep_awake = true,
                 Msg::Stop => stop = true,
             }
         }
@@ -559,15 +599,33 @@ fn worker(service: Weak<LinkService>, rx: mpsc::Receiver<Msg>) {
             s.server.set_extra_names(host.into_iter().collect());
             bits |= EVENT_STATUS;
         }
-        if bits != 0 {
+        let sink = if bits != 0 {
             s.published.fetch_add(1, Ordering::SeqCst);
-            let sink = s.sink.lock().unwrap().clone();
-            drop(s);
-            if let Some(sink) = sink {
-                sink(bits);
+            s.sink.lock().unwrap().clone()
+        } else {
+            None
+        };
+        drop(s);
+        if let Some(sink) = sink {
+            sink(bits);
+        }
+        // After this round's events, so a slow logind delays none of them.
+        if keep_awake {
+            let Some(s) = service.upgrade() else { return };
+            let before = s.live.lock().unwrap().inhibitor.is_some();
+            s.apply_keep_awake();
+            if s.live.lock().unwrap().inhibitor.is_some() != before {
+                s.post(EVENT_STATUS, false);
             }
         }
     }
+}
+
+/// The board the hub may share, as last reported.
+#[derive(Default)]
+struct Shared {
+    usb: (Option<Arc<dyn Transport>>, String),
+    wifi: WifiShare,
 }
 
 fn prefs_path(dir: &Path) -> PathBuf {
@@ -688,6 +746,47 @@ mod tests {
         assert!(!s.is_running(), "sharing turned off stays off");
         s.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M11: with sharing on, the Wi-Fi device the local UI drives is the
+    /// shared device (link "wifi"); it is bound only while sharing runs.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn the_wifi_device_the_ui_drives_is_shared() {
+        use crate::link::messages::LinkKind;
+        use crate::wifi::fake::{FakeDevice, Model};
+        use crate::wifi::transport::{ConnectOptions, WifiTransport};
+        const SN: &str = "AAAA000000000003";
+        let dev = FakeDevice::start(Model::new(SN), None);
+        let mut o = ConnectOptions::new(&dev.host(), dev.port());
+        o.serial = Some(SN.into());
+        let wifi = WifiTransport::connect(o).unwrap();
+        let s = LinkService::new(config(None));
+        let driving = WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() };
+        s.wifi_changed(driving.clone());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!s.hub().is_device_attached(), "not while sharing is off");
+        let reserved = crate::link::test_port::reserve();
+        s.set_sharing(true, Some(reserved.port)).unwrap();
+        assert!(wait_until(|| s.hub().attached_info().is_some_and(|i| i.serial == SN && i.link == LinkKind::Wifi)));
+        assert_eq!(s.status()["devices"][0]["serial"], SN);
+        s.wifi_changed(WifiShare::Idle);
+        assert!(!s.hub().is_device_attached());
+        s.shutdown();
+        wifi.close();
+    }
+
+    /// m12: the keep-awake switch never waits for logind on the caller's
+    /// thread; the preference is saved at once.
+    #[test]
+    fn keep_awake_returns_at_once() {
+        let s = LinkService::new(config(None));
+        let started = std::time::Instant::now();
+        s.set_keep_awake(true);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(s.status()["keep_awake"], true);
+        assert_eq!(s.status()["keep_awake_held"], false, "inhibit is off in tests");
+        s.shutdown();
     }
 
     #[test]

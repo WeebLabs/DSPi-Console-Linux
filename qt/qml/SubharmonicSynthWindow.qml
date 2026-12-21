@@ -295,6 +295,7 @@ AppWindow {
                     height: 20
                     SectionLabel { text: "HEADROOM COST"; anchors.verticalCenter: parent.verticalCenter }
                     Text {
+                        textFormat: Text.PlainText
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         text: win.headroom > 0 ? "+" + win.headroom.toFixed(1) + " dB" : "none"
@@ -365,6 +366,7 @@ AppWindow {
                     onActivated: bridge.setSubharmParam(win.pSelect, index)
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     font.pixelSize: 11
@@ -475,8 +477,8 @@ AppWindow {
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 1
-                        Text { text: "Link output pairs"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
-                        Text { text: "One sub per pair, from its mono sum."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: "Link output pairs"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                        Text { textFormat: Text.PlainText; text: "One sub per pair, from its mono sum."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                     }
                     ToggleSwitch {
                         anchors.right: parent.right

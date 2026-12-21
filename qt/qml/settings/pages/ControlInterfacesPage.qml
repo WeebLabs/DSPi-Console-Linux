@@ -95,6 +95,7 @@ SettingsPage {
         border.color: isMacOS ? "transparent" : Qt.rgba(tint.r, tint.g, tint.b, 0.5)
         Text {
             id: pillText
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: parent.label
             font.pixelSize: 11
@@ -120,14 +121,14 @@ SettingsPage {
                 width: 80; height: 28; radius: 8
                 color: isMacOS ? "transparent" : revertMouse.pressed ? Qt.rgba(1, 1, 1, 0.12) : revertMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
                 border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                Text { anchors.centerIn: parent; text: "Revert"; font.pixelSize: 13; color: isMacOS ? MacColors.accent : "white" }
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: "Revert"; font.pixelSize: 13; color: isMacOS ? MacColors.accent : "white" }
                 MouseArea { id: revertMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: applyRow.revert() }
             }
             Rectangle {
                 width: 80; height: 28; radius: 8
                 opacity: applyRow.edited ? 1 : 0.4
                 color: isMacOS ? (applyMouse.pressed ? Qt.rgba(1, 1, 1, 0.36) : MacColors.control) : applyMouse.pressed ? "#0060cc" : "#0a7cff"
-                Text { anchors.centerIn: parent; text: "Apply"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: "Apply"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
                 MouseArea { id: applyMouse; anchors.fill: parent; enabled: applyRow.edited; cursorShape: Qt.PointingHandCursor; onClicked: applyRow.apply() }
             }
         }
@@ -142,6 +143,7 @@ SettingsPage {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: !page.hw.ctrlSupported
         width: parent.width
         wrapMode: Text.WordWrap

@@ -70,6 +70,11 @@ pub struct DspiCore {
     /// The device lock held for an IR learn, from arm to its result
     /// (macOS dbbab79): another console cannot rewrite the IR setup mid-learn
     pub(crate) ir_learn_lock: Option<link::client::lock::DeviceLockGuard>,
+    /// Our own preset load already re-read the state: the BULK_INVALIDATED
+    /// (source PRESET) it causes needs no second read (macOS
+    /// `suppressDeviceResync`). Set by `load_preset`, taken by the first
+    /// such notification, ignored once stale.
+    pub(crate) own_load_refreshed: Option<std::time::Instant>,
     hotplug_callback: Option<(DeviceEventCallback, *mut c_void)>,
 }
 
@@ -87,6 +92,7 @@ impl DspiCore {
             pin_map: pinmap::PinMapStore::default(),
             state_epoch: 0,
             ir_learn_lock: None,
+            own_load_refreshed: None,
             hotplug_callback: None,
         }
     }
@@ -359,7 +365,30 @@ pub extern "C" fn dspi_is_connected(core: *const FfiCore) -> bool {
 /// device could not be talked to; check `DspState.compat` for compatibility.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_all(core: *mut FfiCore) -> bool {
-    with_core(core, |c| c.fetch_all().is_ok())
+    // A board behind a hub or on Wi-Fi: dozens of round trips at up to a
+    // second each, read into a copy of the state without the core's lock
+    // (the UI's getters would wait on every one), then swapped in unless
+    // another board was opened meanwhile
+    let reader = with_core(core, |c| {
+        let dm = c.device_manager.remote_reader()?;
+        let generation = c.device_manager.transport()?.generation();
+        let mut scratch = DspiCore::new();
+        scratch.device_manager = dm;
+        scratch.state = c.state.clone();
+        Some((scratch, generation))
+    });
+    let Some((mut scratch, generation)) = reader else {
+        return with_core(core, |c| c.fetch_all().is_ok());
+    };
+    let r = scratch.fetch_all();
+    let state = std::mem::take(&mut scratch.state);
+    with_core(core, |c| {
+        if c.device_manager.transport().map(|t| t.generation()) != Some(generation) {
+            return false;
+        }
+        c.state = state;
+        r.is_ok()
+    })
 }
 
 /// Let the calling thread's reads over a hub or Wi-Fi wait a second at most,
@@ -943,13 +972,15 @@ pub extern "C" fn dspi_fetch_upmix_status(core: *mut FfiCore, out: *mut UpmixSta
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_upmix_status() {
+    // Read without the core's lock (a worker polls it over a hub or Wi-Fi)
+    let Some(dev) = device_of(core) else { return false };
+    match commands::read_upmix_status(&dev) {
         Ok(st) => {
             unsafe { *out = st };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Set parameter `id` (UPMIX_PARAM_*, 0..17) of upmixer profile `profile`.
@@ -1048,13 +1079,14 @@ pub extern "C" fn dspi_fetch_subharm_headroom(core: *mut FfiCore, out_db: *mut f
     if out_db.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_subharm_headroom() {
+    let Some(dev) = device_of(core) else { return false };
+    match commands::read_subharm_headroom(&dev) {
         Ok(db) => {
             unsafe { *out_db = db };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Synthesized sub peak per output, 0..1. `out` must hold MAX_OUTPUTS floats.
@@ -1063,13 +1095,17 @@ pub extern "C" fn dspi_fetch_subharm_meter(core: *mut FfiCore, out: *mut f32) ->
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_subharm_meter() {
+    // Read without the core's lock (a worker polls it over a hub or Wi-Fi)
+    let Some((dev, n)) = with_core(core, |c| c.dev().ok().map(|d| (d, c.state.num_output_channels as usize))) else {
+        return false;
+    };
+    match commands::read_subharm_meter(&dev, n) {
         Ok(m) => {
             unsafe { std::slice::from_raw_parts_mut(out, MAX_OUTPUTS) }.copy_from_slice(&m);
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Set tube parameter `idx` (TUBE_PARAM_*).
@@ -1385,6 +1421,19 @@ pub extern "C" fn dspi_process_notifications(core: *mut FfiCore, out: *mut notif
     }
 }
 
+/// `dspi_process_notifications` for the batch held back while a device
+/// backup or restore ran. Those packets are stale: the run's own preset
+/// loads announced them and it kept the baseline itself, so a preset load
+/// among them re-reads the state but does not make it the baseline (that
+/// would mark the unsaved changes the run put back as saved).
+#[no_mangle]
+pub extern "C" fn dspi_process_stale_notifications(core: *mut FfiCore, out: *mut notify::NotifyResult) {
+    let r = with_core(core, |c| c.process_notifications_keeping_baseline());
+    if !out.is_null() {
+        unsafe { *out = r };
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // FFI — Spectrum analyser
 // ═══════════════════════════════════════════════════════════════════
@@ -1613,13 +1662,14 @@ pub extern "C" fn dspi_fetch_latency_status(core: *mut FfiCore, out: *mut Latenc
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_latency_status() {
+    let Some(dev) = device_of(core) else { return false };
+    match commands::read_latency_status(&dev) {
         Ok(s) => {
             unsafe { *out = s };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Select an output latency option (stored and applied by the device on
@@ -1835,7 +1885,36 @@ pub extern "C" fn dspi_filters_import(core: *mut FfiCore, text: *const c_char, w
 /// error; firmware without control surfaces reads as unsupported.
 #[no_mangle]
 pub extern "C" fn dspi_cs_fetch(core: *mut FfiCore) -> bool {
-    with_core(core, |c| c.cs_fetch_all().is_ok())
+    cs_detached(core, "refresh", |io| io.cs_fetch_all().map(|_| serde_json::Value::Null)).is_ok()
+}
+
+/// A Control Surfaces device operation without the core's lock: on a copy of
+/// the state and the board's handle, put back after unless another board was
+/// opened meanwhile. The GUI runs these on a worker, one at a time (macOS
+/// reads and writes them off the main thread); the UI's getters never wait
+/// on the ~180 round trips of a full read over Wi-Fi or a hub.
+fn cs_detached(
+    core: *mut FfiCore, kind: &str, f: impl FnOnce(&mut cs::CsIo) -> transport::Result<serde_json::Value>,
+) -> transport::Result<serde_json::Value> {
+    let (dev, mut copy) = with_core(core, |c| c.dev().map(|d| (d, c.cs.clone())))?;
+    let generation = dev.generation();
+    let r = f(&mut cs::CsIo { dev: &dev, cs: &mut copy });
+    with_core(core, |c| {
+        if c.dev().ok().map(|d| d.generation()) != Some(generation) {
+            return;
+        }
+        // What notifications changed meanwhile stays: the IR learn result,
+        // and the aux outputs unless this operation read or wrote them
+        let learn = c.cs.learn;
+        let (aux_state, aux_level) = (c.cs.aux_state, c.cs.aux_level);
+        c.cs = copy;
+        c.cs.learn = learn;
+        if !matches!(kind, "refresh" | "save" | "revert" | "binding" | "auxRead" | "auxState" | "auxLevel") {
+            c.cs.aux_state = aux_state;
+            c.cs.aux_level = aux_level;
+        }
+    });
+    r
 }
 
 /// The control surfaces configuration as JSON (see cs::cs_snapshot).
@@ -1850,10 +1929,19 @@ pub extern "C" fn dspi_cs_snapshot(core: *mut FfiCore, buf: *mut c_char, len: u3
 #[no_mangle]
 pub extern "C" fn dspi_cs_apply(core: *mut FfiCore, op: *const c_char, buf: *mut c_char, len: u32) -> u32 {
     let out = match serde_json::from_str::<serde_json::Value>(c_str(op).unwrap_or("")) {
-        Ok(v) => match with_core(core, |c| c.cs_apply(&v)) {
-            Ok(r) => r,
-            Err(e) => serde_json::json!({ "ok": false, "error": format!("{e}") }),
-        },
+        Ok(v) => {
+            let kind = v.get("op").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            // The catalogue needs no device; the IR learn keeps the core's
+            // device lock field, so it runs on the core
+            let r = match kind.as_str() {
+                "catalog" | "learnArm" | "learnCancel" | "learnRead" => with_core(core, |c| c.cs_apply(&v)),
+                _ => cs_detached(core, &kind, |io| io.apply(&v)),
+            };
+            match r {
+                Ok(r) => r,
+                Err(e) => serde_json::json!({ "ok": false, "error": format!("{e}") }),
+            }
+        }
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e}") }),
     };
     copy_text(&out.to_string(), buf, len)
@@ -2057,3 +2145,44 @@ pub use stats::{
 };
 pub use siggen::{SIGGEN_CTL_START, SIGGEN_CTL_STOP, SIGGEN_CTL_STOP_NOW, SIGGEN_FLAG_DECORR, SIGGEN_FLAG_RAW, SIGGEN_FLAG_WALK, SIGGEN_TYPE_COUNT};
 pub use rta::{RTA_FLOOR_DB, RTA_MAX_BANDS, RTA_MAX_BINS, RTA_MAX_CHANNELS, RTA_TAP_INPUT, RTA_TAP_OUTPUT};
+
+#[cfg(test)]
+mod ffi_lock_tests {
+    use super::*;
+    use crate::transport::mock::MockTransport;
+    use crate::transport::{Dir, TransportCaps};
+    use std::time::{Duration, Instant};
+
+    /// A board behind a hub or on Wi-Fi is read without the core's lock:
+    /// the UI's getters answer at once while its slow reads go on, and the
+    /// state read is swapped in at the end (review m8).
+    #[test]
+    fn a_remote_state_load_leaves_the_core_free() {
+        let t = MockTransport::new(|r| {
+            if r.dir == Dir::Get && r.id() == crate::registry::vc::SYS::PLATFORM.id {
+                return Ok(vec![1, 1, 0x16, 9, 1, 7, 3]);
+            }
+            // Every read is slow, as over a poor link
+            std::thread::sleep(Duration::from_millis(15));
+            Ok(vec![0; r.w_length as usize])
+        });
+        *t.caps.lock().unwrap() = TransportCaps { is_remote: true, ..TransportCaps::default() };
+        *t.bulk.lock().unwrap() = crate::protocol::tests::v38_image();
+        let core = dspi_core_new();
+        with_core(core, |c| c.device_manager.attach_remote(t.clone(), "TESTSERIAL"));
+        let addr = core as usize;
+        let worker = std::thread::spawn(move || dspi_fetch_all(addr as *mut FfiCore));
+        std::thread::sleep(Duration::from_millis(50));
+        let mut slowest = Duration::ZERO;
+        while !worker.is_finished() {
+            let start = Instant::now();
+            let _ = dspi_is_connected(core);
+            slowest = slowest.max(start.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.join().unwrap(), "the load read the board");
+        assert!(slowest < Duration::from_millis(50), "a getter waited {slowest:?}");
+        assert_eq!(with_core(core, |c| c.state.compat), crate::state::COMPAT_OK);
+        dspi_core_free(core);
+    }
+}

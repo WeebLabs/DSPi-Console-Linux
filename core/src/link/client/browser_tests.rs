@@ -149,6 +149,28 @@ fn a_browsed_hub_is_listed_once_resolved_and_dropped_on_goodbye() {
     assert!(wait_until(WAIT, || r.ids().is_empty()));
 }
 
+/// A flood of announcements is followed only up to the cap: the list and
+/// the resolves stay bounded, and a hub is followed again once room is made.
+#[test]
+fn a_flood_of_announced_hubs_is_capped() {
+    let r = rig(None);
+    for i in 0..(MAX_BROWSED_SERVICES + 100) {
+        r.dns.serve(&format!("Spam{i}"), &format!("H{i}"), "192.168.1.20");
+    }
+    r.start();
+    for i in 0..(MAX_BROWSED_SERVICES + 100) {
+        r.dns.emit(BrowseEvent::Added(format!("Spam{i}")));
+    }
+    assert!(wait_until(WAIT, || r.ids().len() == MAX_BROWSED_SERVICES));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(r.ids().len(), MAX_BROWSED_SERVICES);
+    assert_eq!(r.dns.resolves.load(Ordering::SeqCst) as usize, MAX_BROWSED_SERVICES, "the rest are not resolved");
+    r.dns.emit(BrowseEvent::Removed("Spam0".into()));
+    r.dns.emit(BrowseEvent::Added(format!("Spam{}", MAX_BROWSED_SERVICES + 5)));
+    let late = format!("H{}", MAX_BROWSED_SERVICES + 5);
+    assert!(wait_until(WAIT, || r.ids().contains(&late)), "room made is used");
+}
+
 #[test]
 fn this_consoles_own_hub_is_left_out() {
     let r = rig(Some("own-hub"));

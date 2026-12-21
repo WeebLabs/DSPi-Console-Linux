@@ -269,6 +269,7 @@ AppWindow {
 
                     // macOS: measured from the native sidebar, the same at every size
                     Text {
+                        textFormat: Text.PlainText
                         text: group.groupData.title
                         leftPadding: isMacOS ? 4 : 8
                         topPadding: isMacOS ? (index === 0 ? 2 : 14) : 9
@@ -413,6 +414,7 @@ AppWindow {
             MacNavButton { icon: "chev-left"; tip: "Back"; active: settingsWindow.historyIndex > 0; onClicked: settingsWindow.goBack() }
             MacNavButton { icon: "chev-right"; tip: "Forward"; active: settingsWindow.historyIndex < settingsWindow.history.length - 1; onClicked: settingsWindow.goForward() }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 leftPadding: 1.5
                 text: settingsWindow.currentPage ? settingsWindow.currentPage.title : "Settings"

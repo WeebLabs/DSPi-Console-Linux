@@ -102,6 +102,7 @@ Item {
 
     Text {
         id: cpuValue
+        textFormat: Text.PlainText
         anchors.left: track.right
         anchors.leftMargin: 6
         anchors.verticalCenter: parent.verticalCenter
@@ -145,6 +146,7 @@ Item {
         }
 
         Text {
+            textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             // The board's name, else the short name of the Windows Console:
             // "DSPi (last 8 of the serial)"; a long name is cut to fit

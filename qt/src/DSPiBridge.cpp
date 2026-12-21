@@ -87,24 +87,52 @@ DSPiBridge::DSPiBridge(QObject *parent)
     connect(m_latencyTimer, &QTimer::timeout, this, [this]() {
         if (!usable() || m_selectedSerial != m_latencySerial) { m_latencyTimer->stop(); return; }
         if (deviceFlowRunning()) return;
+        if (slowLink()) {
+            // Over a hub or Wi-Fi: on a worker, a tick skipped while one is out
+            if (m_latencyRead.busy(m_loadGeneration)) return;
+            m_latencyRead = { true, m_loadGeneration };
+            FfiCore *core = m_core;
+            const quint64 generation = m_loadGeneration;
+            QThreadPool::globalInstance()->start([this, core, generation]() {
+                dspi_set_thread_reads_capped(true);
+                LatencyStatus st {};
+                const bool read = dspi_fetch_latency_status(core, &st);
+                dspi_set_thread_reads_capped(false);
+                const bool pending = st.pending;
+                QMetaObject::invokeMethod(this, [this, generation, read, pending]() {
+                    if (generation != m_loadGeneration) return;
+                    m_latencyRead.inFlight = false;
+                    if (m_latencyTimer->isActive()) latencyPolled(read, pending);
+                }, Qt::QueuedConnection);
+            });
+            return;
+        }
         LatencyStatus st {};
         const bool read = dspi_fetch_latency_status(m_core, &st);
-        if (++m_latencyPolls < 40 && !(read && !st.pending)) return;
-        m_latencyTimer->stop();
-        dspi_fetch_output_latency(m_core);
-        emit stateChanged();
+        latencyPolled(read, st.pending);
     });
 
     scanDevices();
+}
+
+// One latency status read after a set: done when it is no longer pending
+// (or after 40 polls), then the option table is read again
+void DSPiBridge::latencyPolled(bool read, bool pending)
+{
+    if (++m_latencyPolls < 40 && !(read && !pending)) return;
+    m_latencyTimer->stop();
+    dspi_fetch_output_latency(m_core);
+    emit stateChanged();
 }
 
 DSPiBridge::~DSPiBridge()
 {
     if (m_statusTimer) m_statusTimer->stop();
     if (m_hotplugTimer) m_hotplugTimer->stop();
-    // A remote board's meters are read on the pool: let the read finish
-    // before the core goes
-    QThreadPool::globalInstance()->waitForDone(3000);
+    // Reads run on the pool (a remote board's meters, Stats, Control
+    // Surfaces): every one ends before the core goes. Each is bounded by its
+    // link's timeout; main() has already waited for them.
+    QThreadPool::globalInstance()->waitForDone();
     if (m_core) dspi_core_free(m_core);
 }
 
@@ -425,7 +453,12 @@ QVariantList DSPiBridge::allInputSources() const
         list.append(m);
     };
     add(0, "Audio from the computer", "plug");
-    const int spdif = qBound(1, int(s->spdif_rx_count), 4);
+    // Every S/PDIF input the build has (macOS: multiSpdifSupported ?
+    // spdifInputCount : 1), named whether or not it is in the block now;
+    // until the pin map has read the build's limit, the inputs in the block.
+    // I2S is listed unconditionally: every V38 build answers I2S_RX_PIN
+    const int limit = m_pinMap.value(QStringLiteral("spdifLimit")).toInt();
+    const int spdif = qBound(1, limit > 0 ? limit : int(s->spdif_rx_count), 4);
     for (int k = 0; k < spdif; k++) {
         const int pin = s->spdif_rx_pins[k];
         add(k == 0 ? 1 : 3 + k, pin != 0xFF ? QString("Receiver on GPIO %1").arg(pin) : QStringLiteral("S/PDIF receiver"), "input");
@@ -530,7 +563,15 @@ void DSPiBridge::processNotifications()
     m_notifyDeferred = false;
     m_lastNotify.restart();
     NotifyResult r = {};
-    dspi_process_notifications(m_core, &r);
+    // What a backup or restore's own preset loads announced is stale: the run
+    // kept the baseline itself, and taking a preset load among these as the
+    // preset would mark the unsaved changes it put back as saved
+    if (m_staleNotifications) {
+        m_staleNotifications = false;
+        dspi_process_stale_notifications(m_core, &r);
+    } else {
+        dspi_process_notifications(m_core, &r);
+    }
     emit notificationsArrived();
     if (r.flags & NOTIFY_SIGGEN) emit siggenNotified();
     // The S/PDIF format or decode state moved: the event carries four bytes,
@@ -1596,6 +1637,7 @@ void DSPiBridge::finishLoad(const QString &serial, bool ok, bool attempted) {
     markAllDirty();
 
     // Show the first input pair and every enabled output on the graph
+    m_layoutDecoding = false;
     for (int ch = 0; ch < kAppChannelCount; ch++) {
         int out = outputOf(ch);
         m_channelVisible[ch] = (ch < 2) || (out >= 0 && state()->output_enabled[out]);
@@ -1730,8 +1772,12 @@ void DSPiBridge::setDeviceFlowRunning(bool on)
 {
     if (on == m_deviceFlowRunning) return;
     m_deviceFlowRunning = on;
-    // What the device announced meanwhile is handled now
-    if (!on && m_notifyDeferred) scheduleNotifications();
+    // What the device announced meanwhile is handled now, as stale (the run's
+    // own preset loads), before anything announced after the run joins it
+    if (!on && m_notifyDeferred) {
+        m_staleNotifications = true;
+        processNotifications();
+    }
 }
 
 // A remote load ends (finished, superseded or the device left): notifications
@@ -2046,10 +2092,8 @@ QVariantList DSPiBridge::floatList(const float *v, int n) {
     return list;
 }
 
-QVariantMap DSPiBridge::fetchUpmixStatus() {
+static QVariantMap upmixStatusMap(const UpmixStatus &st) {
     QVariantMap m;
-    UpmixStatus st = {};
-    if (!upmixSupported() || !dspi_fetch_upmix_status(m_core, &st)) return m;
     m["active"] = st.active;
     m["parkedReason"] = st.parked_reason;
     m["correlation"] = st.correlation;
@@ -2058,8 +2102,40 @@ QVariantMap DSPiBridge::fetchUpmixStatus() {
     m["rsGain"] = st.rs_gain;
     m["activeProfile"] = int(st.active_profile);
     m["genClip"] = st.gen_clip;
-    m["genPeak"] = floatList(st.gen_peak, 7);
+    QVariantList peaks;
+    for (int i = 0; i < 7; i++) peaks.append(st.gen_peak[i]);
+    m["genPeak"] = peaks;
     return m;
+}
+
+// The Upmixer window's telemetry (its 60 ms timer). On USB a read at once;
+// over a hub or Wi-Fi the last result, with the next read on a worker, one at
+// a time (macOS reads it on its poll queue): a slow link never holds the UI
+QVariantMap DSPiBridge::fetchUpmixStatus() {
+    if (!upmixSupported()) return QVariantMap();
+    if (slowLink()) {
+        if (!m_upmixRead.busy(m_loadGeneration)) {
+            m_upmixRead = { true, m_loadGeneration };
+            FfiCore *core = m_core;
+            const quint64 generation = m_loadGeneration;
+            QThreadPool::globalInstance()->start([this, core, generation]() {
+                dspi_set_thread_reads_capped(true);
+                UpmixStatus st = {};
+                const bool ok = dspi_fetch_upmix_status(core, &st);
+                dspi_set_thread_reads_capped(false);
+                QMetaObject::invokeMethod(this, [this, generation, ok, st]() {
+                    if (generation != m_loadGeneration) return;
+                    m_upmixRead.inFlight = false;
+                    m_upmixStatus = ok ? upmixStatusMap(st) : QVariantMap();
+                }, Qt::QueuedConnection);
+            });
+        }
+        if (m_upmixRead.generation != m_loadGeneration) return QVariantMap();
+        return m_upmixStatus;
+    }
+    UpmixStatus st = {};
+    if (!dspi_fetch_upmix_status(m_core, &st)) return QVariantMap();
+    return upmixStatusMap(st);
 }
 
 // ── Upmixer v2 ──
@@ -2280,7 +2356,27 @@ void DSPiBridge::bitstreamFetched() {
         m_wasDecoding = decodeActive();
         refreshOutputLatency();
     }
+    const bool flag = b.flags & SPDIF_BS_FLAG_DECODE_ACTIVE;
+    if (flag != m_layoutDecoding) {
+        m_layoutDecoding = flag;
+        const auto *st = state();
+        if (st->input_source == 1 || (st->input_source >= 4 && st->input_source <= 6)) emit defaultVisibilityReset();
+    }
     emit stateChanged();
+}
+
+void DSPiBridge::applyDefaultVisibility()
+{
+    // A decoded stream fills six inputs; other sources show their first pair
+    const int inputs = qMin(int(state()->num_input_channels), decodeActive() ? 6 : 2);
+    bool changed = false;
+    for (int ch = 0; ch < kAppChannelCount; ch++) {
+        const int in = inputOf(ch), out = outputOf(ch);
+        const bool on = (in >= 0 && in < inputs) || (out >= 0 && state()->output_enabled[out]);
+        changed |= m_channelVisible[ch] != on;
+        m_channelVisible[ch] = on;
+    }
+    if (changed) emit magnitudesChanged();
 }
 
 QVariant DSPiBridge::fetchSubharmHeadroom() {
@@ -2289,10 +2385,33 @@ QVariant DSPiBridge::fetchSubharmHeadroom() {
     return db;
 }
 
+// The synth window's meter (its 100 ms timer): as fetchUpmixStatus
 QVariantList DSPiBridge::fetchSubharmMeter() {
+    if (!usable()) return QVariantList();
+    const int n = state()->num_output_channels;
+    if (slowLink()) {
+        if (!m_subharmRead.busy(m_loadGeneration)) {
+            m_subharmRead = { true, m_loadGeneration };
+            FfiCore *core = m_core;
+            const quint64 generation = m_loadGeneration;
+            QThreadPool::globalInstance()->start([this, core, generation, n]() {
+                dspi_set_thread_reads_capped(true);
+                std::array<float, MAX_OUTPUTS> m {};
+                const bool ok = dspi_fetch_subharm_meter(core, m.data());
+                dspi_set_thread_reads_capped(false);
+                QMetaObject::invokeMethod(this, [this, generation, ok, m, n]() {
+                    if (generation != m_loadGeneration) return;
+                    m_subharmRead.inFlight = false;
+                    m_subharmMeter = ok ? floatList(m.data(), n) : QVariantList();
+                }, Qt::QueuedConnection);
+            });
+        }
+        if (m_subharmRead.generation != m_loadGeneration) return QVariantList();
+        return m_subharmMeter;
+    }
     float m[MAX_OUTPUTS] = {};
-    if (!usable() || !dspi_fetch_subharm_meter(m_core, m)) return QVariantList();
-    return floatList(m, state()->num_output_channels);
+    if (!dspi_fetch_subharm_meter(m_core, m)) return QVariantList();
+    return floatList(m, n);
 }
 
 void DSPiBridge::setPsybassOutputMask(int mask) {

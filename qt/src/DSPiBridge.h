@@ -625,6 +625,9 @@ public:
 
     // Channel visibility for graph (app ids)
     Q_INVOKABLE bool channelVisible(int ch) const;
+    // The dashboard's default curves (macOS applyDefaultVisibility): every
+    // active input and every enabled output
+    Q_INVOKABLE void applyDefaultVisibility();
     Q_INVOKABLE void setChannelVisible(int ch, bool visible);
 
 signals:
@@ -643,6 +646,9 @@ signals:
     void deviceArrived(const QString &serial);
     void deviceDeparted(const QString &serial);
     void magnitudesChanged();
+    // The input channel set changed (S/PDIF decoding started or stopped):
+    // the dashboard re-derives its curves, a channel page drops its snapshot
+    void defaultVisibilityReset();
     void dacMuteApplied(bool accepted);
     void noticeChanged();
     void ctrlIfaceApplied(int which, int status);
@@ -679,6 +685,7 @@ private:
     quint64 m_loadGeneration = 0;      // bumps on every load: stale async reads are dropped
     bool m_statusInFlight = false;     // a remote meter read is running
     bool m_deviceFlowRunning = false;  // a backup or restore holds the core
+    bool m_staleNotifications = false; // the next batch is what the run held back
     bool m_loading = false;            // a worker reads a remote board's state
     bool m_notifyDeferred = false;     // notifications waited for the gate above
     void endLoading();
@@ -736,6 +743,9 @@ private:
     int m_pollTick = 0;
     int m_decodeTick = 0;      // decimates the bitstream re-read (16 polls)
     bool m_wasDecoding = false;
+    // The decode flag the curve defaults last followed (macOS
+    // publishBitstreamStatus): two inputs become six or back
+    bool m_layoutDecoding = false;
     QByteArray m_bitstreamShown;  // the bitstream fields the pages last showed
 
     struct ChannelClip {
@@ -775,6 +785,18 @@ private:
     QTimer *m_latencyTimer = nullptr;  // polls a latency change until applied
     int m_latencyPolls = 0;
     QString m_latencySerial;
+    // Reads a window's timer asks for over a hub or Wi-Fi: on a worker, one
+    // at a time per kind, their results dropped when the board changed
+    struct AsyncRead {
+        bool inFlight = false;
+        quint64 generation = 0;
+        bool busy(quint64 g) const { return inFlight && generation == g; }
+    };
+    AsyncRead m_upmixRead, m_subharmRead, m_latencyRead;
+    QVariantMap m_upmixStatus;          // the last upmixer telemetry read that way
+    QVariantList m_subharmMeter;        // and the last synth meter
+    bool slowLink() const { return m_isRemote || m_onWifi; }
+    void latencyPolled(bool read, bool pending);
 };
 
 #endif // DSPIBRIDGE_H

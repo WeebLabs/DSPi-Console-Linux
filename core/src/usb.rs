@@ -8,7 +8,7 @@
 //! all go through `transport::Transport`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -84,11 +84,30 @@ struct Delivery {
     /// The local UI is on this board (not on one reached through a hub
     /// while this one stays shared).
     local: AtomicBool,
+    /// A request of the local UI was refused while another console held the
+    /// hub's lock: what it changed meanwhile (a restore, say) was announced
+    /// while the UI could not read it.
+    refused: AtomicBool,
 }
 
 impl Delivery {
     fn tap(&self) -> Option<Arc<dyn LinkTap>> {
         self.tap.lock().unwrap().clone()
+    }
+
+    /// The hub's say over a request of the local UI. The first one let
+    /// through after a refusal re-reads the whole state (a synthetic
+    /// BULK_INVALIDATED): the notifications the lock holder's writes raised
+    /// arrived while the UI's re-read was refused, so its state can be stale.
+    fn admit_local(&self, req: &CmdRequest) -> LocalAdmission {
+        let Some(tap) = self.tap() else { return LocalAdmission::Run };
+        let a = tap.admit_local(req);
+        if a == LocalAdmission::Locked {
+            self.refused.store(true, Ordering::SeqCst);
+        } else if self.refused.swap(false, Ordering::SeqCst) && self.local.load(Ordering::SeqCst) {
+            self.sink.deliver(&crate::wifi::controller::RESYNC_PACKET, 0);
+        }
+        a
     }
 
     /// One packet from the endpoint (keep-alives already dropped).
@@ -136,8 +155,10 @@ pub struct UsbTransport {
     handle: Arc<DeviceHandle<GlobalContext>>,
     /// The device lock: one request at a time, held across a chunked bulk
     /// session (any other vendor request would tear it down on the device)
-    /// and across a STALL and its SYS.LAST_RESULT read.
-    bus: Mutex<()>,
+    /// and across a STALL and its SYS.LAST_RESULT read. Taken in turn: a
+    /// worker's run of reads (a Control Surfaces refresh) lets the UI's
+    /// status poll in between, rather than winning the lock back each time.
+    bus: FairLock,
     inner: Mutex<Inner>,
     generation: u64,
     connected: AtomicBool,
@@ -146,6 +167,40 @@ pub struct UsbTransport {
     legacy_vid: bool,
     reader: Mutex<Option<NotifyReader>>,
     delivery: Arc<Delivery>,
+}
+
+/// A lock handed over in the order it was asked for (a ticket lock). A plain
+/// mutex lets the thread that just released it take it again at once, so a
+/// thread issuing requests back to back can hold the bus for its whole run
+/// while another waits for one request.
+#[derive(Default)]
+pub(crate) struct FairLock {
+    /// (next ticket, ticket being served)
+    turn: Mutex<(u64, u64)>,
+    cv: Condvar,
+}
+
+pub(crate) struct FairGuard<'a>(&'a FairLock);
+
+impl FairLock {
+    pub(crate) fn lock(&self) -> FairGuard<'_> {
+        let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = t.0;
+        t.0 += 1;
+        while t.1 != mine {
+            t = self.cv.wait(t).unwrap_or_else(|e| e.into_inner());
+        }
+        FairGuard(self)
+    }
+}
+
+impl Drop for FairGuard<'_> {
+    fn drop(&mut self) {
+        let mut t = self.0.turn.lock().unwrap_or_else(|e| e.into_inner());
+        t.1 += 1;
+        drop(t);
+        self.0.cv.notify_all();
+    }
 }
 
 fn status_for(e: rusb::Error) -> VcStatus {
@@ -168,7 +223,7 @@ impl UsbTransport {
     pub fn open(handle: DeviceHandle<GlobalContext>, legacy_vid: bool, sink: Arc<dyn NotificationSink>, local: bool) -> Arc<Self> {
         let t = Arc::new(Self {
             handle: Arc::new(handle),
-            bus: Mutex::new(()),
+            bus: FairLock::default(),
             inner: Mutex::new(Inner { protocol: ProtocolState::Unknown, commands: None }),
             generation: next_generation(),
             connected: AtomicBool::new(true),
@@ -179,6 +234,7 @@ impl UsbTransport {
                 writers: Mutex::new(WriterFifo::default()),
                 tap: Mutex::new(None),
                 local: AtomicBool::new(local),
+                refused: AtomicBool::new(false),
             }),
         });
         for delay in OPEN_PROBE_DELAYS_MS {
@@ -209,7 +265,7 @@ impl UsbTransport {
 
     /// One request of `session` under the bus lock, recorded as a writer.
     fn exec_recorded(&self, req: &CmdRequest, session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = self.bus.lock();
         let token = self.delivery.record(req, session);
         let r = self.exec_locked(req);
         if r.is_err() {
@@ -221,17 +277,14 @@ impl UsbTransport {
     /// The hub's checks for a command of the local UI, when it shares this
     /// board.
     fn admit_local(&self, req: &CmdRequest) -> LocalAdmission {
-        match self.delivery.tap() {
-            Some(tap) => tap.admit_local(req),
-            None => LocalAdmission::Run,
-        }
+        self.delivery.admit_local(req)
     }
 
     /// STORE.ALL_PARAMS_CHUNK GETs at offsets 0, 2048, ... under one hold of
     /// the device lock. Offset 0 snapshots the parameters on the device.
     fn read_bulk_unchecked(&self, len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
         let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = self.bus.lock();
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             let off = out.len();
@@ -248,7 +301,7 @@ impl UsbTransport {
 
     fn write_bulk_recorded(&self, blob: &[u8], session: SessionId) -> VcStatus {
         let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        let _bus = self.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = self.bus.lock();
         // One image, one BULK_INVALIDATED (source BULK_SET) once the last
         // chunk lands: one writer.
         let token = self.delivery.record(&CmdRequest::set(&vc::STORE::ALL_PARAMS, 0, &[]), session);
@@ -566,15 +619,20 @@ mod tests {
         }
     }
 
+    /// The origins it heard; the hub's lock held by another console.
     #[derive(Default)]
-    struct Tap(Mutex<Vec<SessionId>>);
+    struct Tap(Mutex<Vec<SessionId>>, AtomicBool);
 
     impl LinkTap for Tap {
         fn notification(&self, _packet: &[u8], origin: SessionId) {
             self.0.lock().unwrap().push(origin);
         }
         fn admit_local(&self, _req: &CmdRequest) -> LocalAdmission {
-            LocalAdmission::Run
+            if self.1.load(Ordering::SeqCst) {
+                LocalAdmission::Locked
+            } else {
+                LocalAdmission::Run
+            }
         }
         fn acquire_local_lock(&self, _timeout: Duration) -> bool {
             true
@@ -594,6 +652,7 @@ mod tests {
             writers: Mutex::new(WriterFifo::default()),
             tap: Mutex::new(Some(tap.clone() as Arc<dyn LinkTap>)),
             local: AtomicBool::new(local),
+            refused: AtomicBool::new(false),
         };
         (d, sink, tap)
     }
@@ -624,6 +683,26 @@ mod tests {
         assert!(sink.delivered.lock().unwrap().is_empty());
         assert_eq!(*sink.recorded.lock().unwrap(), 0, "nor the Interrupt Monitor");
         assert_eq!(tap.0.lock().unwrap().len(), 1);
+    }
+
+    /// While another console holds the hub's lock the local UI's re-reads
+    /// are refused; once one gets through, the state is read again once.
+    #[test]
+    fn the_first_request_after_a_lock_refusal_re_reads_the_state() {
+        let (d, sink, tap) = delivery(true);
+        let get = CmdRequest::get(&vc::ROUTE::MASTER_VOLUME, 0, 4);
+        assert_eq!(d.admit_local(&get), LocalAdmission::Run);
+        assert!(sink.delivered.lock().unwrap().is_empty(), "no refusal, no re-read");
+        tap.1.store(true, Ordering::SeqCst);
+        assert_eq!(d.admit_local(&get), LocalAdmission::Locked);
+        assert_eq!(d.admit_local(&get), LocalAdmission::Locked);
+        assert!(sink.delivered.lock().unwrap().is_empty(), "not while the lock is held");
+        tap.1.store(false, Ordering::SeqCst);
+        assert_eq!(d.admit_local(&get), LocalAdmission::Run);
+        assert_eq!(d.admit_local(&get), LocalAdmission::Run);
+        let got = sink.delivered.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "one re-read");
+        assert_eq!((got[0].0[1], got[0].1), (0x03, 0), "a BULK_INVALIDATED of nobody's");
     }
 
     #[test]
@@ -658,5 +737,49 @@ mod tests {
         // A record of another request, or no answer, is no reason
         assert_eq!(refusal_reason_with(&req, &paged, |_| Ok(vec![0xFF, 0xFF, 0, 0x14, 0, 0, 0, 0])), VcStatus::Error);
         assert_eq!(refusal_reason_with(&req, &paged, |_| Err(())), VcStatus::Error);
+    }
+}
+
+#[cfg(test)]
+mod fair_lock_tests {
+    use super::FairLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// How many holds a thread taking `lock` back to back gets in while
+    /// another asks for it once, worst of 20 asks.
+    fn holds_while_waiting<G>(lock: impl Fn() -> G + Send + Sync + 'static) -> u64 {
+        let lock = Arc::new(lock);
+        let stop = Arc::new(AtomicBool::new(false));
+        let holds = Arc::new(AtomicU64::new(0));
+        let (l, s, h) = (Arc::clone(&lock), Arc::clone(&stop), Arc::clone(&holds));
+        let busy = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                let _g = l();
+                std::thread::sleep(Duration::from_millis(2));
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let mut worst = 0;
+        for _ in 0..20 {
+            let before = holds.load(Ordering::SeqCst);
+            drop(lock());
+            worst = worst.max(holds.load(Ordering::SeqCst) - before);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        stop.store(true, Ordering::SeqCst);
+        busy.join().unwrap();
+        worst
+    }
+
+    /// A thread taking the lock back to back does not starve one that asks
+    /// once: it gets its turn after the hold in progress.
+    #[test]
+    fn a_waiter_gets_its_turn_between_back_to_back_holds() {
+        let lock: &'static FairLock = Box::leak(Box::new(FairLock::default()));
+        let worst = holds_while_waiting(move || lock.lock());
+        assert!(worst <= 2, "the other thread held it {worst} times meanwhile");
     }
 }

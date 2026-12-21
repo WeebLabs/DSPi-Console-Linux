@@ -61,6 +61,7 @@ Rectangle {
     // Channel name (or the in-place rename field)
     Text {
         id: nameText
+        textFormat: Text.PlainText
         visible: !renaming
         text: channelName
         // Name column as on macOS (72 + 4 gap), so meters line up close to the names
@@ -127,6 +128,7 @@ Rectangle {
 
         Text {
             id: pillText
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: descriptor
             font.pixelSize: 10

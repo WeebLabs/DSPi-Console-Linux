@@ -474,6 +474,126 @@ fn resync_reason_one_is_sent_when_the_device_comes_back() {
     assert!(drain(&local).is_empty(), "the local UI re-reads on attach by itself");
 }
 
+// ── One device, two links (spec 9.1.2) ──
+
+fn wifi_info(d: &FakeHubDevice) -> HubDeviceInfo {
+    let mut info = d.info();
+    info.link = crate::link::messages::LinkKind::Wifi;
+    info
+}
+
+#[test]
+fn a_failover_to_wifi_keeps_the_handle_and_says_changed_and_resync_not_removed() {
+    let r = rig();
+    let events = boxed::<RegistryEvent>();
+    let e = Arc::clone(&events);
+    let remote = r.hub.open_session(
+        Role::Control,
+        None,
+        None,
+        SessionCallbacks {
+            device_event: Some(Arc::new(move |ev: &RegistryEvent| e.lock().unwrap().push(ev.clone()))),
+            ..Default::default()
+        },
+    );
+    let usb = device("E46058388B1A2E2C");
+    r.hub.attach_device(usb.clone());
+    let handle = r.hub.attached_handle().unwrap();
+    assert_eq!(r.hub.acquire_lock(remote.id(), handle, Duration::from_secs(30)), LinkStatus::OK);
+    drain(&remote);
+    events.lock().unwrap().clear();
+
+    // USB unplugged: the link is taken away while the failover runs.
+    assert!(r.hub.switch_link(None, usb.info()));
+    assert!(r.hub.attached_link_is_empty());
+    assert!(!usb.has_sink(), "the old link no longer reaches the hub");
+    assert_eq!(r.hub.run(get_levels(handle), remote.id(), WAIT).status, LinkStatus::NO_DEVICE);
+    assert_eq!(r.hub.shared_devices().len(), 1, "still listed during the failover window");
+    assert!(events.lock().unwrap().is_empty());
+
+    // Reached over Wi-Fi: same handle, link "wifi", RESYNC 1, lock kept.
+    let wifi = device("E46058388B1A2E2C");
+    assert!(r.hub.switch_link(Some(wifi.clone()), wifi_info(&wifi)));
+    assert_eq!(r.hub.attached_handle(), Some(handle));
+    let ev = events.lock().unwrap().clone();
+    assert!(
+        matches!(ev.as_slice(), [RegistryEvent::Changed(d)] if d.handle == handle && d.to_device_info().link == Some(crate::link::messages::LinkKind::Wifi)),
+        "{ev:?}"
+    );
+    assert!(drain(&remote).contains(&RelayItem::Resync(ResyncFrame { handle, reason: resync_reason::DEVICE_REATTACHED })));
+    assert_eq!(r.hub.run(get_levels(handle), remote.id(), WAIT).status, LinkStatus::OK);
+    assert!(wifi.command_ids().contains(&cmd::MEAS_LEVELS), "commands now go over Wi-Fi");
+    assert!(!usb.command_ids().contains(&cmd::MEAS_LEVELS));
+    assert_eq!(r.hub.registry.device_by_serial("E46058388B1A2E2C").unwrap().locked_by, Some(remote.id()));
+    wifi.notify(&param_changed(1, 16, &[0; 4], 0));
+    assert_eq!(notifies(&remote).len(), 1, "the Wi-Fi link's events are relayed");
+
+    // And back to USB.
+    events.lock().unwrap().clear();
+    let usb2 = device("E46058388B1A2E2C");
+    assert!(r.hub.switch_link(Some(usb2.clone()), usb2.info()));
+    assert!(!wifi.has_sink());
+    assert!(matches!(events.lock().unwrap().as_slice(), [RegistryEvent::Changed(d)] if d.to_device_info().link == Some(crate::link::messages::LinkKind::Usb)));
+    assert_eq!(r.hub.attached_handle(), Some(handle));
+}
+
+#[test]
+fn switching_the_link_of_another_board_changes_nothing() {
+    let r = rig();
+    let usb = device("AAAA000000000001");
+    r.hub.attach_device(usb.clone());
+    let other = device("BBBB000000000001");
+    assert!(!r.hub.switch_link(Some(other.clone()), other.info()));
+    assert!(usb.has_sink() && !other.has_sink());
+    let r2 = rig();
+    assert!(!r2.hub.switch_link(Some(other.clone()), other.info()), "nothing attached");
+}
+
+#[test]
+fn a_command_queued_for_the_old_link_is_not_sent_on_the_new_one() {
+    let r = rig();
+    let usb = device("E46058388B1A2E2C");
+    r.hub.attach_device(usb.clone());
+    let handle = r.hub.attached_handle().unwrap();
+    let remote = open(&r.hub, Role::Control);
+    usb.close_gate();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx2 = tx.clone();
+    r.hub.submit(get_levels(handle), remote.id(), Box::new(move |resp| tx.send(resp.status).unwrap()));
+    std::thread::sleep(Duration::from_millis(30));
+    r.hub.submit(get_levels(handle), remote.id(), Box::new(move |resp| tx2.send(resp.status).unwrap()));
+    let wifi = device("E46058388B1A2E2C");
+    assert!(r.hub.switch_link(Some(wifi.clone()), wifi_info(&wifi)));
+    usb.open_gate();
+    let a = rx.recv_timeout(WAIT).unwrap();
+    let b = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!((a, b), (LinkStatus::NO_DEVICE, LinkStatus::NO_DEVICE), "both were for the old link");
+    // The new link's only traffic is the hub's own snapshot re-read
+    let levels = get_levels(handle);
+    assert!(!wifi.requests().iter().any(|q| q.b_request == levels.b_request && q.w_index == levels.w_index),
+            "{:?}", wifi.requests());
+}
+
+#[test]
+fn a_device_taken_elsewhere_is_offline_with_why_and_who() {
+    let r = rig();
+    r.hub.attach_device(device("E46058388B1A2E2C"));
+    r.hub.detach_device_because(Some(registry::OfflineNote {
+        reason: crate::link::messages::OfflineReason::Taken,
+        holder: Some("Kitchen Mac".into()),
+    }));
+    let d = r.hub.registry.device_by_serial("E46058388B1A2E2C").unwrap().to_device_info();
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(v["state"], "offline");
+    assert_eq!(v["offline_reason"], "taken");
+    assert_eq!(v["holder"]["name"], "Kitchen Mac");
+    // Back online: neither is written.
+    r.hub.attach_device(device("E46058388B1A2E2C"));
+    let v = serde_json::to_value(r.hub.registry.device_by_serial("E46058388B1A2E2C").unwrap().to_device_info()).unwrap();
+    assert!(v.get("offline_reason").is_none_or(|x| x.is_null()), "{v}");
+    assert!(v.get("holder").is_none_or(|x| x.is_null()), "{v}");
+}
+
 #[test]
 fn the_waker_says_when_to_pull() {
     let r = rig();

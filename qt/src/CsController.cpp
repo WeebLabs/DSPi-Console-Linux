@@ -1,8 +1,11 @@
 #include "CsController.h"
 #include "DSPiBridge.h"
 
+#include <QJSEngine>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
+#include <QThreadPool>
 
 extern "C" {
 #include "dspi_core.h"
@@ -11,18 +14,18 @@ extern "C" {
 CsController::CsController(DSPiBridge *bridge, QObject *parent)
     : QObject(parent), m_bridge(bridge)
 {
+    // Polls skip a tick while the last one is still on its way
     m_displayPoll.setInterval(1000);
     connect(&m_displayPoll, &QTimer::timeout, this, [this]() {
-        if (!m_bridge->deviceFlowRunning()) apply({ { "op", "displayStatus" } });
+        if (!m_bridge->deviceFlowRunning() && !queued("displayStatus")) apply({ { "op", "displayStatus" } });
     });
     // A running macro pushes nothing, so follow it until it ends (with a ceiling:
-    // steps can carry minute-long delays)
+    // steps can carry minute-long delays); finishJob stops it
     m_macroPoll.setInterval(250);
     connect(&m_macroPoll, &QTimer::timeout, this, [this]() {
-        if (m_bridge->deviceFlowRunning()) return;
+        if (m_bridge->deviceFlowRunning() || queued("refreshStatus")) return;
+        if (++m_macroPolls >= 120) { m_macroPoll.stop(); return; }
         apply({ { "op", "refreshStatus" } });
-        const int running = m_model.value("ext").toMap().value("macroRunning").toInt();
-        if (running == 0xFF || ++m_macroPolls >= 120) m_macroPoll.stop();
     });
 
     // The catalogue needs no device
@@ -55,6 +58,10 @@ void CsController::onDeviceChanged() {
     const QString serial = usable ? m_bridge->selectedSerial() : QString();
     if (serial == m_serial) return;
     m_serial = serial;
+    // What was queued for the last board is dropped; one still running is
+    // ignored when it ends
+    m_generation++;
+    m_queue.clear();
     m_macroPoll.stop();
     m_displayPoll.stop();
     m_model.clear();
@@ -73,14 +80,22 @@ void CsController::onDeviceChanged() {
 }
 
 void CsController::refresh() {
-    if (!m_bridge->connected()) return;
-    if (!dspi_cs_fetch(m_bridge->core())) {
-        // USB trouble rather than missing support: read again on the next change
-        m_serial.clear();
-        return;
-    }
+    if (!m_bridge->connected() || queued("refresh")) return;
+    apply({ { "op", "refresh" } });
+}
+
+void CsController::resync() {
     reload();
     emit reloaded();
+}
+
+void CsController::shutdown() {
+    m_shutDown = true;
+    m_generation++;
+    m_queue.clear();
+    m_current = Job();
+    m_displayPoll.stop();
+    m_macroPoll.stop();
 }
 
 // Re-read the core's snapshot; tell the pages only if something changed
@@ -121,36 +136,157 @@ QVariantMap CsController::call(const QByteArray &json, int replySize) {
     return QJsonDocument::fromJson(buf).object().toVariantMap();
 }
 
-QVariantMap CsController::apply(const QVariantMap &op) {
-    if (!m_bridge->connected()) return { { "ok", false }, { "status", 0xFF } };
-    QVariantMap r = call(QJsonDocument(QJsonObject::fromVariantMap(op)).toJson(QJsonDocument::Compact));
-    reload();
-    const QString kind = op.value("op").toString();
-    // A binding change, save or revert moves pins; forced, since a Control
-    // Surfaces busy state is not part of the pin generation (macOS)
-    if (kind == "binding" || kind == "save" || kind == "revert")
-        m_bridge->refreshPinMap(true);
-    if (kind == "macroFire" && r.value("ok").toBool()) {
-        m_macroPolls = 0;
-        m_macroPoll.start();
-    }
-    return r;
+static int statusOf(const QVariantMap &r) {
+    if (r.contains("status")) return r.value("status").toInt();
+    return r.value("ok").toBool() ? 0 : 0xFF;
+}
+
+void CsController::apply(const QVariantMap &op, const QJSValue &callback) {
+    applySequence({ op }, callback);
+}
+
+void CsController::applySequence(const QVariantList &ops, const QJSValue &callback) {
+    if (ops.isEmpty()) return;
+    Job job;
+    job.ops = ops;
+    job.callback = callback;
+    enqueue(job);
 }
 
 void CsController::sendOnly(const QVariantMap &op) {
-    if (m_bridge->connected())
-        call(QJsonDocument(QJsonObject::fromVariantMap(op)).toJson(QJsonDocument::Compact));
+    Job job;
+    job.ops = { op };
+    job.quiet = true;
+    enqueue(job);
 }
 
-int CsController::save() {
-    const int st = apply({ { "op", "save" } }).value("status", 0xFF).toInt();
-    return st;
+void CsController::save() {
+    apply({ { "op", "save" } });
 }
 
-int CsController::revert() {
-    const int st = apply({ { "op", "revert" } }).value("status", 0xFF).toInt();
-    emit reloaded();
-    return st;
+void CsController::revert() {
+    apply({ { "op", "revert" } });
+}
+
+// A kind already waiting its turn (not the one running)
+bool CsController::queued(const QString &kind) const {
+    for (const Job &j : m_queue)
+        if (j.ops.size() == 1 && j.ops.first().toMap().value("op").toString() == kind) return true;
+    return m_inFlight && m_currentGeneration == m_generation && m_current.ops.size() == 1
+        && m_current.ops.first().toMap().value("op").toString() == kind;
+}
+
+void CsController::enqueue(Job job) {
+    if (m_shutDown) return;
+    // Nothing goes to the device while a backup or restore drives it, or
+    // with no board
+    if (!m_bridge->connected() || m_bridge->deviceFlowRunning()) {
+        deliver(job.callback, { { "ok", false }, { "status", m_bridge->connected() ? 0x1B : 0xFF } });
+        return;
+    }
+    // Latest wins for live edits: a display config, one display page, one
+    // aux level (macOS `queueDisplayCfg` / `queueDisplayPage`)
+    if (job.ops.size() == 1) {
+        const QVariantMap op = job.ops.first().toMap();
+        const QString kind = op.value("op").toString();
+        if (kind == "displayConfig" || kind == "displayPage" || kind == "auxLevel") {
+            for (Job &j : m_queue) {
+                if (j.ops.size() != 1) continue;
+                const QVariantMap o = j.ops.first().toMap();
+                if (o.value("op").toString() == kind && o.value("index") == op.value("index")) {
+                    j.ops = job.ops;
+                    j.quiet = job.quiet;
+                    if (job.callback.isCallable() || !j.callback.isCallable()) j.callback = job.callback;
+                    return;
+                }
+            }
+        }
+    }
+    m_queue.append(job);
+    pump();
+}
+
+// The next queued job, on a pool worker: the core's lock is taken only to
+// copy the state in and out (dspi_cs_apply)
+void CsController::pump() {
+    if (m_inFlight || m_queue.isEmpty() || m_shutDown) return;
+    m_current = m_queue.takeFirst();
+    m_inFlight = true;
+    QList<QByteArray> ops;
+    for (const QVariant &v : m_current.ops)
+        ops.append(QJsonDocument(QJsonObject::fromVariantMap(v.toMap())).toJson(QJsonDocument::Compact));
+    FfiCore *core = m_bridge->core();
+    const quint64 generation = m_generation;
+    m_currentGeneration = generation;
+    QPointer<CsController> self(this);
+    QThreadPool::globalInstance()->start([self, core, ops, generation]() {
+        QVariantList results;
+        for (const QByteArray &json : ops) {
+            QByteArray buf(4096, '\0');
+            uint32_t needed = dspi_cs_apply(core, json.constData(), buf.data(), uint32_t(buf.size()));
+            QVariantMap r;
+            if (needed > uint32_t(buf.size())) {
+                r = { { "ok", false }, { "error", "Reply too long." } };
+            } else {
+                buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
+                r = QJsonDocument::fromJson(buf).object().toVariantMap();
+            }
+            results.append(r);
+            if (statusOf(r) != 0) break;
+        }
+        // The controller outlives the pool's work: main() waits for the
+        // pool before it unwinds
+        QMetaObject::invokeMethod(self.data(), [self, generation, results]() {
+            if (self) self->finishJob(generation, results);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void CsController::finishJob(quint64 generation, const QVariantList &results) {
+    m_inFlight = false;
+    const Job job = m_current;
+    m_current = Job();
+    if (generation != m_generation || m_shutDown) {
+        pump();
+        return;
+    }
+    if (!job.quiet) reload();
+    QVariantMap last;
+    for (int i = 0; i < results.size(); i++) {
+        const QVariantMap op = job.ops.value(i).toMap();
+        const QVariantMap r = results.at(i).toMap();
+        last = r;
+        const QString kind = op.value("op").toString();
+        // A binding change, save or revert moves pins; forced, since a Control
+        // Surfaces busy state is not part of the pin generation (macOS)
+        if (kind == "binding" || kind == "save" || kind == "revert")
+            m_bridge->refreshPinMap(true);
+        if (kind == "macroFire" && r.value("ok").toBool()) {
+            m_macroPolls = 0;
+            m_macroPoll.start();
+        }
+        if (kind == "refreshStatus" && m_macroPoll.isActive()
+            && m_model.value("ext").toMap().value("macroRunning").toInt() == 0xFF)
+            m_macroPoll.stop();
+        if (kind == "revert") emit reloaded();
+        if (kind == "refresh") {
+            if (r.value("ok").toBool()) {
+                emit reloaded();
+            } else {
+                // Trouble on the link rather than missing support: read
+                // again on the next change
+                m_serial.clear();
+            }
+        }
+    }
+    deliver(job.callback, last);
+    pump();
+}
+
+void CsController::deliver(const QJSValue &callback, const QVariantMap &result) {
+    if (!callback.isCallable() || !m_engine) return;
+    QJSValue cb = callback;
+    cb.call({ m_engine->toScriptValue(result) });
 }
 
 void CsController::onNotified(bool aux, bool learn) {

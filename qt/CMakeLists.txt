@@ -95,6 +95,11 @@ target_include_directories(update_tests PRIVATE src/)
 target_link_libraries(update_tests PRIVATE Qt5::Core Qt5::Network)
 add_test(NAME update_tests COMMAND update_tests)
 
+add_executable(exec_quote_tests tests/exec_quote_tests.cpp)
+target_include_directories(exec_quote_tests PRIVATE src/)
+target_link_libraries(exec_quote_tests PRIVATE Qt5::Core)
+add_test(NAME exec_quote_tests COMMAND exec_quote_tests)
+
 # ── Install and packages (Linux) ──
 # `cmake --install` lays out a system install; `cpack -G DEB` / `cpack -G RPM`
 # build the packages (packaging/linux/build-release.sh runs them).

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::clock::Clock;
 use super::device::{HubDeviceInfo, DEVICE_NAME_LEN};
 use super::events::OrderedEvents;
-use crate::link::messages::{DeviceInfo, DeviceState};
+use crate::link::messages::{DeviceInfo, DeviceState, Holder, OfflineReason};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredDevice {
@@ -23,12 +23,35 @@ pub struct RegisteredDevice {
     pub name: String,
     pub state: DeviceState,
     pub locked_by: Option<u16>,
+    /// Why it went offline, when the hub knows something a client should
+    /// show (macOS `RegisteredDevice.offlineReason`); cleared when it is
+    /// back online.
+    pub offline: Option<OfflineNote>,
+}
+
+/// `offline_reason` and `holder` of an offline device (spec 7.4): another
+/// network controller took or holds the device's Wi-Fi control, so the hub
+/// let go of it and will not try to get it back by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineNote {
+    pub reason: OfflineReason,
+    /// The other controller's display name; `None` when anonymous.
+    pub holder: Option<String>,
 }
 
 impl RegisteredDevice {
-    /// The spec 7.4 device object.
+    /// The spec 7.4 device object. `offline_reason` and `holder` only while
+    /// offline, in the spec's spelling (a macOS hub writes `wifi_in_use` /
+    /// `wifi_control_taken` and `offline_holder`; this hub follows the spec).
     pub fn to_device_info(&self) -> DeviceInfo {
-        self.info.to_device_info(self.handle, &self.name, self.state.clone(), self.locked_by)
+        let mut d = self.info.to_device_info(self.handle, &self.name, self.state.clone(), self.locked_by);
+        if let (DeviceState::Offline, Some(note)) = (&self.state, &self.offline) {
+            d.offline_reason_raw = Some(note.reason.as_str().to_string());
+            if let Some(name) = note.holder.as_ref().filter(|n| !n.is_empty()) {
+                d.holder = Some(Some(Holder { name: name.clone(), id: None }));
+            }
+        }
+        d
     }
 }
 
@@ -113,7 +136,7 @@ impl DeviceRegistry {
             st.offline_since.remove(&info.serial);
             let name = self.resolve_name_locked(&mut st, &info);
             if let Some(existing) = st.by_serial.get(&info.serial).cloned() {
-                let device = RegisteredDevice { info: info.clone(), name, state: DeviceState::Online, ..existing.clone() };
+                let device = RegisteredDevice { info: info.clone(), name, state: DeviceState::Online, offline: None, ..existing.clone() };
                 st.by_serial.insert(info.serial.clone(), device.clone());
                 if device != existing {
                     self.post(RegistryEvent::Changed(device.clone()));
@@ -121,7 +144,7 @@ impl DeviceRegistry {
                 device
             } else {
                 let handle = self.allocate_handle_locked(&mut st);
-                let device = RegisteredDevice { handle, info: info.clone(), name, state: DeviceState::Online, locked_by: None };
+                let device = RegisteredDevice { handle, info: info.clone(), name, state: DeviceState::Online, locked_by: None, offline: None };
                 st.by_serial.insert(info.serial.clone(), device.clone());
                 self.post(RegistryEvent::Added(device.clone()));
                 device
@@ -133,10 +156,20 @@ impl DeviceRegistry {
 
     /// Unplugged: kept, offline, for the grace period. The lock goes.
     pub fn device_offline(&self, serial: &str) {
-        self.set_state(serial, DeviceState::Offline);
+        self.device_offline_because(serial, None);
+    }
+
+    /// [`Self::device_offline`] with why, when the hub knows (macOS
+    /// `deviceOffline(serial:reason:)`).
+    pub fn device_offline_because(&self, serial: &str, note: Option<OfflineNote>) {
+        self.set_state_with(serial, DeviceState::Offline, note);
     }
 
     pub fn set_state(&self, serial: &str, state: DeviceState) {
+        self.set_state_with(serial, state, None);
+    }
+
+    fn set_state_with(&self, serial: &str, state: DeviceState, note: Option<OfflineNote>) {
         {
             let mut st = self.state.lock().unwrap();
             let now = self.clock.now();
@@ -146,10 +179,10 @@ impl DeviceRegistry {
             }
             let d = if state == DeviceState::Offline {
                 st.offline_since.insert(serial.to_string(), now);
-                RegisteredDevice { state, locked_by: None, ..d }
+                RegisteredDevice { state, locked_by: None, offline: note, ..d }
             } else {
                 st.offline_since.remove(serial);
-                RegisteredDevice { state, ..d }
+                RegisteredDevice { state, offline: None, ..d }
             };
             st.by_serial.insert(serial.to_string(), d.clone());
             self.post(RegistryEvent::Changed(d));
@@ -404,19 +437,36 @@ fn load_names(path: &std::path::Path) -> HashMap<String, String> {
     names
 }
 
-/// Writes beside the target and renames over it, so a crash mid-write
-/// cannot lose the old contents.
+/// Writes beside the target (owner-only, 0600), flushes it to disk, and
+/// renames over it, so a crash or a power loss mid-write leaves the old
+/// contents or the new, never a truncated file.
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir)?;
-        }
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        // A leftover temp file keeps its old mode through `mode()`.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    // The rename itself survives a power loss once the directory is synced.
+    if let Some(d) = dir.and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

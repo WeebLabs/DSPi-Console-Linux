@@ -124,6 +124,7 @@ AppWindow {
         color: isMacOS ? (isCurrent ? MacColors.accent : MacColors.opacity(MacColors.secondaryLabel, 0.12)) : isCurrent ? "#0a7cff" : chipMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
         border.color: isMacOS ? (isCurrent ? "transparent" : MacColors.opacity(MacColors.label, 0.08)) : isCurrent ? "transparent" : Qt.rgba(1, 1, 1, 0.12)
         Text {
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: win.shortName(parent.type)
             font.pixelSize: 11
@@ -256,6 +257,7 @@ AppWindow {
                         }
                     }
                     Text {
+                        textFormat: Text.PlainText
                         anchors.horizontalCenter: parent.horizontalCenter
                         text: win.tubeNames[win.tubeType]
                         font.pixelSize: 16
@@ -263,6 +265,7 @@ AppWindow {
                         color: isMacOS ? MacColors.label : "white"
                     }
                     Text {
+                        textFormat: Text.PlainText
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
@@ -292,7 +295,7 @@ AppWindow {
                     Column {
                         width: basicRight.width
                         spacing: 6
-                        Text { text: modelData.title; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: modelData.title; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                         Flow {
                             width: parent.width
                             spacing: 6
@@ -487,8 +490,9 @@ AppWindow {
                             model: [["2nd", curve.h2], ["3rd", curve.h3]]
                             Row {
                                 spacing: 5
-                                Text { text: modelData[0]; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                                Text { textFormat: Text.PlainText; text: modelData[0]; font.pixelSize: 12; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: !win.active ? "—" : modelData[1] <= -100 ? "none" : modelData[1].toFixed(0) + " dB"
                                     font.pixelSize: 12
                                     color: isMacOS ? (modelData[1] > -100 ? MacColors.label : MacColors.secondaryLabel) : Qt.rgba(1, 1, 1, 0.9)
@@ -508,7 +512,7 @@ AppWindow {
                 Item {
                     width: parent.width
                     height: 28
-                    Text { text: "Tube"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: "Tube"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
                     StyledComboBox {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
@@ -522,6 +526,7 @@ AppWindow {
                     }
                 }
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: win.caption(win.tubeType)
@@ -567,6 +572,7 @@ AppWindow {
                     height: 20
                     SectionLabel { text: "CHARACTER"; anchors.verticalCenter: parent.verticalCenter }
                     Text {
+                        textFormat: Text.PlainText
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         text: win.tubeType > 0 ? "from " + win.tubeNames[win.tubeType] : "custom"
@@ -609,7 +615,7 @@ AppWindow {
                 Column {
                     width: parent.width
                     spacing: 6
-                    Text { text: "Rectifier"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
+                    Text { textFormat: Text.PlainText; text: "Rectifier"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
                     SegmentedControl {
                         width: parent.width
                         model: win.rectifiers
@@ -618,6 +624,7 @@ AppWindow {
                         onActivated: bridge.setTubeParam(win.pRect, index)
                     }
                     Text {
+                        textFormat: Text.PlainText
                         width: parent.width
                         wrapMode: Text.WordWrap
                         text: win.rectifierNotes[win.rectifier] || ""
@@ -634,7 +641,7 @@ AppWindow {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 1
                         SectionLabel { text: "OUTPUT STAGE" }
-                        Text { text: "A valve amplifier's loose grip on the speaker."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: "A valve amplifier's loose grip on the speaker."; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                     }
                     MouseArea {
                         id: stageHover

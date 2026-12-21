@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QQmlApplicationEngine>
+#include <QThreadPool>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QIcon>
@@ -43,6 +44,8 @@
 #include "BackupController.h"
 #include "BackgroundMode.h"
 #include <QStandardPaths>
+#include <QLockFile>
+#include <QDir>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QSocketNotifier>
@@ -318,12 +321,22 @@ int main(int argc, char *argv[])
     app.setApplicationVersion("1.1.7-beta3");   // firmware release this Console targets
 
     const QString instanceName = instanceServerName();
+    // Two launches at once (a double click, autostart and a click): the
+    // hand-off, the removal of a stale socket and the listen happen under a
+    // lock, so the second finds the first listening rather than removing its
+    // socket and running too (both would claim the USB board). A lock left
+    // by a crash is stale once its process is gone.
+    QLockFile startLock((instanceName.startsWith('/') ? instanceName : QDir::tempPath() + "/" + instanceName) + ".lock");
+    startLock.setStaleLockTime(0);
+    if (!startLock.tryLock(10000))
+        qWarning("Single instance: another launch held the start lock for 10 s; going on");
     if (handOffToRunningInstance(instanceName)) return 0;
     QLocalServer instanceServer;
     QLocalServer::removeServer(instanceName);      // left behind by a crash
     instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
     if (!instanceServer.listen(instanceName))
         qWarning("Single instance: could not listen on %s: %s", qPrintable(instanceName), qPrintable(instanceServer.errorString()));
+    startLock.unlock();
 
 #ifndef Q_OS_WIN
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, signalFds) == 0) {
@@ -502,6 +515,11 @@ int main(int argc, char *argv[])
     WifiController wifi(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
     // Device backup and restore (File > Import / Export > Device Backup)
     BackupController backup(&bridge);
+    // A restore rewrote the Control Surfaces (the core re-read them): the
+    // editor's drafts go, or an Apply would write the old ones back
+    QObject::connect(&backup, &BackupController::finished, &controlSurfaces, [&controlSurfaces](const QVariantMap &r) {
+        if (r.value("kind").toString() == QLatin1String("restore")) controlSurfaces.resync();
+    });
     // Service mode: the tray icon, close to tray, start at login
     BackgroundMode background(&bridge, &link);
     QObject::connect(&instanceServer, &QLocalServer::newConnection, &background, [&instanceServer, &background]() {
@@ -528,6 +546,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("rta", &rta);
     engine.rootContext()->setContextProperty("siggen", &siggen);
     engine.rootContext()->setContextProperty("controlSurfaces", &controlSurfaces);
+    controlSurfaces.setEngine(&engine);
     engine.rootContext()->setContextProperty("firmware", &firmware);
     engine.rootContext()->setContextProperty("autoeq", &autoeq);
     // Whether this machine ran Console before (any saved setting): an existing
@@ -586,7 +605,12 @@ int main(int argc, char *argv[])
     // stops (clients get 4003), and only then does the bridge free the core
     instanceServer.close();
     backup.shutdown();
+    controlSurfaces.shutdown();
     wifi.shutdown();
     link.shutdown();
+    // Pool work (status, Stats, Control Surfaces, meter reads) posts back to
+    // these controllers and uses the core: every task ends before any of them
+    // or the core is freed. Each read is bounded by its link's timeout.
+    QThreadPool::globalInstance()->waitForDone();
     return code;
 }

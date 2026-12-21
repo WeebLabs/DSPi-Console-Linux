@@ -7,7 +7,9 @@
 //! wrong PINs; an address with five failures in a minute is refused for a
 //! minute; changing the access mode revokes every client. A store file that
 //! cannot be read right now is never overwritten (the hub runs from a fresh
-//! identity in memory); a damaged one is kept aside as `.corrupt`.
+//! identity in memory); a damaged one is kept aside as `.corrupt`. Either
+//! way the hub then requires pairing (unlike macOS and Windows, which fall
+//! back to open access).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -122,6 +124,12 @@ impl AuthStore {
     /// new hub, in access mode none, and saves it.
     pub fn open(path: Option<PathBuf>, clock: Arc<dyn Clock>) -> Self {
         let mut persist = path.is_some();
+        // Deliberate deviation from macOS (`AuthStore.swift`) and Windows
+        // (`LinkAuthStore.cs`), which start an unreadable or damaged store in
+        // open access: a store this hub had and cannot use now fails closed,
+        // to pairing with no clients, so a truncated file after a power loss
+        // never makes every client on the LAN an admin. Only a store that was
+        // never there (a new installation) starts open, as on both.
         let (p, save) = match path.as_deref().map(load) {
             Some(Loaded::State(p)) => (p, false),
             Some(Loaded::Unreadable) => {
@@ -129,9 +137,10 @@ impl AuthStore {
                 // identity in memory, but never write it over the real one, or
                 // every paired client would have to pair again.
                 persist = false;
-                (fresh(), false)
+                (fresh_requiring_pairing(), false)
             }
-            Some(Loaded::Missing) | Some(Loaded::Damaged) | None => (fresh(), true),
+            Some(Loaded::Damaged) => (fresh_requiring_pairing(), true),
+            Some(Loaded::Missing) | None => (fresh(), true),
         };
         let store = AuthStore {
             path,
@@ -551,6 +560,12 @@ fn fresh() -> Persisted {
     Persisted { hub_id: uuid_v4(), hub_name: default_hub_name(), auth_mode: AuthMode::None, next_cid: 1, clients: vec![] }
 }
 
+/// A fresh identity in pairing mode with no clients: what a store that
+/// cannot be used falls back to (see [`AuthStore::open`]).
+fn fresh_requiring_pairing() -> Persisted {
+    Persisted { auth_mode: AuthMode::Pin, ..fresh() }
+}
+
 fn load(path: &std::path::Path) -> Loaded {
     if !path.exists() {
         return Loaded::Missing;
@@ -964,12 +979,25 @@ mod tests {
         let path = tmp("damaged");
         std::fs::write(&path, b"{oops").unwrap();
         let s = AuthStore::open(Some(path.clone()), Arc::new(ManualClock::new()));
-        assert_eq!(s.auth_mode(), AuthMode::None);
+        assert_eq!(s.auth_mode(), AuthMode::Pin, "a damaged store fails closed");
+        assert!(s.clients().is_empty());
         let mut corrupt = path.as_os_str().to_owned();
         corrupt.push(".corrupt");
         assert_eq!(std::fs::read(PathBuf::from(corrupt)).unwrap(), b"{oops");
         let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(doc["hub_id"], s.hub_id());
+        assert_eq!(doc["auth_mode"], "pin");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_store_starts_open_and_the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp("missing");
+        let s = AuthStore::open(Some(path.clone()), Arc::new(ManualClock::new()));
+        assert_eq!(s.auth_mode(), AuthMode::None, "a new installation starts open, as on macOS and Windows");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1009,6 +1037,8 @@ mod tests {
         // A directory where the file should be: reading fails every time.
         std::fs::create_dir_all(&path).unwrap();
         let s = AuthStore::open(Some(path.clone()), Arc::new(ManualClock::new()));
+        assert_eq!(s.auth_mode(), AuthMode::Pin, "an unreadable store fails closed");
+        assert!(s.clients().is_empty());
         s.set_hub_name("Changed");
         assert!(path.is_dir(), "nothing was written over it");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

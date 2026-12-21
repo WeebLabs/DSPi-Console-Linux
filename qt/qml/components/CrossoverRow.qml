@@ -67,6 +67,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             width: 24
             leftPadding: isMacOS ? 12 : 0     // macOS: the native 12 pt gap after the dot
             text: (bandIndex + 1).toString()

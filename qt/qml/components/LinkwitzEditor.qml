@@ -64,25 +64,26 @@ Popup {
         width: parent.width
         spacing: 10
 
-        Text { text: "Linkwitz Transform"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+        Text { textFormat: Text.PlainText; text: "Linkwitz Transform"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
 
         Row {
             spacing: 20
             Column {
                 spacing: 6
-                Text { text: "DRIVER"; font.pixelSize: 9; font.weight: Font.Bold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                Text { textFormat: Text.PlainText; text: "DRIVER"; font.pixelSize: 9; font.weight: Font.Bold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
                 Field { label: "f0"; suffix: "Hz"; decimals: 1; wheelStep: 1; minValue: 10; maxValue: 500; value: lt.f0; onEdited: lt.f0 = v }
                 Field { label: "Q0"; suffix: ""; decimals: 3; wheelStep: 0.1; minValue: 0.1; maxValue: 20; value: lt.q0; onEdited: lt.q0 = v }
             }
             Column {
                 spacing: 6
-                Text { text: "TARGET"; font.pixelSize: 9; font.weight: Font.Bold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
+                Text { textFormat: Text.PlainText; text: "TARGET"; font.pixelSize: 9; font.weight: Font.Bold; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45) }
                 Field { label: "fp"; suffix: "Hz"; decimals: 1; wheelStep: 1; minValue: 10; maxValue: 500; value: lt.fp; onEdited: lt.fp = v }
                 Field { label: "Qp"; suffix: ""; decimals: 3; wheelStep: 0.1; minValue: 0.1; maxValue: 20; value: lt.qp; onEdited: lt.qp = v }
             }
         }
 
         Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.WordWrap
             font.pixelSize: 11
@@ -96,6 +97,7 @@ Popup {
             Button { text: "Revert"; enabled: { lt.rev; return !lt.applied } onClicked: lt.load() }
             Button { text: "Apply"; highlighted: true; enabled: { lt.rev; return !lt.applied } onClicked: lt.apply() }
             Text {
+                textFormat: Text.PlainText
                 text: { lt.rev; return lt.applied ? "Applied" : "Not applied yet" }
                 font.pixelSize: 11
                 color: isMacOS ? (lt.rev >= 0 && lt.applied ? MacColors.secondaryLabel : MacColors.orange) : Qt.rgba(1, 1, 1, 0.5)

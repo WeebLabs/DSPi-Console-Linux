@@ -2,9 +2,13 @@
 #define CSCONTROLLER_H
 
 #include <QByteArray>
+#include <QJSValue>
+#include <QList>
 #include <QObject>
 #include <QTimer>
 #include <QVariantMap>
+
+class QJSEngine;
 
 class DSPiBridge;
 
@@ -13,6 +17,13 @@ class DSPiBridge;
 // device and kept by the core; every operation goes through apply() and the
 // core re-reads what it changed. `model` is the core's snapshot (see
 // core/src/cs.rs); `changed` is emitted only when it actually differs.
+//
+// Device operations run on a pool worker, one at a time in order, with the
+// core's lock released (a full read is ~180 round trips: seconds over Wi-Fi
+// or a hub; macOS does them off the main thread). A result reaches its
+// callback on the GUI thread; a board change drops what is queued. Display
+// edits (a wheel commits per detent) and aux level drags are coalesced,
+// latest wins (macOS `queueDisplayCfg`).
 class CsController : public QObject
 {
     Q_OBJECT
@@ -66,16 +77,29 @@ public:
     bool bluetoothAvailable() const { return m_bluetoothAvailable; }
     void setBluetoothAvailable(bool on);
 
-    // One operation ({op, index, ...}); returns {ok, status, error, ...}
-    Q_INVOKABLE QVariantMap apply(const QVariantMap &op);
+    // One operation ({op, index, ...}), queued; `callback(result)` gets
+    // {ok, status, error, ...} once it has run and the model is updated
+    Q_INVOKABLE void apply(const QVariantMap &op, const QJSValue &callback = QJSValue());
+    // Several in order, stopping at the first that fails; the callback gets
+    // the last result run
+    Q_INVOKABLE void applySequence(const QVariantList &ops, const QJSValue &callback = QJSValue());
     // An aux level while its slider is dragged: sent, but the model and the
     // pages aren't refreshed until the release commits with apply()
     Q_INVOKABLE void sendOnly(const QVariantMap &op);
     Q_INVOKABLE void refresh();
     // The shared save bar: write the live configuration to flash, or reload
-    // the saved one. Returns the device's status code (0 = done).
-    Q_INVOKABLE int save();
-    Q_INVOKABLE int revert();
+    // the saved one
+    Q_INVOKABLE void save();
+    Q_INVOKABLE void revert();
+    // A device restore rewrote the configuration (the core re-read it): the
+    // pages drop their drafts
+    void resync();
+    // For the callbacks' results; set once the engine exists
+    void setEngine(QJSEngine *engine) { m_engine = engine; }
+    // Quit: nothing queued runs, and no callback outlives the engine
+    void shutdown();
+    // Whether an operation is queued or running (tests)
+    bool busy() const { return m_inFlight || !m_queue.isEmpty(); }
 
     // A PIN_CONFIG_* / CS status code as the macOS Console words it ("" = done)
     Q_INVOKABLE QString statusMessage(int code) const;
@@ -93,10 +117,20 @@ signals:
     void reloaded();
 
 private:
+    struct Job {
+        QVariantList ops;
+        QJSValue callback;
+        bool quiet = false;     // sendOnly: the model is not refreshed
+    };
     void onDeviceChanged();
     void onNotified(bool aux, bool learn);
     QVariantMap call(const QByteArray &json, int replySize = 4096);
     void reload();
+    void enqueue(Job job);
+    void pump();
+    void finishJob(quint64 generation, const QVariantList &results);
+    void deliver(const QJSValue &callback, const QVariantMap &result);
+    bool queued(const QString &kind) const;
 
     DSPiBridge *m_bridge;
     QString m_serial;
@@ -110,6 +144,13 @@ private:
     QTimer m_macroPoll;
     int m_macroPolls = 0;
     int m_revision = 0;
+    QJSEngine *m_engine = nullptr;
+    QList<Job> m_queue;
+    Job m_current;
+    bool m_inFlight = false;
+    bool m_shutDown = false;
+    quint64 m_generation = 0;       // moves on with the board
+    quint64 m_currentGeneration = 0; // the running job's
 };
 
 #endif // CSCONTROLLER_H

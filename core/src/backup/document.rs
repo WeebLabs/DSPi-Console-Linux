@@ -604,6 +604,8 @@ pub fn serialize(doc: &BackupDocument) -> String {
 
 /// Read a file (`DeviceBackupJson.Deserialize`); Err is the message to show.
 pub fn deserialize(json: &str) -> Result<BackupDocument, String> {
+    // A UTF-8 byte-order mark is skipped (Windows strips it before reading).
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     // `null` parses as no document at all.
     let value: Value = serde_json::from_str(json).map_err(|e| format!("Not a valid device backup: {e}"))?;
     if value.is_null() {

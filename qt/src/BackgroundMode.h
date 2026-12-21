@@ -2,6 +2,7 @@
 #define BACKGROUNDMODE_H
 
 #include <QObject>
+#include <QTimer>
 #include <QPointer>
 #include <QString>
 
@@ -83,6 +84,11 @@ private:
     QAction *m_status = nullptr, *m_address = nullptr, *m_pin = nullptr, *m_show = nullptr,
             *m_share = nullptr, *m_pair = nullptr, *m_pairSep = nullptr, *m_quit = nullptr;
     bool m_trayAvailable = false;
+    // At login the panel's tray may register after this starts: asked again
+    // for a while (no polling once it is there or after a minute)
+    QTimer m_trayWatch;
+    int m_trayChecks = 0;
+    void checkTray();
     bool m_showInTray = false;
     bool m_startHidden = false;
     bool m_startsAtLogin = false;

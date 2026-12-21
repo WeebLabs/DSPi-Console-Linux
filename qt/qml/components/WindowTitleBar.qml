@@ -88,6 +88,7 @@ Item {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: bar.showTitle
         // Centred over the content area, like the KDE title
         x: bar.sidebarWidth + (bar.width - bar.sidebarWidth - width) / 2

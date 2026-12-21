@@ -71,6 +71,7 @@ SettingsPage {
         Icon { x: 14; y: errText.y + 1; name: "warning"; size: 12; color: page.red }
         Text {
             id: errText
+            textFormat: Text.PlainText
             x: 32
             width: parent.width - 46
             anchors.verticalCenter: parent.verticalCenter
@@ -147,6 +148,7 @@ SettingsPage {
             Row {
                 spacing: 10
                 Text {
+                    textFormat: Text.PlainText
                     visible: !!page.snap && !!page.snap.ssid
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, 160)
@@ -268,6 +270,7 @@ SettingsPage {
             icon: "plug"
             iconAlways: true
             Text {
+                textFormat: Text.PlainText
                 text: page.snap ? page.snap.port_text : ""
                 font.pixelSize: 13
                 color: page.secondary

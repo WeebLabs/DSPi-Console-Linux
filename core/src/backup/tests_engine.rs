@@ -337,3 +337,39 @@ fn the_link_kind_follows_the_transport() {
         assert_eq!((ctx.link, ctx.network), (want, caps.is_remote));
     }
 }
+
+/// The run's lock is taken once and released once: applying a document or
+/// saving the output configuration inside the run must not take it again,
+/// since the hub's lock is not counted and that inner release would let
+/// another console in between the run's writes (Windows `ApplyLockedAsync`;
+/// review M4).
+#[test]
+fn a_run_holds_its_lock_from_start_to_end() {
+    let (f, c) = Fake::new(fake::three_presets());
+    c.with(|c| c.set_channel_name(c.state.num_input_channels + 1, "Tweeter")).unwrap();
+    let doc = backup_of(&c);
+    assert!(doc.live.is_some(), "the put-back applied a document");
+    let (_, taken, released) = *f.t.lock.lock().unwrap();
+    assert_eq!((taken, released), (1, 1), "backup");
+
+    *f.t.lock.lock().unwrap() = (true, 0, 0);
+    let report = restore(&c, &doc, RestoreOptions::default(), &Cancel::default(), &Progress::default());
+    assert!(report.completed, "{:?}", report.to_json());
+    assert!(!report.presets_restored.is_empty());
+    let (_, taken, released) = *f.t.lock.lock().unwrap();
+    assert_eq!((taken, released), (1, 1), "restore");
+}
+
+/// The input-pair links the restored documents carry come back in the
+/// report for the GUI to take on (Windows sets them per applied document;
+/// review m22).
+#[test]
+fn a_restore_reports_the_documents_input_pair_links() {
+    let (_f, c) = Fake::new(fake::three_presets());
+    let linked = CaptureInput { app_version: "test".into(), links: 0b0101 };
+    let doc = capture(&c, &linked, &Cancel::default(), &Progress::default()).unwrap_or_else(|e| panic!("{}", e.message));
+    let report = restore(&c, &doc, RestoreOptions::default(), &Cancel::default(), &Progress::default());
+    assert!(report.completed, "{:?}", report.to_json());
+    assert_eq!(report.input_links, Some(0b0101));
+    assert_eq!(report.to_json()["inputLinks"], 5);
+}

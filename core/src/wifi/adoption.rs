@@ -369,10 +369,11 @@ impl Radio<'_> {
         self.snapshot()
     }
 
-    /// Switch UDP control off, keeping the port and the token. Open mode goes
-    /// off with it, so switching back on never reopens the device.
+    /// Switch UDP control off, keeping the port and the token. Open mode is
+    /// kept as stored, so switching back on restores the same access (macOS
+    /// `WiFiAdoption.disableControl`).
     pub fn disable_control(&self) -> Result<RadioSnapshot> {
-        self.change_control_bits(|b| b & !(ControlConfig::UDP | ControlConfig::OPEN))
+        self.change_control_bits(|b| b & !ControlConfig::UDP)
     }
 
     /// Open mode on or off; the other bits and the port are kept.
@@ -895,7 +896,8 @@ mod tests {
         let rig = Rig::new(Radio0 { ctrl_bits: 0x05, ctrl_flags: 1, port: 5000, ..joined() });
         rig.r().disable_control().unwrap();
         let cfg = rig.radio.lock().unwrap().sets.last().unwrap().2.clone();
-        assert_eq!(cfg, vec![0x00, 0, 0x88, 0x13]);
+        // UDP off, open mode kept as stored (macOS disableControl).
+        assert_eq!(cfg, vec![0x04, 0, 0x88, 0x13]);
         rig.r().set_open_mode(true).unwrap();
         assert_eq!(rig.radio.lock().unwrap().sets.last().unwrap().2, vec![0x04, 0, 0x88, 0x13]);
     }

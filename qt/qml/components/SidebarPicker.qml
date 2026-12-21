@@ -27,6 +27,7 @@ Item {
 
     Text {
         id: labelText
+        textFormat: Text.PlainText
         text: picker.label
         font.pixelSize: 12
         font.weight: Font.Medium
@@ -52,6 +53,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 5
             Text {
+                textFormat: Text.PlainText
                 width: Math.min(implicitWidth, picker.valueRoom - 33)
                 elide: Text.ElideRight
                 text: picker.valueText

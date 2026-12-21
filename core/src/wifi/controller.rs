@@ -32,8 +32,10 @@ use super::store::{RecordStore, TokenBackend, WifiRecord};
 use super::transport::{ConnectError, ConnectOptions, WifiEvent, WifiTransport};
 use super::wire::{self, AccessProblem, Liveness};
 use crate::link::client::composite::{DeviceEntry, WifiRoutes};
-use crate::link::messages::LinkKind;
-use crate::transport::NotificationSink;
+use crate::link::hub::registry::OfflineNote;
+use crate::link::messages::{LinkKind, OfflineReason};
+use crate::link::usb_device::WifiShare;
+use crate::transport::{NotificationSink, Transport};
 
 /// Event bits (`DSPI_WIFI_EVENT_*`).
 pub(crate) const EVENT_DEVICES: u32 = 1;
@@ -177,6 +179,34 @@ pub struct Controller {
     state: Mutex<St>,
     stop: Arc<AtomicBool>,
     weak: Weak<Controller>,
+    /// Held from a worker's last epoch check until its link is in the
+    /// core's slot, so shutdown can wait for one already past the check.
+    attach_gate: Mutex<()>,
+    /// The connect, failover and ticker threads, joined at shutdown.
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// How long shutdown waits for a worker thread to end on its own.
+const THREAD_JOIN_BOUND: Duration = Duration::from_secs(3);
+
+/// Lower-case hex digits only, so `AA:BB:..` and `aabb..` compare equal.
+fn mac_key(mac: &str) -> String {
+    mac.chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Waits for `h` to end for at most `bound`; a thread still running is left
+/// to finish on its own (it checks the epoch and touches nothing).
+pub(crate) fn join_bounded(h: std::thread::JoinHandle<()>, bound: Duration) {
+    if h.thread().id() == std::thread::current().id() {
+        return;
+    }
+    let end = Instant::now() + bound;
+    while !h.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if h.is_finished() {
+        let _ = h.join();
+    }
 }
 
 impl Controller {
@@ -192,9 +222,19 @@ impl Controller {
             state: Mutex::new(St::default()),
             stop: Arc::new(AtomicBool::new(false)),
             weak: weak.clone(),
+            attach_gate: Mutex::new(()),
+            threads: Mutex::new(Vec::new()),
         });
         c.start_ticker();
         c
+    }
+
+    /// Starts a worker thread, kept for shutdown to join.
+    fn spawn(&self, name: &str, f: impl FnOnce() + Send + 'static) {
+        let h = std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn wifi worker");
+        let mut threads = self.threads.lock().unwrap();
+        threads.retain(|t| !t.is_finished());
+        threads.push(h);
     }
 
     pub fn identity(&self) -> &Identity {
@@ -247,22 +287,49 @@ impl Controller {
 
     fn discovery_changed(&self) {
         // A device seen at a new address: the record follows.
-        for f in self.discovery.devices() {
-            if let Some(serial) = &f.advert.serial {
-                if let Some(r) = self.records.get(serial) {
-                    if r.last_host.as_deref() != Some(f.advert.host.as_str()) || r.port != f.advert.port {
-                        let _ = self.records.touch_host(serial, &f.advert.host, f.advert.port);
-                    }
+        let records = self.records.all().unwrap_or_default();
+        for (serial, f) in self.sightings(&records) {
+            if let Some(r) = records.iter().find(|r| r.serial.eq_ignore_ascii_case(&serial)) {
+                if r.last_host.as_deref() != Some(f.advert.host.as_str()) || r.port != f.advert.port {
+                    let _ = self.records.touch_host(&serial, &f.advert.host, f.advert.port);
                 }
             }
         }
         self.host.emit(EVENT_DEVICES);
     }
 
+    /// What discovery sees, by serial. A reply without a serial is matched
+    /// by the MAC recorded at adoption (macOS `WiFiFailover.update`); a
+    /// device seen both ways counts once, by its own serial first.
+    fn sightings(&self, records: &[WifiRecord]) -> Vec<(String, Found)> {
+        let mut out: Vec<(String, Found)> = Vec::new();
+        let mut by_mac = Vec::new();
+        for f in self.discovery.devices() {
+            match &f.advert.serial {
+                Some(s) => out.push((s.clone(), f)),
+                None => by_mac.push(f),
+            }
+        }
+        for f in by_mac {
+            let Some(mac) = f.advert.mac.as_deref().map(mac_key).filter(|m| !m.is_empty()) else { continue };
+            let Some(r) = records.iter().find(|r| r.mac.as_deref().map(mac_key).as_deref() == Some(mac.as_str())) else { continue };
+            if !out.iter().any(|(s, _)| s.eq_ignore_ascii_case(&r.serial)) {
+                out.push((r.serial.clone(), f));
+            }
+        }
+        out
+    }
+
+    /// Discovery's latest sighting of `serial`.
+    fn sighting(&self, serial: &str) -> Option<Found> {
+        let records = self.records.all().unwrap_or_default();
+        self.sightings(&records).into_iter().find(|(s, _)| s.eq_ignore_ascii_case(serial)).map(|(_, f)| f)
+    }
+
     // ── Routes ──
 
     fn path_for(&self, serial: &str) -> Option<(String, u16, Vec<u8>)> {
-        let found = self.discovery.devices().into_iter().find(|f| f.advert.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial)));
+        let found = self.sighting(serial);
         let record = self.records.get(serial);
         let token = self.tokens.get(serial).ok().flatten();
         let (host, port) = match (&found, &record) {
@@ -288,18 +355,41 @@ impl Controller {
 
     /// Every device this computer may drive over Wi-Fi.
     pub fn routes(&self) -> Vec<Route> {
+        // The records file and the keyring are read before the state is
+        // locked: a slow Secret Service must not hold up the link threads.
+        let records = self.records.all().unwrap_or_default();
+        let seen: Vec<(String, Found, Option<WifiRecord>, bool)> = self
+            .sightings(&records)
+            .into_iter()
+            .map(|(serial, f)| {
+                let record = records.iter().find(|r| r.serial.eq_ignore_ascii_case(&serial)).cloned();
+                let adopted = record.is_some() && matches!(self.tokens.get(&serial), Ok(Some(_)));
+                (serial, f, record, adopted)
+            })
+            .collect();
         let st = self.state.lock().unwrap();
         let mut out: Vec<Route> = Vec::new();
-        for f in self.discovery.devices() {
-            let Some(serial) = f.advert.serial.clone() else { continue };
-            let record = self.records.get(&serial);
-            let adopted = record.is_some() && matches!(self.tokens.get(&serial), Ok(Some(_)));
+        for (serial, f, record, adopted) in seen {
             let open = f.advert.control.as_ref().is_some_and(|c| c.open_mode);
             if !adopted && !open {
                 continue;
             }
             let active = st.active.as_ref().is_some_and(|a| a.serial == serial);
-            let held = st.held.get(&serial).cloned().or_else(|| if active { None } else { self.holder_of(&f) });
+            // The device the core is on: its own link is the freshest view
+            // (held by us, or refused). Any other: DISCOVER is the live view
+            // (macOS `WiFiFailover.publishReachable`), so a refusal recorded
+            // earlier no longer stands once DISCOVER shows the device free;
+            // without a DISCOVER view the recorded refusal stands.
+            let held = if active {
+                st.access
+                    .as_ref()
+                    .filter(|p| p.is_held_elsewhere() && st.access_serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&serial)))
+                    .map(|p| p.holder.clone())
+            } else if f.advert.control.is_some() {
+                self.holder_of(&f)
+            } else {
+                st.held.get(&serial).cloned()
+            };
             out.push(Route {
                 name: f.advert.name.clone().or(record.and_then(|r| r.name)),
                 host: f.advert.host.clone(),
@@ -356,20 +446,37 @@ impl Controller {
     /// path to it. A device held elsewhere answers with its access problem
     /// (no datagram is sent) until Take Control.
     pub fn select(&self, serial: &str) -> bool {
-        let held = self.state.lock().unwrap().held.get(serial).cloned();
-        if let Some(holder) = held {
-            if !self.state.lock().unwrap().take_next.contains(serial) {
-                let mut s = self.state.lock().unwrap();
-                s.access = Some(AccessProblem::in_use(holder));
-                s.access_serial = Some(serial.to_string());
-                s.error = s.access.as_ref().map(|a| a.user_message());
-                drop(s);
-                self.host.emit(EVENT_STATUS);
+        let take = {
+            let mut s = self.state.lock().unwrap();
+            // Already on it and in control: nothing to do (macOS
+            // `LinkHub.connectPicked`).
+            if s.connecting.is_none()
+                && s.access.is_none()
+                && s.active.as_ref().is_some_and(|a| a.serial.eq_ignore_ascii_case(serial) && a.t.snapshot().liveness != Liveness::Offline)
+            {
                 return true;
             }
-        }
+            let take = s.take_next.contains(serial);
+            // A pick clears the earlier refusal; DISCOVER decides afresh.
+            if !take {
+                s.held.remove(serial);
+            }
+            take
+        };
         if self.path_for(serial).is_none() {
             return false;
+        }
+        // Held by another controller as DISCOVER sees it now: answered here,
+        // nothing sent, until Take Control.
+        if let Some(holder) = self.sighting(serial).filter(|_| !take).and_then(|f| self.holder_of(&f)) {
+            let mut s = self.state.lock().unwrap();
+            s.held.insert(serial.to_string(), holder.clone());
+            s.access = Some(AccessProblem::in_use(holder));
+            s.access_serial = Some(serial.to_string());
+            s.error = s.access.as_ref().map(|a| a.user_message());
+            drop(s);
+            self.host.emit(EVENT_STATUS | EVENT_DEVICES);
+            return true;
         }
         let epoch = {
             let mut s = self.state.lock().unwrap();
@@ -384,10 +491,7 @@ impl Controller {
         self.host.emit(EVENT_STATUS | EVENT_DEVICES);
         let me = self.weak.upgrade().expect("controller alive");
         let serial = serial.to_string();
-        std::thread::Builder::new()
-            .name("wifi connect".into())
-            .spawn(move || me.connect_worker(&serial, epoch))
-            .expect("spawn wifi connect");
+        self.spawn("wifi connect", move || me.connect_worker(&serial, epoch));
         true
     }
 
@@ -452,9 +556,11 @@ impl Controller {
 
     fn connect_worker(&self, serial: &str, epoch: u64) {
         let r = self.try_connect(serial, None);
+        let gate = self.attach_gate.lock().unwrap();
         let mut s = self.state.lock().unwrap();
-        if s.epoch != epoch {
+        if s.epoch != epoch || self.stop.load(Ordering::SeqCst) {
             drop(s);
+            drop(gate);
             if let Ok(t) = r {
                 t.close();
             }
@@ -463,13 +569,14 @@ impl Controller {
         s.connecting = None;
         match r {
             Ok(t) => {
-                if t.info().port != 0 {
-                    let _ = self.records.touch_host(serial, &t.info().host, t.info().port);
-                }
                 s.active = Some(ActiveLink { serial: serial.to_string(), t: Arc::clone(&t), via_failover: false, offline_since: None });
                 s.held.remove(serial);
                 drop(s);
-                self.host.attach(t, serial, false);
+                self.host.attach(Arc::clone(&t), serial, false);
+                drop(gate);
+                if t.info().port != 0 {
+                    let _ = self.records.touch_host(serial, &t.info().host, t.info().port);
+                }
                 self.host.emit(EVENT_SELECTION | EVENT_STATUS | EVENT_DEVICES);
             }
             Err(e) => {
@@ -485,6 +592,7 @@ impl Controller {
                     e => e.message(),
                 });
                 drop(s);
+                drop(gate);
                 self.host.emit(EVENT_STATUS | EVENT_DEVICES);
             }
         }
@@ -620,7 +728,20 @@ impl Controller {
     }
 
     fn start_failover(&self, serial: &str, generation: u64) {
-        if self.path_for(serial).is_none() || self.state.lock().unwrap().held.contains_key(serial) {
+        if self.path_for(serial).is_none() {
+            return;
+        }
+        // Held by another controller (as recorded, or as DISCOVER sees it
+        // now): show it, and never contact it (macOS `LinkHub.usbDetached`).
+        let holder = self.state.lock().unwrap().held.get(serial).cloned().or_else(|| self.sighting(serial).and_then(|f| self.holder_of(&f)));
+        if let Some(holder) = holder {
+            let mut s = self.state.lock().unwrap();
+            s.held.insert(serial.to_string(), holder.clone());
+            s.access = Some(AccessProblem::in_use(holder));
+            s.access_serial = Some(serial.to_string());
+            s.error = s.access.as_ref().map(|a| a.user_message());
+            drop(s);
+            self.host.emit(EVENT_STATUS | EVENT_DEVICES);
             return;
         }
         let epoch = {
@@ -632,10 +753,7 @@ impl Controller {
         self.host.emit(EVENT_STATUS | EVENT_DEVICES);
         let me = self.weak.upgrade().expect("controller alive");
         let serial = serial.to_string();
-        std::thread::Builder::new()
-            .name("wifi failover".into())
-            .spawn(move || me.failover_worker(&serial, generation, epoch))
-            .expect("spawn wifi failover");
+        self.spawn("wifi failover", move || me.failover_worker(&serial, generation, epoch));
     }
 
     fn failover_worker(&self, serial: &str, generation: u64, epoch: u64) {
@@ -643,9 +761,11 @@ impl Controller {
         loop {
             let attempt = Instant::now();
             let r = self.try_connect(serial, Some(generation));
+            let gate = self.attach_gate.lock().unwrap();
             let mut s = self.state.lock().unwrap();
-            if s.epoch != epoch {
+            if s.epoch != epoch || self.stop.load(Ordering::SeqCst) {
                 drop(s);
+                drop(gate);
                 if let Ok(t) = r {
                     t.close();
                 }
@@ -659,6 +779,7 @@ impl Controller {
                     s.notice = Some((FAILED_OVER_NOTICE.to_string(), Instant::now()));
                     drop(s);
                     self.host.attach(t, serial, true);
+                    drop(gate);
                     self.host.emit(EVENT_NOTICE);
                     self.host.emit(EVENT_SELECTION | EVENT_STATUS | EVENT_DEVICES);
                     return;
@@ -673,6 +794,7 @@ impl Controller {
                     s.access = Some(p);
                     s.access_serial = Some(serial.to_string());
                     drop(s);
+                    drop(gate);
                     self.host.emit(EVENT_STATUS | EVENT_DEVICES);
                     return;
                 }
@@ -681,11 +803,13 @@ impl Controller {
                         s.failover = None;
                         s.error = Some(FAILOVER_FAILED_MESSAGE.into());
                         drop(s);
+                        drop(gate);
                         self.host.emit(EVENT_STATUS | EVENT_DEVICES);
                         return;
                     }
                     let newly_offline = s.failover.as_mut().map(|f| !std::mem::replace(&mut f.offline, true)).unwrap_or(false);
                     drop(s);
+                    drop(gate);
                     if newly_offline {
                         self.host.emit(EVENT_STATUS | EVENT_DEVICES);
                     }
@@ -713,6 +837,7 @@ impl Controller {
     /// failing over to).
     pub fn status_json(&self) -> Value {
         let notice = self.notice();
+        let keyring_locked = self.tokens.is_locked();
         let s = self.state.lock().unwrap();
         let active = s.active.as_ref();
         let snap = active.map(|a| a.t.snapshot());
@@ -749,6 +874,9 @@ impl Controller {
             "firmware_install_help": on_wifi.then_some(FIRMWARE_OVER_USB_HELP),
             "wired_only_help": WIRED_ONLY_HELP,
             "wireless_help": on_wifi.then_some(WIRELESS_OVER_USB_HELP),
+            // Adopted devices are hidden while their tokens cannot be read.
+            "token_store_locked": keyring_locked,
+            "token_store_message": keyring_locked.then_some(super::store::KEYRING_LOCKED_MESSAGE),
         })
     }
 
@@ -758,9 +886,7 @@ impl Controller {
         let weak = Arc::downgrade(self);
         let stop = Arc::clone(&self.stop);
         let tick = self.tuning.tick;
-        std::thread::Builder::new()
-            .name("wifi controller".into())
-            .spawn(move || {
+        self.spawn("wifi controller", move || {
                 let mut notice_shown = false;
                 let mut last_retry = Instant::now();
                 while !stop.load(Ordering::SeqCst) {
@@ -777,8 +903,7 @@ impl Controller {
                         c.offline_check();
                     }
                 }
-            })
-            .expect("spawn wifi controller");
+            });
     }
 
     /// An active link offline: follow the device to a new address, and drop
@@ -807,10 +932,11 @@ impl Controller {
         }
         // Seen at a new address: continue there with the same generation.
         if let Ok(t) = self.try_connect(&serial, Some(generation)) {
+            let gate = self.attach_gate.lock().unwrap();
             let old = {
                 let mut s = self.state.lock().unwrap();
                 match s.active.as_mut() {
-                    Some(a) if a.serial == serial => {
+                    Some(a) if a.serial == serial && !self.stop.load(Ordering::SeqCst) => {
                         let old = std::mem::replace(&mut a.t, Arc::clone(&t));
                         a.offline_since = None;
                         s.error = None;
@@ -824,13 +950,20 @@ impl Controller {
                     old.set_sink(None);
                     old.close();
                     self.host.attach(t, &serial, true);
+                    drop(gate);
                     self.host.emit(EVENT_STATUS | EVENT_DEVICES);
                 }
-                None => t.close(),
+                None => {
+                    drop(gate);
+                    t.close();
+                }
             }
         }
     }
 
+    /// Stops everything; returns once no worker can touch the core's slot
+    /// (one still connecting is waited for a few seconds at most, and then
+    /// only closes what it opened).
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.discovery.stop();
@@ -838,11 +971,56 @@ impl Controller {
             let mut s = self.state.lock().unwrap();
             s.epoch += 1;
             s.failover = None;
+            s.connecting = None;
             s.active.take()
         };
+        // A worker past its epoch check is putting its link in the slot:
+        // wait for it; any later one sees the epoch and stops.
+        drop(self.attach_gate.lock().unwrap());
+        let a = a.or_else(|| self.state.lock().unwrap().active.take());
         if let Some(a) = a {
             a.t.set_sink(None);
             a.t.close();
+        }
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+        for t in threads {
+            join_bounded(t, THREAD_JOIN_BOUND);
+        }
+    }
+
+    /// The Wi-Fi side as the hub shares it: the device the core is on while
+    /// this Console holds its control (`in_slot`, the transport the core
+    /// has), a failover in its window, or a device another controller took
+    /// or holds (macOS `LinkHub` keeps the Wi-Fi device attached only while
+    /// its path is live and unrefused: `bindWiFi`, `dropWiFi`).
+    pub fn share_state(&self, in_slot: Option<&Arc<WifiTransport>>) -> WifiShare {
+        let s = self.state.lock().unwrap();
+        let held = |serial: &str| {
+            s.access
+                .as_ref()
+                .filter(|p| p.is_held_elsewhere() && s.access_serial.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(serial)))
+                .map(|p| OfflineNote {
+                    reason: if p.kind == wire::AccessKind::ControlTaken { OfflineReason::Taken } else { OfflineReason::InUse },
+                    holder: p.holder.clone(),
+                })
+        };
+        if let Some(a) = &s.active {
+            if let Some(note) = held(&a.serial) {
+                return WifiShare::LetGo { serial: a.serial.clone(), note };
+            }
+            let in_core = in_slot.is_some_and(|t| Arc::ptr_eq(t, &a.t));
+            if !in_core || s.access.is_some() || a.t.snapshot().liveness == Liveness::Offline {
+                return WifiShare::Idle;
+            }
+            return WifiShare::Driving { transport: Arc::clone(&a.t) as Arc<dyn Transport>, serial: a.serial.clone() };
+        }
+        if let Some(f) = &s.failover {
+            // Missed the window: the device is offline until a retry lands.
+            return if f.offline { WifiShare::Idle } else { WifiShare::FailingOver { serial: f.serial.clone() } };
+        }
+        match s.access_serial.as_deref().and_then(|serial| held(serial).map(|n| (serial, n))) {
+            Some((serial, note)) => WifiShare::LetGo { serial: serial.to_string(), note },
+            None => WifiShare::Idle,
         }
     }
 
@@ -1236,6 +1414,189 @@ mod tests {
         r.dev.push_notification(vec![0x02, 0x04, 2, 0, 3, 0, 0, 0]);
         std::thread::sleep(Duration::from_millis(100));
         assert!(r.host.packets.0.lock().unwrap().is_empty());
+    }
+
+    /// M9: a refusal recorded earlier does not outlive DISCOVER showing the
+    /// device free (macOS `publishReachable`, `connectPicked`).
+    #[test]
+    fn a_stale_refusal_gives_way_to_discover() {
+        let r = rig();
+        r.see(Some(wire::Holder { client_id: [9; 8], name: "Studio Mac".into() }));
+        assert!(r.c.select(SN));
+        assert_eq!(r.c.status_json()["access_problem"], "in_use");
+        // The other console let go; the next round shows the device free.
+        r.see(None);
+        assert_eq!(r.c.routes()[0].held_by, None, "DISCOVER is the live view");
+        assert!(r.c.select(SN));
+        r.wait("attach", |r| r.c.active_serial().is_some() && r.host.log().iter().any(|l| l.starts_with("attach")));
+        assert_eq!(r.dev.holder().map(|h| h.2), Some(r.c.identity().name.clone()));
+    }
+
+    /// M9: without a DISCOVER view (older firmware) the recorded refusal stands.
+    #[test]
+    fn without_a_discover_view_the_recorded_refusal_stands() {
+        let r = rig();
+        r.c.state.lock().unwrap().held.insert(SN.into(), Some("Studio Mac".into()));
+        r.c.discovery().inject(Advert {
+            source: AdvertSource::Discover,
+            serial: Some(SN.into()),
+            mac: None,
+            host: "127.0.0.1".into(),
+            port: r.dev.port(),
+            platform: None,
+            firmware: None,
+            vendor_major: None,
+            wire_version: None,
+            name: None,
+            token_provisioned: Some(true),
+            instance: None,
+            control: None,
+        });
+        assert_eq!(r.c.routes()[0].held_by, Some(Some("Studio Mac".into())));
+    }
+
+    /// M9: a failover never contacts a device DISCOVER shows held elsewhere,
+    /// and says who has it.
+    #[test]
+    fn no_failover_to_a_device_held_elsewhere() {
+        let r = rig();
+        r.see(Some(wire::Holder { client_id: [9; 8], name: "Studio Mac".into() }));
+        r.dev.clear_received();
+        r.c.usb_changed(vec![SN.into()], Some((SN.into(), 9)));
+        r.c.usb_changed(vec![], None);
+        assert!(!r.c.is_busy());
+        assert_eq!(r.c.status_json()["access_problem"], "in_use");
+        assert_eq!(r.c.status_json()["conflict"]["holder"], "Studio Mac");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(r.dev.received().is_empty(), "never contacted");
+        assert!(r.host.log().is_empty());
+        match r.c.share_state(None) {
+            WifiShare::LetGo { serial, note } => {
+                assert_eq!(serial, SN);
+                assert_eq!(note, OfflineNote { reason: OfflineReason::InUse, holder: Some("Studio Mac".into()) });
+            }
+            _ => panic!("the hub lets the device go"),
+        }
+    }
+
+    /// m15: picking the device already on keeps the link (no BYE, no HELLO).
+    #[test]
+    fn picking_the_device_already_on_keeps_the_link() {
+        let r = rig();
+        r.c.select(SN);
+        r.wait("attach", |r| r.c.active_serial().is_some() && r.host.log().iter().any(|l| l.starts_with("attach")));
+        let t = r.c.active_transport().unwrap();
+        r.dev.clear_received();
+        assert!(r.c.select(SN));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(Arc::ptr_eq(&t, &r.c.active_transport().unwrap()), "the same link");
+        assert_eq!(r.host.log().len(), 1, "{:?}", r.host.log());
+        assert!(r.dev.received().iter().all(|q| q.kind != wire::PacketType::Bye && q.kind != wire::PacketType::Hello));
+    }
+
+    /// m20: a DISCOVER reply without a serial is matched by the MAC recorded
+    /// at adoption (macOS `WiFiFailover.update`).
+    #[test]
+    fn a_reply_without_a_serial_is_matched_by_its_mac() {
+        let r = rig_with(Some(TOKEN), false);
+        r.c.records()
+            .put(WifiRecord {
+                serial: SN.into(),
+                mac: Some("28:CD:C1:00:00:01".into()),
+                name: Some("Kitchen".into()),
+                port: 1,
+                last_host: None,
+                token_set_here: true,
+                open_mode: false,
+                adopted_at: 1,
+            })
+            .unwrap();
+        // A controller on the same records that has seen only a
+        // serial-less reply.
+        let host = Arc::new(Host::default());
+        let tokens = Arc::new(MemoryTokens::default());
+        tokens.set(SN, &TOKEN).unwrap();
+        let c = Controller::new(Arc::clone(&host) as Arc<dyn SlotHost>, RecordStore::in_dir(&r.dir), tokens, fast());
+        c.discovery().inject(Advert {
+            source: AdvertSource::Discover,
+            serial: None,
+            mac: Some("28cdc1000001".into()),
+            host: "127.0.0.1".into(),
+            port: r.dev.port(),
+            platform: None,
+            firmware: None,
+            vendor_major: None,
+            wire_version: None,
+            name: None,
+            token_provisioned: Some(true),
+            instance: None,
+            control: Some(ControlAdvert { open_mode: false, holder: None }),
+        });
+        let routes = c.routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].serial, SN);
+        assert_eq!(routes[0].port, r.dev.port());
+        assert!(c.select(SN));
+        let end = Instant::now() + Duration::from_secs(10);
+        while !host.log().iter().any(|l| l.starts_with("attach")) {
+            assert!(Instant::now() < end, "never attached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(r.c.records().get(SN).unwrap().last_host.as_deref(), Some("127.0.0.1"), "the record follows the address");
+        c.shutdown();
+    }
+
+    /// m18: once shutdown returns, a connect that was under way never puts
+    /// its link in the slot.
+    #[test]
+    fn nothing_reaches_the_slot_after_shutdown() {
+        let r = rig();
+        r.dev.faults().delay_min = Duration::from_millis(60);
+        r.dev.faults().delay_max = Duration::from_millis(60);
+        assert!(r.c.select(SN));
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        r.c.shutdown();
+        assert!(started.elapsed() < THREAD_JOIN_BOUND + Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(r.host.log().iter().all(|l| !l.starts_with("attach")), "{:?}", r.host.log());
+        assert!(r.c.active_serial().is_none());
+    }
+
+    /// M11: what the hub shares while the core is on the device over Wi-Fi.
+    #[test]
+    fn the_hub_shares_the_device_only_while_this_console_drives_it() {
+        let r = rig();
+        assert!(matches!(r.c.share_state(None), WifiShare::Idle));
+        r.c.select(SN);
+        r.wait("attach", |r| r.c.active_serial().is_some() && r.host.log().iter().any(|l| l.starts_with("attach")));
+        let t = r.c.active_transport().unwrap();
+        assert!(matches!(r.c.share_state(None), WifiShare::Idle), "not the core's device");
+        match r.c.share_state(Some(&t)) {
+            WifiShare::Driving { serial, transport } => {
+                assert_eq!(serial, SN);
+                assert_eq!(transport.generation(), t.generation());
+            }
+            _ => panic!("driving"),
+        }
+        // Taken by another console: let go, saying who.
+        let _other = other_console(&r.dev, true);
+        r.wait("taken", |r| r.c.status_json()["access_problem"] == "control_taken");
+        match r.c.share_state(Some(&t)) {
+            WifiShare::LetGo { note, .. } => assert_eq!(note, OfflineNote { reason: OfflineReason::Taken, holder: Some("Studio Mac".into()) }),
+            _ => panic!("let go"),
+        }
+    }
+
+    #[test]
+    fn a_failover_in_its_window_keeps_the_hubs_slot() {
+        let r = rig();
+        r.dev.faults().silent = true;
+        r.c.usb_changed(vec![SN.into()], Some((SN.into(), 7)));
+        r.c.usb_changed(vec![], None);
+        assert!(matches!(r.c.share_state(None), WifiShare::FailingOver { ref serial } if serial == SN));
+        r.wait("offline", |r| r.c.status_json()["liveness"] == "offline");
+        assert!(matches!(r.c.share_state(None), WifiShare::Idle), "missed the window: offline");
     }
 
     /// Windows bug 10: a hub-driven device listed by its Wi-Fi route.

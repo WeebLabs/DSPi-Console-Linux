@@ -68,9 +68,31 @@ QtObject {
         sourceNameEdits = ({})
         deviceNameEdit = undefined
     }
-    // Drafts belong to the board they were typed for
+    // Drafts belong to the board they were typed for (macOS
+    // `noteSelectedDevice`): another board, picked by hand or automatically
+    // after an unplug, drops them all; no board keeps them, so a re-plug of
+    // the same one still has them
     readonly property string serial: bridge.selectedSerial
-    onSerialChanged: clearNames()
+    property string draftSerial: ""
+    onSerialChanged: {
+        if (serial === "") return
+        if (draftSerial !== "" && serial !== draftSerial) resetForNewDevice()
+        draftSerial = serial
+    }
+    // `resetForNewDevice`: the global draft, the names and the Bluetooth
+    // switches start again from what the device holds
+    function resetForNewDevice() {
+        clearNames()
+        btDraft = -1
+        btStored = -1
+        load()
+    }
+    // A device restore rewrote the startup slot, the modes and the names:
+    // a draft made before it would write the old values back
+    property Connections restoreWatch: Connections {
+        target: deviceBackup
+        function onFinished(r) { if (r.kind === "restore") ctx.resetForNewDevice() }
+    }
 
     readonly property bool dacDirty: {
         var h = bridge.hardware
@@ -182,5 +204,8 @@ QtObject {
         target: bridge
         function onStateChanged() { if (!ctx.edited) ctx.load() }
     }
-    Component.onCompleted: load()
+    Component.onCompleted: {
+        draftSerial = serial
+        load()
+    }
 }

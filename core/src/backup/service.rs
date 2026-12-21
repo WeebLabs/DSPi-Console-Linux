@@ -315,7 +315,7 @@ fn put_back<A: CoreAccess>(ctx: &Ctx<A>, original_active: usize, last_loaded: Op
             // alone rather than rewritten.
             let hardware = ctx.a.with(|c| c.state.output_config_mode == 1);
             let options = IMPORT_VOLUMES | if hardware { IMPORT_HARDWARE } else { 0 };
-            ctx.a.with(|c| c.import_preset(live, options))?;
+            ctx.import(live, options)?;
             confirm_input_source(ctx, live);
             ctx.quiesce(ctx.timing.write_settle, false)?;
         }
@@ -527,7 +527,7 @@ fn run_step<A: CoreAccess>(
         }
         StepKind::IndependentOutputConfig => {
             if let Some(d) = &step.document {
-                let applied = ctx.a.with(|c| c.import_preset(d, IMPORT_HARDWARE | IMPORT_IO_ONLY))?;
+                let applied = ctx.import(d, IMPORT_HARDWARE | IMPORT_IO_ONLY)?;
                 for s in &applied.skipped {
                     match s.strip_suffix(REFUSED_SUFFIX) {
                         Some(w) => report.fail(format!("Output configuration: {w} (the device did not take it)")),
@@ -596,7 +596,7 @@ fn run_step<A: CoreAccess>(
             if let Some(d) = &step.document {
                 let hardware = options.hardware_io && ctx.a.with(|c| c.state.output_config_mode == 1);
                 let applied =
-                    ctx.a.with(|c| c.import_preset(d, IMPORT_VOLUMES | if hardware { IMPORT_HARDWARE } else { 0 }))?;
+                    ctx.import(d, IMPORT_VOLUMES | if hardware { IMPORT_HARDWARE } else { 0 })?;
                 add_apply_report(report, UNSAVED_CHANGES_NAME, &applied, doc.directory.as_ref().and_then(|d| d.master_volume_mode));
                 confirm_input_source(ctx, d);
                 ctx.quiesce(t.write_settle, true)?;
@@ -610,7 +610,7 @@ fn run_step<A: CoreAccess>(
         }
         StepKind::SaveOutputConfig => {
             ctx.quiesce(t.write_settle, true)?;
-            let status = ctx.a.with(|c| c.save_output_config());
+            let status = ctx.save_output_config();
             if !matches!(status, Ok(PRESET_OK)) {
                 fail_unless_gone(
                     ctx,
@@ -659,7 +659,7 @@ fn restore_preset<A: CoreAccess>(
     }
     let with_preset_io = ctx.a.with(|c| c.state.output_config_mode == 1);
     if with_preset_io && !options.hardware_io {
-        let kept = ctx.a.with(|c| c.import_preset(board_io, IMPORT_HARDWARE | IMPORT_IO_ONLY))?;
+        let kept = ctx.import(board_io, IMPORT_HARDWARE | IMPORT_IO_ONLY)?;
         for s in &kept.skipped {
             match s.strip_suffix(REFUSED_SUFFIX) {
                 Some(w) => report.fail(format!("{name}: {w} (the device did not take it)")),
@@ -668,7 +668,7 @@ fn restore_preset<A: CoreAccess>(
         }
     }
     let hardware = with_preset_io && options.hardware_io;
-    let applied = ctx.a.with(|c| c.import_preset(document, IMPORT_VOLUMES | if hardware { IMPORT_HARDWARE } else { 0 }))?;
+    let applied = ctx.import(document, IMPORT_VOLUMES | if hardware { IMPORT_HARDWARE } else { 0 })?;
     add_apply_report(report, &name, &applied, doc.directory.as_ref().and_then(|d| d.master_volume_mode));
     confirm_input_source(ctx, document);
     ctx.quiesce(t.write_settle, true)?;
@@ -747,6 +747,11 @@ fn confirm_input_source<A: CoreAccess>(ctx: &Ctx<A>, doc: &Value) {
 
 /// One preset's apply, folded into the restore report.
 pub fn add_apply_report(report: &mut RestoreReport, preset: &str, applied: &ImportReport, backup_master_volume_mode: Option<i64>) {
+    // The document's input-pair links: the last applied one's stand
+    // (Windows `PresetFileService` sets them per document)
+    if applied.links.is_some() {
+        report.input_links = applied.links;
+    }
     for s in &applied.skipped {
         if s == INDEPENDENT_MASTER_VOLUME_SKIP {
             if let Some(line) = plan::master_volume_skip(s, backup_master_volume_mode) {

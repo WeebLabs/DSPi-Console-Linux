@@ -37,7 +37,7 @@ AppWindow {
             anchors.centerIn: parent
             spacing: 6
             Icon { visible: tb.icon !== ""; name: tb.icon; size: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.8); anchors.verticalCenter: parent.verticalCenter }
-            Text { text: tb.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
+            Text { textFormat: Text.PlainText; text: tb.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
         }
         MouseArea { id: tbMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: tb.clicked() }
         ToolTip.visible: tbMouse.containsMouse && tip !== ""
@@ -75,12 +75,14 @@ AppWindow {
                     color: !win.listening ? Qt.rgba(1, 1, 1, 0.35) : monitor.paused ? "#ff9f0a" : "#32d74b"
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: !win.listening ? "Inactive" : monitor.paused ? "Paused" : "Listening"
                     font.pixelSize: 11
                     color: isMacOS ? (!win.listening ? MacColors.secondaryLabel : monitor.paused ? MacColors.orange : MacColors.green) : !win.listening ? Qt.rgba(1, 1, 1, 0.5) : monitor.paused ? "#ff9f0a" : "#32d74b"
                 }
             }
             Text {
+                textFormat: Text.PlainText
                 text: monitor.count + (monitor.count === 1 ? " event" : " events")
                 font.pixelSize: 11
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -117,6 +119,7 @@ AppWindow {
             spacing: 14
             height: 17
             Text {
+                textFormat: Text.PlainText
                 text: model.time
                 font.family: "monospace"
                 font.pixelSize: 11
@@ -134,6 +137,7 @@ AppWindow {
         }
 
         Text {
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             visible: monitor.count === 0
             text: win.listening ? "Waiting for the device to report a change" : "Connect a DSPi to see its notifications"

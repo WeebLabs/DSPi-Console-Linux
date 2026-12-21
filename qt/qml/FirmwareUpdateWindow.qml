@@ -123,8 +123,8 @@ AppWindow {
                 anchors.leftMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 1
-                Text { text: "Firmware Update"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
-                Text { text: "Install firmware " + win.bundled + " onto a DSPi board"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                Text { textFormat: Text.PlainText; text: "Firmware Update"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
+                Text { textFormat: Text.PlainText; text: "Install firmware " + win.bundled + " onto a DSPi board"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.07) }
         }
@@ -222,7 +222,7 @@ AppWindow {
                         id: manual
                         visible: !win.showBootselHint && win.showManualHint
                         spacing: 4
-                        Text { text: "Flashing a UF2 of your own?"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+                        Text { textFormat: Text.PlainText; text: "Flashing a UF2 of your own?"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
                         Text {
                             text: "Enter bootloader mode without installing"
                             font.pixelSize: 11

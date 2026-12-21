@@ -27,13 +27,13 @@ podman build -t dspi-console-build-fedora -f "$here/Containerfile.fedora" "$here
 podman run --rm -v "$repo":/src:z dspi-console-build-fedora /src/packaging/linux/build-fedora.sh
 
 # The in-app updater installs an AppImage only with a valid Ed25519
-# signature from the release key (update-signing.sh, as the macOS Console's
-# Tools/UpdateSigning). Upload the .sig with the AppImage.
+# signature from the release key over its version and SHA-256
+# (update-signing.sh). Upload the .sig with the AppImage.
 appimage="$repo/dist/DSPi-Console-$version-x86_64.AppImage"
 if "$here/update-signing.sh" has-key; then
     "$here/update-signing.sh" check-embedded
-    "$here/update-signing.sh" sign "$appimage"
-    "$here/update-signing.sh" verify "$appimage"
+    "$here/update-signing.sh" sign "$appimage" "$version"
+    "$here/update-signing.sh" verify "$appimage" "$version"
 else
     echo "NOTE: no update signing key is configured, so the AppImage is NOT signed." >&2
     echo "      The in-app updater will not install this release; it will open the release page instead." >&2

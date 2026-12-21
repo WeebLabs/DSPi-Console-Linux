@@ -32,6 +32,7 @@ Column {
                 color: MacColors.label
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: section.title
                 font.pixelSize: 13
@@ -42,6 +43,7 @@ Column {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: !isMacOS && section.title !== ""
         text: section.title
         leftPadding: 4
@@ -64,6 +66,7 @@ Column {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: section.footnote !== ""
         width: parent.width
         wrapMode: Text.WordWrap

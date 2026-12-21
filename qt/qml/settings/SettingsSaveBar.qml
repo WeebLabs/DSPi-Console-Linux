@@ -16,8 +16,8 @@ Rectangle {
         x: 20
         anchors.verticalCenter: parent.verticalCenter
         spacing: 1
-        Text { text: "Unsaved changes"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.secondaryLabel : "white" }
-        Text { text: "Saving writes these settings to the device's flash"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
+        Text { textFormat: Text.PlainText; text: "Unsaved changes"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.secondaryLabel : "white" }
+        Text { textFormat: Text.PlainText; text: "Saving writes these settings to the device's flash"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5) }
     }
 
     // A button in the app's style: outlined (secondary) or filled accent
@@ -35,6 +35,7 @@ Rectangle {
         border.color: isMacOS ? "transparent" : primary ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
         Text {
             id: label
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: btn.text
             font.pixelSize: 13

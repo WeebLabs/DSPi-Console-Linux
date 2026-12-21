@@ -90,6 +90,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             width: 24
             leftPadding: isMacOS ? 12 : 0     // macOS: the native 12 pt gap after the dot
             text: (bandIndex + 1).toString()
@@ -117,6 +118,7 @@ Rectangle {
                  : typeMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : "transparent"
 
             Text {
+                textFormat: Text.PlainText
                 anchors.left: parent.left
                 anchors.leftMargin: 6
                 anchors.right: typeChevrons.left
@@ -163,6 +165,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             color: isMacOS ? "transparent" : ltMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.04)
             Text {
+                textFormat: Text.PlainText
                 anchors.fill: parent
                 leftPadding: 10
                 verticalAlignment: Text.AlignVCenter

@@ -11,6 +11,7 @@ Item {
         id: linkRow
         spacing: 4
         Text {
+            textFormat: Text.PlainText
             text: link.text
             font.pixelSize: 12
             color: isMacOS ? MacColors.label : linkMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.75)

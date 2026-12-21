@@ -146,6 +146,7 @@ Popup {
             }
             Text {
                 id: check
+                textFormat: Text.PlainText
                 x: MenuStyle.sideInset
                 width: 16
                 anchors.verticalCenter: parent.verticalCenter
@@ -155,6 +156,7 @@ Popup {
                 color: isMacOS ? (row.hot ? "white" : MacColors.label) : "#3a96ff"
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.left: check.right
                 anchors.verticalCenter: parent.verticalCenter
                 text: entry.text
@@ -180,6 +182,7 @@ Popup {
                         color: isMacOS ? (isCurrent ? (row.hot ? Qt.rgba(1, 1, 1, 0.25) : MenuStyle.highlight) : chipMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.07)) : isCurrent ? MenuStyle.highlight
                              : chipMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.07)
                         Text {
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: modelData + (modelData.indexOf("°") < 0 ? " dB" : "")
                             font.pixelSize: MenuStyle.smallFontSize

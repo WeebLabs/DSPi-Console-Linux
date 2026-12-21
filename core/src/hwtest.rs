@@ -395,12 +395,21 @@ fn hw_presets() {
     assert_eq!(core.load_preset(slot).unwrap(), PRESET_OK);
     assert_eq!(core.get_preset_active().unwrap(), slot);
     // The load is announced (PRESET_LOADED, then BULK_INVALIDATED from the
-    // preset source) and followed by a re-read
+    // preset source); load_preset already read the parameters, so the
+    // announcement of our own load is not read again (macOS
+    // suppressDeviceResync)
     thread::sleep(Duration::from_millis(300));
     let r = core.process_notifications();
     eprintln!("after load: flags {:#x}", r.flags);
     assert_ne!(r.flags & crate::notify::NOTIFY_PRESET, 0);
-    assert_ne!(r.flags & crate::notify::NOTIFY_REFRESHED, 0);
+    assert_eq!(r.flags & crate::notify::NOTIFY_REFRESHED, 0, "our own load is read once");
+    // A load from elsewhere is still read: the window has passed
+    thread::sleep(Duration::from_millis(3200));
+    assert_eq!(core.load_preset(slot).unwrap(), PRESET_OK);
+    core.own_load_refreshed = None;
+    thread::sleep(Duration::from_millis(300));
+    let r = core.process_notifications();
+    assert_ne!(r.flags & crate::notify::NOTIFY_REFRESHED, 0, "a load this core did not make is re-read");
     assert_eq!(core.delete_preset(slot).unwrap(), PRESET_OK);
     let dir = core.get_preset_directory().unwrap();
     assert!(dir.occupied_mask & (1 << slot) == 0);

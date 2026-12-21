@@ -161,6 +161,7 @@ Rectangle {
                 spacing: 4
                 PeqShapeGlyph { type: hud.type; color: isMacOS ? (hud.bypass ? Qt.rgba(1, 1, 1, 0.4) : hud.tint) : hud.tint; width: 16; height: 10; anchors.verticalCenter: parent.verticalCenter }
                 Text {
+                    textFormat: Text.PlainText
                     text: hud.codes[hud.type] || "?"
                     font.pixelSize: 10
                     font.weight: Font.DemiBold
@@ -217,8 +218,9 @@ Rectangle {
         property string value: ""
         width: rows.width
         height: 16
-        Label { text: parent.label }
+        Label { textFormat: Text.PlainText; text: parent.label }
         Text {
+            textFormat: Text.PlainText
             anchors.right: parent.right
             anchors.rightMargin: 4
             anchors.verticalCenter: parent.verticalCenter
@@ -242,7 +244,7 @@ Rectangle {
             width: rows.width
             height: 16
             readonly property bool khz: (hud.v.freq || 0) >= 1000
-            Label { text: "Freq" }
+            Label { textFormat: Text.PlainText; text: "Freq" }
             ValueField {
                 id: freqField
                 anchors.right: parent.right
@@ -271,7 +273,7 @@ Rectangle {
             visible: hud.v.usesGain === true
             width: rows.width
             height: 16
-            Label { text: "Gain" }
+            Label { textFormat: Text.PlainText; text: "Gain" }
             ValueField {
                 id: gainField
                 anchors.right: parent.right
@@ -294,7 +296,7 @@ Rectangle {
             visible: hud.v.usesQ === true
             width: rows.width
             height: 16
-            Label { text: "Width" }
+            Label { textFormat: Text.PlainText; text: "Width" }
             ValueField {
                 id: qField
                 anchors.right: parent.right

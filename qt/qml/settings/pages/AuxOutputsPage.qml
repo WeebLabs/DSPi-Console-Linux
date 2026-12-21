@@ -16,6 +16,7 @@ SettingsPage {
     CsControlsView { cs: page.csHelper; auxPage: true }
 
     Text {
+        textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
         leftPadding: 4

@@ -79,9 +79,16 @@ impl Lease {
         if self.guard.is_none() || self.since.elapsed() < self.renew_after {
             return Ok(());
         }
-        self.guard = None; // releases
-        self.guard = lock::acquire(&self.transport, self.reason, LOCK_TIMEOUT);
+        // The holder's own acquire only extends the lock, and one release
+        // clears it: take it again first, then forget the old guard without
+        // releasing, so no other console gets in between (Windows releases
+        // first; this closes that gap).
+        let again = lock::acquire(&self.transport, self.reason, LOCK_TIMEOUT);
         self.since = Instant::now();
+        match again {
+            Some(g) => std::mem::forget(self.guard.replace(g)),
+            None => self.guard = None,
+        }
         if self.guard.is_none() {
             return Err(Stop::Io(format!("{}; another console took the device part way through.", lock::refusal_message())));
         }
@@ -156,6 +163,26 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
 
     pub fn poll_interval(&self) -> Duration {
         Duration::from_millis(if self.network { 100 } else { 25 })
+    }
+
+    /// Apply a preset document within the run's lock (Windows
+    /// `PresetFileService.ApplyLockedAsync`): `import_preset` would take the
+    /// lock again and release it at its end, letting another console in
+    /// between this run's writes. Refused (no lease and the lock taken
+    /// elsewhere) is a failure, not an empty report.
+    pub fn import(&self, doc: &serde_json::Value, options: u32) -> R<crate::presetfile::ImportReport> {
+        let held = self.lease.is_some();
+        let r = self.a.with(|c| if held { c.import_preset_unlocked(doc, options) } else { c.import_preset(doc, options) })?;
+        if r.locked_out {
+            return Err(Stop::Io(lock_refused_message("apply a configuration to")));
+        }
+        Ok(r)
+    }
+
+    /// STORE.OUTPUT_CONFIG_SAVE within the run's lock.
+    pub fn save_output_config(&self) -> crate::transport::Result<u8> {
+        let held = self.lease.is_some();
+        self.a.with(|c| if held { c.save_output_config_unlocked() } else { c.save_output_config() })
     }
 
     pub fn keep_lock(&mut self) -> R<()> {
@@ -291,10 +318,13 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
     // ── Preset operations that wait ──
 
     fn preset_action(&self, cmd: &VendorCommand, slot: u8, family: LegacyStatusFamily) -> R<u8> {
-        let r = self.a.with(|c| {
+        // The action waits on the device (a deferred load or save): with the
+        // core's lock released, so the UI's getters are not held up
+        let dev = self.a.with(|c| {
             c.flush_band_writes();
-            c.dev().map(|d| d.legacy_action(cmd, slot as u16, &[], family, &[]))
+            c.dev()
         });
+        let r = dev.map(|d| d.legacy_action(cmd, slot as u16, &[], family, &[]));
         match r {
             Err(_) => Err(Stop::Io("The device is not connected.".into())),
             Ok(Ok(status)) => Ok(status),

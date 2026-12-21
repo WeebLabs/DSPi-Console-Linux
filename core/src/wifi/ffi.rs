@@ -143,6 +143,10 @@ impl SlotHost for Host {
                 svc.queue().post(move || s.composite().wifi_changed());
             }
         }
+        if bits & (DSPI_WIFI_EVENT_SELECTION | DSPI_WIFI_EVENT_STATUS) != 0 {
+            // The hub shares the Wi-Fi device while this Console drives it.
+            crate::link::ffi::wifi_share_changed(self.ptr());
+        }
         let cb = self.callback.lock().unwrap().as_ref().map(|(f, u)| (*f, u.0));
         if let Some((f, u)) = cb {
             f(bits, u);
@@ -158,6 +162,17 @@ struct Op {
     stage: Option<JoinStage>,
     result: Option<Value>,
     scan: Vec<Value>,
+    /// Its thread, for shutdown to wait on.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The Wi-Fi side for the hub: the device the core is on over Wi-Fi while
+/// this Console holds it, a failover in progress, or a device another
+/// controller took. Takes no core lock.
+pub(crate) fn share_state(core: *mut FfiCore) -> crate::link::usb_device::WifiShare {
+    let Some((c, host, _)) = find(core) else { return Default::default() };
+    let in_slot = host.slot.lock().unwrap().clone();
+    c.share_state(in_slot.as_ref())
 }
 
 struct Entry {
@@ -235,6 +250,12 @@ pub extern "C" fn dspi_wifi_shutdown(core: *mut FfiCore) {
     *e.host.callback.lock().unwrap() = None;
     let ours = e.host.slot.lock().unwrap().take();
     e.controller.shutdown();
+    // A Wireless operation still running holds only its USB transport; wait
+    // a moment for it, then let it finish on its own (its events go nowhere).
+    let op_thread = e.op.lock().unwrap().thread.take();
+    if let Some(t) = op_thread {
+        controller::join_bounded(t, std::time::Duration::from_secs(2));
+    }
     if let Some(t) = ours {
         with_core(core, |c| {
             if c.device_manager.transport().is_some_and(|a| same(&a, &t)) {
@@ -324,7 +345,8 @@ pub extern "C" fn dspi_wifi_disconnect(core: *mut FfiCore) {
 /// connecting, failing_over, via_failover, wifi_host, access_problem,
 /// access_message, conflict: {holder, take_control_help}, notice, error,
 /// available, telemetry_live, firmware_install_available,
-/// firmware_install_help, wired_only_help, wireless_help}`.
+/// firmware_install_help, wired_only_help, wireless_help,
+/// token_store_locked, token_store_message}`.
 #[no_mangle]
 pub extern "C" fn dspi_wifi_status_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
     write_json(find(core).map(|(c, _, _)| c.status_json()), out_buf, buf_len)
@@ -467,9 +489,13 @@ fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, wo
     }
     host.emit(DSPI_WIFI_EVENT_RADIO);
     let name = name.to_string();
-    std::thread::Builder::new()
+    let op_cell = Arc::clone(&op);
+    let spawned = std::thread::Builder::new()
         .name(format!("wifi radio {name}"))
         .spawn(move || {
+            // A person started this: a locked keyring may show its unlock
+            // prompt (this thread can wait for them).
+            super::secret::allow_prompts(true);
             let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), timing: Timing::default() };
             let (op2, host2) = (Arc::clone(&op), Arc::clone(&host));
             let progress = move |s: JoinStage| {
@@ -497,8 +523,17 @@ fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, wo
             }
             // Adoption and resets change the routes.
             host.emit(DSPI_WIFI_EVENT_RADIO | DSPI_WIFI_EVENT_DEVICES);
-        })
-        .is_ok()
+        });
+    match spawned {
+        Ok(h) => {
+            op_cell.lock().unwrap().thread = Some(h);
+            true
+        }
+        Err(_) => {
+            op_cell.lock().unwrap().running = false;
+            false
+        }
+    }
 }
 
 fn snap(r: Result<radio::RadioSnapshot, Failure>) -> Result<Value, Failure> {
@@ -511,7 +546,9 @@ fn snap(r: Result<radio::RadioSnapshot, Failure>) -> Result<Value, Failure> {
 #[no_mangle]
 pub extern "C" fn dspi_radio_join(core: *mut FfiCore, ssid: *const c_char, passphrase: *const c_char, security: u8, country: *const c_char) -> bool {
     let (Some(ssid), Some(security)) = (c_str(ssid).map(str::to_string), Security::from_u8(security)) else { return false };
-    let mut pass = c_str(passphrase).unwrap_or("").to_string();
+    // Wiped when the work is dropped: after the join, or at once when
+    // start_op refuses (no USB board, an operation already running).
+    let pass = Passphrase(c_str(passphrase).unwrap_or("").to_string());
     let country = c_str(country).filter(|c| !c.is_empty()).map(str::to_string);
     let s2 = ssid.clone();
     start_op(
@@ -519,13 +556,24 @@ pub extern "C" fn dspi_radio_join(core: *mut FfiCore, ssid: *const c_char, passp
         "join",
         Area::Network,
         Some(ssid.clone()),
-        Box::new(move |r, progress| {
-            let out = snap(r.join(&s2, &pass, security, country.as_deref(), progress));
-            // SAFETY: zeroing a String's bytes leaves valid UTF-8.
-            unsafe { pass.as_bytes_mut().fill(0) };
-            out
-        }),
+        Box::new(move |r, progress| snap(r.join(&s2, &pass.0, security, country.as_deref(), progress))),
     )
+}
+
+/// This side's copy of a join passphrase, zeroed when dropped.
+struct Passphrase(String);
+
+impl Passphrase {
+    fn wipe(&mut self) {
+        // SAFETY: zero bytes are valid UTF-8.
+        unsafe { self.0.as_bytes_mut().fill(0) };
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 #[no_mangle]
@@ -647,6 +695,30 @@ mod tests {
     use std::ffi::CString;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
+
+    /// m19: a refused join still wipes this side's copy of the passphrase.
+    #[test]
+    fn a_refused_join_wipes_the_passphrase() {
+        let mut p = Passphrase("hunter22".into());
+        p.wipe();
+        assert!(p.0.bytes().all(|b| b == 0) && p.0.len() == 8);
+        // No core set up: start_op refuses, and the work (which owns the
+        // copy) is dropped at once rather than leaked.
+        struct Probe(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Probe(Arc::clone(&dropped));
+        let refused = start_op(std::ptr::null_mut(), "join", Area::Network, None, Box::new(move |_r, _p| {
+            let _keep = &probe;
+            Err(Failure::of(super::radio::ErrorKind::Disconnected))
+        }));
+        assert!(!refused);
+        assert!(dropped.load(Ordering::SeqCst), "the refused work was dropped");
+    }
 
     fn json_of(f: impl Fn(*mut c_char, u32) -> u32) -> Value {
         let n = f(std::ptr::null_mut(), 0);

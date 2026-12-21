@@ -3,7 +3,7 @@
 //! not get, and a status code this build does not know (macOS
 //! `DeviceLockNotice`, `DeviceRefusal.notice`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Shared wording and limits for the device lock (macOS `DeviceLock`).
@@ -38,26 +38,29 @@ pub struct LinkNotices {
     state: Mutex<State>,
     /// Called whenever a notice is posted; the service turns it into a UI
     /// event. Never called with the lock held.
-    on_post: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Read-locked for each call, so clearing it waits for one in progress.
+    on_post: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for LinkNotices {
     fn default() -> Self {
         LinkNotices {
             state: Mutex::new(State { lock: None, refusal: None, last_refusal: lock_text::LOCKED.into() }),
-            on_post: Mutex::new(None),
+            on_post: RwLock::new(None),
         }
     }
 }
 
 impl LinkNotices {
+    /// Set or clear the callback; clearing returns once no call to the old
+    /// one is in progress.
     pub fn set_on_post(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.on_post.lock().unwrap() = f;
+        *self.on_post.write().unwrap_or_else(|e| e.into_inner()) = f;
     }
 
     fn posted(&self) {
-        let f = self.on_post.lock().unwrap().clone();
-        if let Some(f) = f {
+        let f = self.on_post.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = f.as_ref() {
             f();
         }
     }
@@ -118,4 +121,30 @@ impl LinkNotices {
 pub fn shared() -> Arc<LinkNotices> {
     static SHARED: std::sync::OnceLock<Arc<LinkNotices>> = std::sync::OnceLock::new();
     Arc::clone(SHARED.get_or_init(|| Arc::new(LinkNotices::default())))
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Clearing the callback waits for a call already running: the GUI frees
+    /// what it points at right after (review m7).
+    #[test]
+    fn clearing_the_callback_waits_for_a_call_in_progress() {
+        let n = Arc::new(LinkNotices::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        n.set_on_post(Some(Arc::new(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            d.store(true, Ordering::SeqCst);
+        })));
+        let n2 = Arc::clone(&n);
+        let t = std::thread::spawn(move || n2.posted());
+        std::thread::sleep(Duration::from_millis(50));
+        n.set_on_post(None);
+        assert!(done.load(Ordering::SeqCst), "returned while the callback ran");
+        t.join().unwrap();
+    }
 }

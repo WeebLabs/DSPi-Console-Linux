@@ -15,6 +15,7 @@ Column {
         title: "Remote Buttons"
         detail: "Learn buttons on any remote and bind each to a function."
         Text {
+            textFormat: Text.PlainText
             text: rb.host.visibleSubs.length + "/" + rb.cs.irCount
             font.pixelSize: 12
             color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -82,6 +83,7 @@ Column {
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: rb.cs.irConfigured(sub.c) ? rb.cs.irProtocolName(sub.c.protocol) + " 0x" + rb.cs.hex(sub.c.code, 8) : "Not learned"
                                 font.pixelSize: 12
                                 font.family: rb.cs.irConfigured(sub.c) ? "monospace" : Qt.application.font.family
@@ -90,6 +92,7 @@ Column {
                             }
                         }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.left: chip.right
                             anchors.leftMargin: 10
                             anchors.right: actions.left

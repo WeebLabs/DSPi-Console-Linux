@@ -128,6 +128,7 @@ AppWindow {
         height: 14
         Text {
             id: ruleText
+            textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             text: parent.text
             font.pixelSize: 10
@@ -137,6 +138,7 @@ AppWindow {
         }
         Text {
             id: ruleTrailing
+            textFormat: Text.PlainText
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             text: parent.trailing
@@ -168,6 +170,7 @@ AppWindow {
     // A text button with no bezel (Clear, Not used)
     component LinkButton: Text {
         id: link
+        textFormat: Text.PlainText
         signal clicked()
         font.pixelSize: 12
         color: !enabled ? Qt.rgba(1, 1, 1, 0.3) : linkMouse.containsMouse ? "white" : Qt.rgba(1, 1, 1, 0.75)
@@ -223,9 +226,10 @@ AppWindow {
                                     anchors.verticalCenter: parent.verticalCenter
                                     color: parent.parent.parent.running ? "#32d74b" : Upmix.enabled(parent.parent.parent.pr) ? win.accent : Qt.rgba(1, 1, 1, 0.3)
                                 }
-                                Text { text: "Profile " + (index + 1); font.pixelSize: 12; font.weight: Font.DemiBold; color: win.primaryText }
+                                Text { textFormat: Text.PlainText; text: "Profile " + (index + 1); font.pixelSize: 12; font.weight: Font.DemiBold; color: win.primaryText }
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 leftPadding: 11
                                 readonly property var pr: parent.parent.pr
                                 text: Upmix.enabled(pr) ? Upmix.countsText(Upmix.counts(pr)) + " input" : "Off"
@@ -265,6 +269,7 @@ AppWindow {
             spacing: 8
             Icon { name: "warning"; size: 26; color: win.secondary; anchors.horizontalCenter: parent.horizontalCenter }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
@@ -367,6 +372,7 @@ AppWindow {
                                 }
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 anchors.bottom: parent.bottom
                                 anchors.bottomMargin: 6
@@ -584,6 +590,7 @@ AppWindow {
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             spacing: 4
                                             Text {
+                                                textFormat: Text.PlainText
                                                 text: Upmix.names[spk.g]
                                                 font.pixelSize: 10
                                                 font.weight: Font.Bold
@@ -597,6 +604,7 @@ AppWindow {
                                                 color: "#ff9f0a"
                                             }
                                             Text {
+                                                textFormat: Text.PlainText
                                                 visible: spk.routed && spk.r.trimDb !== 0
                                                 text: (spk.r.trimDb > 0 ? "+" : "") + Number(spk.r.trimDb).toFixed(1)
                                                 font.pixelSize: 9
@@ -604,6 +612,7 @@ AppWindow {
                                             }
                                         }
                                         Text {
+                                            textFormat: Text.PlainText
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             text: {
                                                 if (spk.silent && spk.routed) return "Engine off"
@@ -640,7 +649,7 @@ AppWindow {
                         x: 10; y: 10
                         spacing: 5
                         Icon { name: "cursor-click"; size: 11; color: win.secondary; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: "Click a speaker to choose its outputs"; font.pixelSize: 11; color: win.secondary }
+                        Text { textFormat: Text.PlainText; text: "Click a speaker to choose its outputs"; font.pixelSize: 11; color: win.secondary }
                     }
                     Rectangle {
                         anchors.right: parent.right
@@ -655,8 +664,9 @@ AppWindow {
                             id: sourceRow
                             anchors.centerIn: parent
                             spacing: 4
-                            Text { text: "From"; font.pixelSize: 11; color: win.secondary }
+                            Text { textFormat: Text.PlainText; text: "From"; font.pixelSize: 11; color: win.secondary }
                             Text {
+                                textFormat: Text.PlainText
                                 text: win.inputName(win.srcA) + " + " + win.inputName(win.srcB)
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold
@@ -681,6 +691,7 @@ AppWindow {
                             spacing: 6
                             Rectangle { width: 7; height: 7; radius: 3.5; color: win.statusColor; anchors.verticalCenter: parent.verticalCenter }
                             Text {
+                                textFormat: Text.PlainText
                                 text: win.statusText()
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -703,7 +714,7 @@ AppWindow {
                                     visible: !isCentre || (win.live && !win.centreOff)
                                     readonly property real value: isCentre ? (win.status.centerGain || 0) : ((win.status.correlation || 0) + 1) / 2
                                     spacing: 5
-                                    Text { text: modelData.label; font.pixelSize: 10; color: win.secondary; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { textFormat: Text.PlainText; text: modelData.label; font.pixelSize: 10; color: win.secondary; anchors.verticalCenter: parent.verticalCenter }
                                     Rectangle {
                                         width: 54; height: 5; radius: 2.5
                                         anchors.verticalCenter: parent.verticalCenter
@@ -715,6 +726,7 @@ AppWindow {
                                         }
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         width: 36
                                         horizontalAlignment: Text.AlignRight
                                         anchors.verticalCenter: parent.verticalCenter
@@ -753,7 +765,7 @@ AppWindow {
                             Column {
                                 width: (rightCol.inner - 10) / 2
                                 spacing: 3
-                                Text { text: modelData.title; font.pixelSize: 10; font.weight: Font.DemiBold; color: win.secondary }
+                                Text { textFormat: Text.PlainText; text: modelData.title; font.pixelSize: 10; font.weight: Font.DemiBold; color: win.secondary }
                                 StyledComboBox {
                                     width: parent.width
                                     height: 26
@@ -788,6 +800,7 @@ AppWindow {
                                 color: on ? win.accent : countMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
                                 border.color: on ? "transparent" : Qt.rgba(1, 1, 1, 0.08)
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.centerIn: parent
                                     text: 2 * (index + 1)
                                     font.pixelSize: 12
@@ -806,7 +819,7 @@ AppWindow {
                                 }
                             }
                         }
-                        Text { anchors.verticalCenter: parent.verticalCenter; text: "ch input"; font.pixelSize: 11; color: win.secondary }
+                        Text { textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: "ch input"; font.pixelSize: 11; color: win.secondary }
                     }
                 }
 
@@ -835,9 +848,10 @@ AppWindow {
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 6
                                     Rectangle { width: 7; height: 7; radius: 3.5; color: Upmix.colors[modelData.gen]; anchors.verticalCenter: parent.verticalCenter }
-                                    Text { text: modelData.title; font.pixelSize: 12; font.weight: Font.DemiBold; color: win.primaryText }
+                                    Text { textFormat: Text.PlainText; text: modelData.title; font.pixelSize: 12; font.weight: Font.DemiBold; color: win.primaryText }
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.right: parent.right
                                     anchors.rightMargin: 10
                                     anchors.verticalCenter: parent.verticalCenter
@@ -875,6 +889,7 @@ AppWindow {
                                 onActivated: win.setParam(Upmix.P_CENTER_MODE, [Upmix.CENTER_OFF, Upmix.CENTER_PASSIVE, Upmix.CENTER_ADAPTIVE][index])
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 height: 30
                                 wrapMode: Text.WordWrap
@@ -946,6 +961,7 @@ AppWindow {
                                 onActivated: win.setParam(Upmix.P_SURROUND_MODE, [Upmix.SURROUND_OFF, Upmix.SURROUND_PASSIVE, Upmix.SURROUND_ADAPTIVE][index])
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 height: 30
                                 wrapMode: Text.WordWrap
@@ -967,7 +983,7 @@ AppWindow {
                             }
                             UpmixRow {
                                 label: "Back Offset"; unit: "ms"; from: 0; to: 10; stepSize: 0.5; decimals: 1
-                                param: Upmix.P_BACK_OFFSET; on: win.surroundOn && win.backRouted
+                                param: Upmix.P_BACK_OFFSET; on: win.surroundOn && win.backRouted; defaultValue: 2
                                 tip: "How much later the back pair arrives than the sides. Applies once a back speaker is assigned. The firmware caps the total back delay at about 21 ms; more distance comes from the back outputs' own delay."
                             }
                             RuleLabel { text: "BAND LIMIT" }
@@ -1073,7 +1089,7 @@ AppWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
                     Rectangle { width: 10; height: 10; radius: 5; color: Upmix.colors[routePopover.gen]; anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: Upmix.names[routePopover.gen]; font.pixelSize: 13; font.weight: Font.DemiBold; color: win.primaryText }
+                    Text { textFormat: Text.PlainText; text: Upmix.names[routePopover.gen]; font.pixelSize: 13; font.weight: Font.DemiBold; color: win.primaryText }
                 }
                 LinkButton {
                     visible: routePopover.routed
@@ -1084,6 +1100,7 @@ AppWindow {
                 }
             }
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: Upmix.help(routePopover.gen)
@@ -1113,6 +1130,7 @@ AppWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 spacing: 5
                                 Text {
+                                    textFormat: Text.PlainText
                                     width: 14
                                     text: index + 1
                                     font.pixelSize: 11
@@ -1120,6 +1138,7 @@ AppWindow {
                                     color: parent.parent.on ? "white" : Qt.rgba(1, 1, 1, parent.parent.outOn ? 0.75 : 0.4)
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     width: (302 - 12) / 3 - 7 - 14 - 5 - 6
                                     elide: Text.ElideRight
                                     text: win.outputName(index)
@@ -1149,7 +1168,7 @@ AppWindow {
                 Row {
                     spacing: 6
                     anchors.verticalCenter: parent.verticalCenter
-                    Text { text: "Trim"; font.pixelSize: 12; font.weight: Font.Medium; color: win.primaryText; anchors.verticalCenter: parent.verticalCenter }
+                    Text { textFormat: Text.PlainText; text: "Trim"; font.pixelSize: 12; font.weight: Font.Medium; color: win.primaryText; anchors.verticalCenter: parent.verticalCenter }
                     ValueField {
                         anchors.verticalCenter: parent.verticalCenter
                         fieldWidth: 56
@@ -1183,7 +1202,7 @@ AppWindow {
                             border.color: routePopover.r.invert ? "transparent" : Qt.rgba(1, 1, 1, 0.25)
                             Icon { visible: routePopover.r.invert === true; anchors.centerIn: parent; name: "check"; size: 12; color: "white" }
                         }
-                        Text { text: "Invert polarity"; font.pixelSize: 12; color: win.primaryText; anchors.verticalCenter: parent.verticalCenter }
+                        Text { textFormat: Text.PlainText; text: "Invert polarity"; font.pixelSize: 12; color: win.primaryText; anchors.verticalCenter: parent.verticalCenter }
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -1195,6 +1214,7 @@ AppWindow {
 
             Divider {}
             Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
                 font.pixelSize: 10
