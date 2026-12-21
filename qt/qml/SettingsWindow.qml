@@ -143,7 +143,23 @@ AppWindow {
     }
 
     // Reopen on the last page used; leave a device page if the device goes
-    onVisibleChanged: if (visible && historyIndex < 0) navigate(remembered.lastPage)
+    onVisibleChanged: {
+        if (visible && historyIndex < 0) navigate(remembered.lastPage)
+        if (visible) fitSidebar()
+    }
+
+    // Tall enough for every sidebar row shown, and no taller than the default
+    // otherwise: grows when it opens, or when pages appear while it is open
+    // (a device's Control pages arrive once its surfaces are read); never
+    // shrinks a window the user made taller
+    readonly property int sidebarFitHeight: Math.ceil(sidebarList.y + sidebarList.implicitHeight) + 12
+    onSidebarFitHeightChanged: if (visible) fitSidebar()
+    function fitSidebar() {
+        if (isMacOS) return
+        var limit = screen ? screen.desktopAvailableHeight - 40 : sidebarFitHeight
+        var want = Math.min(sidebarFitHeight, limit)
+        if (height < want) height = want
+    }
     Connections {
         target: bridge
         function onStatusChanged() {
@@ -185,6 +201,7 @@ AppWindow {
         Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: isMacOS ? "black" : Qt.rgba(0, 0, 0, 0.6) }
 
         Column {
+            id: sidebarList
             anchors.fill: parent
             anchors.topMargin: settingsWindow.titlebarHeight + 2
             anchors.leftMargin: isMacOS ? 9 : 10
