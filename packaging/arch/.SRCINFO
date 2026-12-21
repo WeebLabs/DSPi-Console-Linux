@@ -9,6 +9,7 @@ pkgbase = dspi-console
 	makedepends = git
 	makedepends = cargo
 	makedepends = cmake
+	makedepends = wayland
 	depends = qt5-base
 	depends = qt5-declarative
 	depends = qt5-quickcontrols2

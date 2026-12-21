@@ -84,6 +84,31 @@ elseif(UNIX)
     else()
         message(STATUS "KDE Frameworks not found — blur-behind disabled")
     endif()
+
+    # Optional: blur through ext-background-effect-v1 (KWin 6.5 and later;
+    # KWin 6.8 dropped the older protocol KF5 uses). Needs Qt's private
+    # headers for the window's wl_surface.
+    find_package(Qt5 QUIET COMPONENTS Gui)
+    pkg_check_modules(WAYLAND_CLIENT QUIET wayland-client)
+    find_program(WAYLAND_SCANNER wayland-scanner)
+    if(KF5WindowSystem_FOUND AND WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER AND TARGET Qt5::GuiPrivate)
+        enable_language(C)
+        set(BGFX_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/ext-background-effect-v1.xml)
+        set(BGFX_H ${CMAKE_CURRENT_BINARY_DIR}/ext-background-effect-v1-client-protocol.h)
+        set(BGFX_C ${CMAKE_CURRENT_BINARY_DIR}/ext-background-effect-v1-protocol.c)
+        add_custom_command(OUTPUT ${BGFX_H} ${BGFX_C}
+            COMMAND ${WAYLAND_SCANNER} client-header ${BGFX_XML} ${BGFX_H}
+            COMMAND ${WAYLAND_SCANNER} private-code ${BGFX_XML} ${BGFX_C}
+            DEPENDS ${BGFX_XML} VERBATIM)
+        target_sources(DSPiConsole PRIVATE src/WaylandBlur.cpp ${BGFX_H} ${BGFX_C})
+        set_source_files_properties(${BGFX_H} ${BGFX_C} PROPERTIES SKIP_AUTOMOC ON)
+        target_include_directories(DSPiConsole PRIVATE ${WAYLAND_CLIENT_INCLUDE_DIRS} ${CMAKE_CURRENT_BINARY_DIR})
+        target_link_libraries(DSPiConsole PRIVATE ${WAYLAND_CLIENT_LIBRARIES} Qt5::GuiPrivate)
+        target_compile_definitions(DSPiConsole PRIVATE HAS_EXT_BLUR)
+        message(STATUS "ext-background-effect blur support enabled")
+    else()
+        message(STATUS "ext-background-effect blur disabled (needs wayland-client, wayland-scanner and Qt private headers)")
+    endif()
 endif()
 
 # ── Unit tests (ctest) ──

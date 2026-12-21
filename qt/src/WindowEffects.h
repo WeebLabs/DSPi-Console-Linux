@@ -5,15 +5,20 @@
 #include <QPointer>
 #include <QVector>
 #include <QRect>
+#include <QRegion>
+#include <QSet>
 
 class QWindow;
+class WaylandBlur;
 void releaseHeldButton(QWindow *window);
 
 // Desktop effects for the app's frameless windows: a blurred, translucent
 // sidebar strip and a drop shadow drawn by the window manager.
 //
 // On KDE Plasma this uses KWindowEffects / KWindowShadow (on Wayland they need
-// the kwayland-integration plugin). KWin announces its effects
+// the kwayland-integration plugin), and for blur on a compositor that offers
+// ext-background-effect-v1 (KWin 6.5 and later), that protocol: KWin 6.8 has
+// only that one. KWin announces its effects
 // asynchronously, so blurAvailable starts false and turns true once KWin
 // confirms blur; QML binds the sidebar colour to it. Elsewhere both effects
 // are no-ops and the sidebars stay solid.
@@ -24,6 +29,7 @@ class WindowEffects : public QObject
 
 public:
     explicit WindowEffects(bool blurAlwaysAvailable, QObject *parent = nullptr);
+    ~WindowEffects() override;
 
     bool blurAvailable() const { return m_blurAvailable; }
 
@@ -56,6 +62,12 @@ private:
     void applyBlur(QWindow *window, int blurWidth);
     int blurWidthOf(QWindow *window) const;
     void attachShadow(QWindow *window);
+    // Blur behind `region` by whichever protocol the compositor offers
+    void setBlurRegion(QWindow *window, const QRegion &region);
+    bool blurNow();
+
+    WaylandBlur *m_extBlur = nullptr;
+    QSet<QWindow *> m_extTracked;
 
     bool m_blurAvailable = false;
     bool m_polling = false;

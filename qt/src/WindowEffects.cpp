@@ -2,6 +2,9 @@
 #include <QMouseEvent>
 #include <QCursor>
 #include "WindowEffects.h"
+#ifdef HAS_EXT_BLUR
+#include "WaylandBlur.h"
+#endif
 
 #include <QTimer>
 #include <QWindow>
@@ -21,6 +24,71 @@
 WindowEffects::WindowEffects(bool blurAlwaysAvailable, QObject *parent)
     : QObject(parent), m_blurAvailable(blurAlwaysAvailable)
 {
+#ifdef HAS_EXT_BLUR
+    m_extBlur = new WaylandBlur;
+    // Blur comes and goes with the compositor's effect (switched on or off in
+    // System Settings, or one blur effect exchanged for another)
+    m_extBlur->onChanged = [this]() {
+        const bool on = m_extBlur->available();
+        if (on == m_blurAvailable) return;
+        m_blurAvailable = on;
+        if (on) {
+            for (const Decorated &d : qAsConst(m_windows))
+                if (d.window) applyBlur(d.window, d.blurWidth);
+        }
+        emit blurAvailableChanged();
+    };
+#endif
+}
+
+WindowEffects::~WindowEffects()
+{
+#ifdef HAS_EXT_BLUR
+    delete m_extBlur;
+#endif
+}
+
+// True once the compositor offers blur by either protocol
+bool WindowEffects::blurNow()
+{
+#ifdef HAS_EXT_BLUR
+    if (m_extBlur->available()) return true;
+#endif
+#ifdef HAS_KDE_BLUR
+    return KWindowEffects::isEffectAvailable(KWindowEffects::BlurBehind);
+#else
+    return false;
+#endif
+}
+
+void WindowEffects::setBlurRegion(QWindow *window, const QRegion &region)
+{
+#ifdef HAS_EXT_BLUR
+    if (m_extBlur->available()) {
+        if (!m_extTracked.contains(window)) {
+            // A Wayland surface goes when its window is hidden; the effect
+            // object goes with it, and the next show makes a new one
+            m_extTracked.insert(window);
+            connect(window, &QWindow::visibleChanged, this, [this, window](bool visible) {
+                if (!visible) m_extBlur->forget(window);
+            });
+            connect(window, &QObject::destroyed, this, [this, window]() {
+                m_extBlur->forget(window);
+                m_extTracked.remove(window);
+            });
+        }
+        m_extBlur->setRegion(window, region);
+        // The region goes out with the surface's next commit
+        window->requestUpdate();
+        return;
+    }
+#endif
+#ifdef HAS_KDE_BLUR
+    KWindowEffects::enableBlurBehind(window, true, region);
+#else
+    Q_UNUSED(window);
+    Q_UNUSED(region);
+#endif
 }
 
 void WindowEffects::decorate(QWindow *window, int blurWidth, bool shadow)
@@ -37,6 +105,7 @@ void WindowEffects::decorate(QWindow *window, int blurWidth, bool shadow)
         connect(window, &QWindow::visibleChanged, this, [this, window](bool visible) {
             if (visible && m_blurAvailable) applyBlur(window, blurWidthOf(window));
         });
+
         connect(window, &QWindow::heightChanged, this, [this, window]() {
             if (m_blurAvailable) applyBlur(window, blurWidthOf(window));
         });
@@ -67,7 +136,7 @@ void WindowEffects::blurBehind(QWindow *window, const QRect &area, int radius)
     // The card's rounded shape, so the blur doesn't show past its corners
     QPainterPath path;
     path.addRoundedRect(QRectF(area), radius, radius);
-    KWindowEffects::enableBlurBehind(window, true, QRegion(path.toFillPolygon().toPolygon()));
+    setBlurRegion(window, QRegion(path.toFillPolygon().toPolygon()));
 #else
     Q_UNUSED(window);
     Q_UNUSED(area);
@@ -92,7 +161,7 @@ void WindowEffects::pollForBlur()
     auto attempts = std::make_shared<int>(0);
     connect(timer, &QTimer::timeout, this, [this, timer, attempts]() {
         if (++*attempts > 50) { timer->deleteLater(); return; }   // give up after 5 s
-        if (!KWindowEffects::isEffectAvailable(KWindowEffects::BlurBehind)) return;
+        if (!blurNow()) return;
         timer->deleteLater();
         m_blurAvailable = true;
         for (const Decorated &d : qAsConst(m_windows))
@@ -110,7 +179,7 @@ void WindowEffects::applyBlur(QWindow *window, int blurWidth)
     // translucent sidebar; the rest of each window paints its own background.
     window->setProperty("color", QColor(Qt::transparent));
     if (window->isVisible())
-        KWindowEffects::enableBlurBehind(window, true, QRegion(0, 0, blurWidth, window->height()));
+        setBlurRegion(window, QRegion(0, 0, blurWidth, window->height()));
 #else
     Q_UNUSED(window);
     Q_UNUSED(blurWidth);

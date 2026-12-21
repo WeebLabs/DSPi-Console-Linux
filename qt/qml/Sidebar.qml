@@ -7,7 +7,7 @@ import "components"
 // icons, preset / source / volume, CPU meters.
 Rectangle {
     id: sidebarRoot
-    color: isMacOS ? "transparent" : windowEffects && windowEffects.blurAvailable ? Qt.rgba(0.15, 0.15, 0.15, 0.30) : "#262628"
+    color: isMacOS ? "transparent" : windowEffects && windowEffects.blurAvailable ? Qt.rgba(0.13, 0.13, 0.13, 0.40) : "#262628"
 
     Settings {
         id: volumeSettings
