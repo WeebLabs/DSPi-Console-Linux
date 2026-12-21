@@ -9,6 +9,7 @@
 #include <QNetworkReply>
 #include <QProcess>
 #include <QSettings>
+#include <fcntl.h>
 #include <QTemporaryFile>
 #include <QThread>
 
@@ -605,5 +606,24 @@ void AppUpdater::onAboutToQuit()
     const QString owd = env.value("OWD");
     helper.setWorkingDirectory(!owd.isEmpty() && QFileInfo(owd).isDir() ? owd : QDir::homePath());
     helper.setStandardInputFile(QProcess::nullDevice());
+    // Nothing of this process may reach the new copy: the AppImage runtime
+    // hands the app a descriptor on its mount, and a copy inherited through
+    // the helper kept the old version mounted (and its replaced file on disk)
+    // for as long as the new one ran. This process is quitting, so marking
+    // every descriptor close-on-exec costs it nothing.
+    closeDescriptorsOnExec();
     helper.startDetached();
+}
+
+void AppUpdater::closeDescriptorsOnExec()
+{
+    QDir fds(QStringLiteral("/proc/self/fd"));
+    const QStringList names = fds.entryList(QDir::Files | QDir::System | QDir::NoDotAndDotDot);
+    for (const QString &name : names) {
+        bool ok = false;
+        const int fd = name.toInt(&ok);
+        if (!ok || fd <= 2) continue;
+        const int flags = ::fcntl(fd, F_GETFD);
+        if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
 }

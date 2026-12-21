@@ -144,6 +144,8 @@ private:
     void imageFinished();
     void verifyAndInstall();
     void finishInstall(const QString &error);
+    // Mark every descriptor above stderr close-on-exec (before the relaunch)
+    static void closeDescriptorsOnExec();
     void onAboutToQuit();
     QNetworkRequest request(const QUrl &url, const char *accept) const;
     static QString describe(QNetworkReply *reply);
