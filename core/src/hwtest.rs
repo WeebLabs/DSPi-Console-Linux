@@ -1338,3 +1338,175 @@ fn hw_bulk_round_trip_new_sections() {
     eprintln!("bytes differing after the round trip: {diff:?}");
     assert!(diff.is_empty(), "bulk image not byte-identical at {diff:?}");
 }
+
+// ── Control Surfaces, caps v21–v24 ────────────────────────────────────────
+// Each test works in a spare binding slot or page slot and puts it back as
+// it found it, so the configuration reads clean afterwards if it was clean
+// before. Only `hw_cs_save_revert` saves, and only an unchanged
+// configuration.
+
+use crate::cs::catalog::{self, noun};
+
+/// A paged board with Control Surfaces read.
+fn cs_core() -> DspiCore {
+    let mut core = pin_core();
+    core.cs_fetch_all().expect("cs_fetch_all");
+    assert!(core.cs.supported, "this firmware has no Control Surfaces");
+    core
+}
+
+fn cs_ok(core: &mut DspiCore, op: serde_json::Value) -> u8 {
+    let r = core.cs_apply(&op).expect("cs_apply");
+    r["status"].as_u64().unwrap_or(0) as u8
+}
+
+/// The first empty binding slot.
+fn cs_free_slot(core: &DspiCore) -> usize {
+    (0..core.cs.max_bindings as usize).find(|&s| core.cs.bindings[s].kind == 0).expect("no free binding slot")
+}
+
+/// The first GPIO the device offers a button in `slot` (CS.BINDING_PIN_AVAIL).
+fn cs_free_button_pin(core: &mut DspiCore, slot: usize) -> u8 {
+    core.pin_map.watch_cs(slot as u8, true);
+    pin_refresh(core, true);
+    let a = core.pin_map().cs.get(&(slot as u8, 1)).cloned().expect("no pin answer for a button");
+    let free = a.masks.first().and_then(|g| g.first()).map_or(0, |m| m.free);
+    *crate::pinmap::pins_in(free).first().expect("no free pin for a button")
+}
+
+/// The first unused display page.
+fn cs_free_page(core: &DspiCore) -> usize {
+    (0..core.cs.display_limits.0.max(1) as usize).find(|&i| core.cs.pages[i][3] & 1 == 0).expect("no free page slot")
+}
+
+/// CS.CAPS at v24 with the full noun table, and the catalogue agrees with
+/// the device's descriptors (every noun named, the caps-gated rules sane).
+#[test]
+#[ignore]
+fn hw_cs_caps_v24() {
+    let core = cs_core();
+    let c = &core.cs;
+    eprintln!("caps v{}, {} nouns, {} types, {} bindings", c.caps_version, c.nouns.len(), c.types.len(), c.max_bindings);
+    assert!(c.caps_version >= 24, "caps v{} (firmware 1.1.7-beta3 reports 24)", c.caps_version);
+    assert!(c.nouns.len() >= noun::COUNT, "{} nouns", c.nouns.len());
+    let names = catalog::catalog_json()["names"].as_array().unwrap().len();
+    assert!(names >= c.nouns.len().min(noun::COUNT));
+    let d = |n: u8| c.nouns[n as usize];
+    assert_eq!(d(noun::PRESET_SAVE).actions, 1 << catalog::ACT_TRIGGER, "Save Preset is a trigger");
+    assert_eq!(d(noun::OUTPUT_LATENCY).kind, catalog::KIND_ENUM);
+    assert_eq!(d(noun::OUTPUT_LATENCY).enum_count, 7);
+    let radio = d(noun::BT_TITLE).dflags & catalog::NDF_DISPLAY != 0;
+    eprintln!("Bluetooth nouns {}", if radio { "offered (radio build)" } else { "absent (no radio)" });
+    for n in catalog::BLUETOOTH {
+        let nd = d(n);
+        assert_eq!(nd.is_displayable() || nd.is_bindable(), radio, "noun {n} disagrees with the radio build");
+    }
+    assert_eq!(catalog::scroll_supported(c.caps_version, &c.nouns), radio);
+}
+
+/// A binding to each new family, written and read back: Save Preset (Device,
+/// trigger), Target Latency (Device, enum Next), and a Bluetooth command
+/// where the build has the radio. The slot is cleared afterwards.
+#[test]
+#[ignore]
+fn hw_cs_new_noun_bindings() {
+    let mut core = cs_core();
+    let slot = cs_free_slot(&core);
+    let pin = cs_free_button_pin(&mut core, slot);
+    eprintln!("using slot {slot}, GPIO {pin}");
+    let mut cases = vec![(noun::PRESET_SAVE, catalog::ACT_TRIGGER), (noun::OUTPUT_LATENCY, 2 /* INC */)];
+    if core.cs.nouns[noun::BT_NEXT as usize].is_bindable() {
+        cases.push((noun::BT_NEXT, catalog::ACT_TRIGGER));
+    }
+    for (n, action) in cases {
+        let st = cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": {
+            "type": 1, "noun": n, "action": action, "gpio0": pin, "event": 0, "step": 1 } }));
+        let b = core.cs.bindings[slot];
+        eprintln!("noun {n} action {action}: status {st:#x}, read back {b:?}");
+        assert_eq!(st, 0, "noun {n} refused");
+        assert_eq!((b.kind, b.noun, b.action, b.gpio[0]), (1, n, action, pin), "noun {n} read back");
+    }
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": { "type": 0 } }));
+    assert_eq!(st, 0, "clearing slot {slot}");
+    assert_eq!(core.cs.bindings[slot].kind, 0);
+}
+
+/// DISPLAY_CONFIG byte 10: each Text Scroll Speed choice is taken and read
+/// back; the old value is restored.
+#[test]
+#[ignore]
+fn hw_cs_display_scroll_step() {
+    let mut core = cs_core();
+    if core.cs.caps_version < 24 {
+        eprintln!("caps v{}: no scroll step, skipped", core.cs.caps_version);
+        return;
+    }
+    let before = core.cs.display.scroll_step;
+    for &step in &[10u8, 25, 250, 0] {
+        let st = cs_ok(&mut core, serde_json::json!({ "op": "displayConfig", "config": { "scrollStep": step } }));
+        eprintln!("scroll step {step} ({}): status {st:#x}, read back {}", catalog::scroll_step_label(step), core.cs.display.scroll_step);
+        assert_eq!(st, 0);
+        assert_eq!(core.cs.display.scroll_step, step);
+    }
+    // Out of range (1..9) is refused and changes nothing
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "displayConfig", "config": { "scrollStep": 5 } }));
+    assert_ne!(st, 0, "a 50 ms step should be refused");
+    assert_eq!(core.cs.display.scroll_step, 0);
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayConfig", "config": { "scrollStep": before } })), 0);
+}
+
+/// A page using the band picker (Filter Gain, first channel, band 3, with a
+/// bar), then a now-playing text page where the radio is built in; each
+/// read back, then the page slot is emptied.
+#[test]
+#[ignore]
+fn hw_cs_display_pages() {
+    let mut core = cs_core();
+    let i = cs_free_page(&core);
+    let mut cases = vec![[noun::FILTER_GAIN, 0, 2, 1 | 8]];
+    if core.cs.nouns[noun::BT_NOW_PLAYING as usize].is_displayable() {
+        cases.push([noun::BT_NOW_PLAYING, 0, 0, 1 | 8]); // the bar plots the track progress
+        cases.push([noun::BT_TITLE, 0, 0, 1]);
+    }
+    for p in cases {
+        let st = cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
+            "page": { "noun": p[0], "target": p[1], "index": p[2], "flags": p[3] } }));
+        eprintln!("page {i} = {p:?}: status {st:#x}, read back {:?}", core.cs.pages[i]);
+        assert_eq!(st, 0, "page {p:?} refused");
+        assert_eq!(core.cs.pages[i], p);
+    }
+    // v24: a trigger-only noun is not a page
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
+        "page": { "noun": noun::PRESET_SAVE, "target": 0, "index": 0, "flags": 1 } }));
+    assert_ne!(st, 0, "Save Preset accepted as a page");
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
+        "page": { "noun": 0, "target": 0, "index": 0, "flags": 0 } })), 0);
+    assert_eq!(core.cs.pages[i], [0, 0, 0, 0]);
+}
+
+/// Revert drops an applied edit; Save of the unchanged configuration
+/// succeeds and leaves it clean. Skipped when the board holds unsaved CS
+/// edits (a revert would lose them).
+#[test]
+#[ignore]
+fn hw_cs_save_revert() {
+    let mut core = cs_core();
+    if core.cs.unsaved() {
+        eprintln!("the board has unsaved Control Surfaces edits: skipped");
+        return;
+    }
+    let i = cs_free_page(&core);
+    let before = core.cs.pages[i];
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
+        "page": { "noun": noun::OUTPUT_LATENCY, "target": 0, "index": 0, "flags": 1 } })), 0);
+    assert!(core.cs.unsaved(), "an applied page should read unsaved");
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "revert" }));
+    eprintln!("revert: status {st:#x}, page {i} {:?}", core.cs.pages[i]);
+    assert_eq!(st, 0);
+    assert_eq!(core.cs.pages[i], before);
+    assert!(!core.cs.unsaved());
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "save" }));
+    eprintln!("save: status {st:#x}");
+    assert_eq!(st, 0);
+    assert!(!core.cs.unsaved());
+}

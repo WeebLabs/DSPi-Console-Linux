@@ -22,6 +22,9 @@ CsController::CsController(DSPiBridge *bridge, QObject *parent)
         if (running == 0xFF || ++m_macroPolls >= 120) m_macroPoll.stop();
     });
 
+    // The catalogue needs no device
+    m_catalog = call(QByteArrayLiteral("{\"op\":\"catalog\"}"), 64 * 1024);
+
     connect(m_bridge, &DSPiBridge::devicesChanged, this, &CsController::onDeviceChanged);
     connect(m_bridge, &DSPiBridge::csNotified, this, &CsController::onNotified);
     onDeviceChanged();
@@ -35,6 +38,12 @@ void CsController::setWatchDisplay(bool on) {
     if (on == m_displayPoll.isActive()) return;
     if (on && supported()) m_displayPoll.start(); else m_displayPoll.stop();
     emit watchDisplayChanged();
+}
+
+void CsController::setBluetoothAvailable(bool on) {
+    if (on == m_bluetoothAvailable) return;
+    m_bluetoothAvailable = on;
+    emit bluetoothAvailableChanged();
 }
 
 // A new device (or none): read its configuration once the window has drawn
@@ -101,8 +110,8 @@ void CsController::reload() {
     emit changed();
 }
 
-QVariantMap CsController::call(const QByteArray &json) {
-    QByteArray buf(4096, '\0');
+QVariantMap CsController::call(const QByteArray &json, int replySize) {
+    QByteArray buf(replySize, '\0');
     uint32_t needed = dspi_cs_apply(m_bridge->core(), json.constData(), buf.data(), uint32_t(buf.size()));
     if (needed > uint32_t(buf.size())) return { { "ok", false }, { "error", "Reply too long." } };
     buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
@@ -160,7 +169,7 @@ QString CsController::statusMessage(int code) const {
     case 0x12: return "Unsupported function";
     case 0x13: return "That action isn't allowed for this component and function";
     case 0x14: return "A value, step, range, or flag is out of bounds";
-    case 0x15: return "A potentiometer must use an ADC pin (GPIO 26, 27, or 28)";
+    case 0x15: return "A potentiometer must use an ADC-capable pin";
     case 0x10: return "Invalid slot";
     case 0x16: return "Still applying, please retry";
     case 0x17: return "The selected channel or band isn't valid for this function";

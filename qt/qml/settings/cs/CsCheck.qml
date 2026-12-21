@@ -2,7 +2,7 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import "../../components"
 
-// A tick box with a label.
+// A tick box with a label (a bare box when the label is empty).
 Item {
     id: box
     property bool checked: false
@@ -23,7 +23,7 @@ Item {
             border.color: isMacOS ? "transparent" : box.checked ? "#0a7cff" : Qt.rgba(1, 1, 1, 0.25)
             Icon { anchors.centerIn: parent; visible: box.checked; name: "check"; size: 12; color: isMacOS ? MacColors.label : "white" }
         }
-        Text { text: box.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
+        Text { visible: box.text !== ""; text: box.text; font.pixelSize: 12; color: isMacOS ? MacColors.label : "white"; anchors.verticalCenter: parent.verticalCenter }
     }
     MouseArea {
         id: mouse

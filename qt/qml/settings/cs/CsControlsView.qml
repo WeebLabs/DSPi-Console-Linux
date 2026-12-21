@@ -22,6 +22,7 @@ Column {
     property var liveIr: []
     property var expanded: ({})
     property var messages: ({})       // slot -> failed apply text
+    property var hints: ({})          // slot -> what to do before Apply
     property var subMessages: ({})    // remote button -> { text, error }
     property var expandedSubs: ({})
     property int learningSub: -1
@@ -35,6 +36,7 @@ Column {
         liveIr = cs.copy(cs.irCommands)
         nameEdits = ({})
         messages = ({})
+        hints = ({})
         subMessages = ({})
         displayStatus = 0
     }
@@ -144,8 +146,11 @@ Column {
     // A card's badge switches between controls, or between aux kinds
     function typeMenuItems(slot) {
         return cs.realTypes.filter(function (t) { return cs.isAuxType(t) === view.auxPage }).map(function (t) {
+            // The device says when another slot holds the display (macOS)
+            var avail = t === cs.typeDisplay ? cs.csAvail(slot, t) : undefined
             var taken = (t === cs.typeIr && view.irSlot >= 0 && view.irSlot !== slot)
                      || (t === cs.typeDisplay && view.displaySlot >= 0 && view.displaySlot !== slot)
+                     || (!!avail && avail.status === 0x22)
             return { key: "" + t, text: cs.typeName(t), icon: cs.typeIcon(t), enabled: !taken }
         })
     }
@@ -186,6 +191,7 @@ Column {
                 setMap("subMessages", subs[j].sub, undefined)
             }
             setMap("messages", slot, undefined)
+            setMap("hints", slot, undefined)
         } else {
             // The rejected draft stays, so the reason can be fixed and applied again
             setMap("messages", slot, cs.statusMessage(status))
@@ -195,21 +201,27 @@ Column {
         setDraft(slot, cs.copy(live[slot]))
         setMap("nameEdits", slot, undefined)
         setMap("messages", slot, undefined)
+        setMap("hints", slot, undefined)
         if (drafts[slot].type === cs.typeIr) {
             irDrafts = cs.copy(liveIr)
             subMessages = ({})
         }
     }
+    // Applied at once when the device has answered for the slot's pins;
+    // otherwise the pin is a guess, left for the user to check (macOS)
     function addControl(type) {
         var slot = firstFreeSlot
         if (slot < 0) return
+        var answered = cs.csAvail(slot, type) !== undefined
         setDraft(slot, cs.makeBinding(type, slot))
         setMap("expanded", slot, true)
         setMap("messages", slot, undefined)
-        applySlot(slot)
+        if (answered) applySlot(slot)
+        else setMap("hints", slot, "Check the pin, then Apply")
     }
     function removeControl(slot) {
         setMap("messages", slot, undefined)
+        setMap("hints", slot, undefined)
         setMap("nameEdits", slot, undefined)
         setMap("expanded", slot, undefined)
         var hadName = !!cs.names[slot]
@@ -711,6 +723,7 @@ Column {
                 visible: card.expanded || card.dirty || view.messages[card.slot] !== undefined
                 dirty: card.dirty
                 message: view.messages[card.slot] || ""
+                hint: view.hints[card.slot] || ""
                 onApply: view.applySlot(card.slot)
                 onRevert: view.revertSlot(card.slot)
                 leading: CsButton {

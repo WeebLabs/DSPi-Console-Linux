@@ -1,13 +1,16 @@
 import QtQuick 2.15
 
 // Control Surfaces model helpers shared by the Control pages: the device's
-// capability tables (`controlSurfaces.model`), the macOS Console's names and
-// phrases, the wire encodings, and the rules for new and edited records.
-// Records are plain objects with the core's field names (see core/src/cs.rs).
+// capability tables (`controlSurfaces.model`), the noun catalogue
+// (`controlSurfaces.catalog`, core/src/cs/catalog.rs: the macOS Console's
+// names, families and labels), its phrases, the wire encodings, and the
+// rules for new and edited records. Records are plain objects with the
+// core's field names (see core/src/cs.rs).
 QtObject {
     id: cs
 
     readonly property var m: controlSurfaces.model
+    readonly property var cat: controlSurfaces.catalog
     // Changes only on connect / disconnect (bridge.connected notifies on
     // every status poll)
     readonly property bool connected: bridge.connected
@@ -50,6 +53,7 @@ QtObject {
     readonly property int kindContinuous: 0
     readonly property int kindBool: 1
     readonly property int kindEnum: 2
+    readonly property int kindText: 3          // caps v24: display pages only
 
     readonly property int unitNone: 0
     readonly property int unitDb: 1
@@ -102,6 +106,10 @@ QtObject {
     readonly property int nounPageValue: 56
     readonly property int nounAux: 68
     readonly property int nounAuxLevel: 69
+    readonly property int nounLimiterLink: 77
+    readonly property int nounPresetSave: 79
+    readonly property int nounOutputLatency: 80
+    readonly property int nounBtPlaying: 90
 
     readonly property var adcPins: [26, 27, 28]
     readonly property var macroStepActions: [actSet, actToggle, actInc, actDec, actTrigger]
@@ -226,67 +234,31 @@ QtObject {
         }
     }
 
-    readonly property var nounNames: ({
-        0: "Volume", 1: "Master Volume", 2: "Mute", 3: "Loudness", 4: "Crossfeed", 5: "Volume Leveller",
-        6: "Preset", 7: "Input Source", 8: "Clipping", 9: "EQ Bypass", 10: "LG Sound Sync",
-        11: "Crossfeed Preset", 12: "Crossfeed ITD", 13: "Leveller Amount", 14: "Leveller Speed",
-        15: "Leveller Lookahead", 16: "Input Preamp", 17: "Output Gain", 18: "Output Mute", 19: "Output Enable",
-        20: "Filter Frequency", 21: "Filter Gain", 22: "Filter Q", 23: "Filter Type", 24: "Filter Bypass",
-        25: "Signal Generator", 26: "DAC Mute Test", 27: "Channel Clipping", 28: "Channel Level",
-        29: "S/PDIF Lock", 30: "Sample Rate", 31: "USB Streaming", 32: "ADAT Active", 33: "LG Source Present",
-        34: "LG Muted", 35: "Upmixer", 36: "Upmixer Centre Mode", 37: "Upmixer Surround Mode",
-        38: "Upmixer Strength", 39: "Upmixer Width", 40: "Upmixer Presence", 41: "Psychoacoustic Bass",
-        42: "Psych Bass Cutoff Frequency", 43: "Psych Bass Harmonics", 44: "Psych Bass Drive",
-        45: "Psych Bass Character", 46: "Psych Bass Original Level", 47: "Output Delay", 48: "Preset Reload",
-        49: "Loudness Reference SPL", 50: "Loudness Intensity", 51: "Input Signal Level", 52: "Macro",
-        53: "CPU Load", 54: "Show Page", 55: "Allow Editing", 56: "Browse/Adjust",
-        57: "Subharmonic Synthesizer", 58: "Subharm 24-36 Hz Level", 59: "Subharm 36-56 Hz Level",
-        60: "Subharm LF Boost", 61: "Subharm 56-80 Hz Level", 62: "Subharm Selectivity",
-        63: "Subharm Selectivity Depth", 64: "Subharm Selectivity Hold", 65: "Subharm Sub Ceiling",
-        66: "Subharm Pair Link", 67: "Subharm Solo", 68: "Aux Switch", 69: "Aux Level",
-        70: "Tube Modeller", 71: "Tube Drive", 72: "Tube Type", 73: "Tube Mix",
-        74: "Output Limiter", 75: "Limiter Threshold", 76: "Limiter Release", 77: "Limiter Link Group",
-        78: "Limiter Gain Reduction"
-    })
-    // A few read differently on a control than on an LED: a button clears
-    // clipping, an LED shows it
+    // Names from the catalogue. A few read differently on a control than on
+    // an LED: a button clears clipping, an LED shows it
     function nounName(n, type) {
-        if (!isIndicatorType(type)) {
-            if (n === nounClip) return "Clear Clipping"
-            if (n === nounDacMuteTest) return "Test DAC Mute"
-            if (n === nounPresetReload) return "Reload Preset"
-        }
-        if (n === nounMacro) return isIndicatorType(type) ? "Running Macro" : "Macro"
-        return nounNames[n] !== undefined ? nounNames[n] : "Parameter " + n
+        var list = isIndicatorType(type) ? cat.indicatorNames : cat.names
+        return list && n >= 0 && n < list.length ? list[n] : "Parameter " + n
     }
 
-    // The function menu's families (macOS order; the output limiter as on
-    // Windows). `strip` drops a prefix the family title already says; the
-    // family's on/off noun reads Enable/Disable inside it.
-    readonly property var nounCategories: [
-        { name: "Volume & Mute", nouns: [0, 1, 2] },
-        { name: "Loudness", nouns: [3, 49, 50], strip: ["Loudness"], enable: 3 },
-        { name: "Crossfeed", nouns: [4, 11, 12], strip: ["Crossfeed"], enable: 4 },
-        { name: "Volume Leveller", nouns: [5, 13, 14, 15], strip: ["Leveller"], enable: 5 },
-        { name: "Psychoacoustic Bass", nouns: [41, 42, 43, 44, 45, 46], strip: ["Psych Bass"], enable: 41 },
-        { name: "Subharmonic Synth", nouns: [57, 58, 59, 61, 60, 62, 63, 64, 65, 66, 67], strip: ["Subharm"], enable: 57 },
-        { name: "Tube Modeller", nouns: [70, 72, 71, 73], strip: ["Tube"], enable: 70 },
-        { name: "Output Limiter", nouns: [74, 75, 76, 77, 78], strip: ["Limiter"], enable: 74 },
-        { name: "Upmixer", nouns: [35, 36, 37, 38, 39, 40], strip: ["Upmixer"], enable: 35 },
-        { name: "Input & Presets", nouns: [6, 48, 7, 10] },
-        { name: "Channels", nouns: [16, 17, 18, 19, 47] },
-        { name: "Filters", nouns: [9, 20, 21, 22, 23, 24], strip: ["Filter"] },
-        { name: "Tools", nouns: [52, 25, 26, 8] },
-        { name: "Display", nouns: [54, 56, 55], strip: ["Display"] },
-        { name: "Auxiliary Outputs", nouns: [68, 69], strip: ["Aux"], enable: 68 },
-        { name: "Status", nouns: [53, 27, 28, 51, 29, 30, 31, 32, 33, 34] }
-    ]
+    // The function menu's families (macOS CsCatalog.categories). `strip`
+    // drops a prefix the family title already says; the family's on/off
+    // noun reads Enable/Disable inside it.
+    readonly property var nounCategories: (cat.categories || []).map(function (c) {
+        return { name: c.name, nouns: c.nouns, strip: c.strip, enable: c.enable >= 0 ? c.enable : undefined }
+    })
 
-    function nounMenuLabel(n, type, cat) {
+    // The Bluetooth family may be offered (controlSurfaces.bluetoothAvailable:
+    // the device's descriptors alone decide unless the radio check says no)
+    readonly property bool bluetoothOffered: controlSurfaces.bluetoothAvailable
+    function offered(n) { return bluetoothOffered || (cat.bluetooth || []).indexOf(n) < 0 }
+
+    function nounMenuLabel(n, type, family) {
         var full = nounName(n, type)
-        if (!cat) return full
-        if (cat.enable === n) return isIndicatorType(type) ? "Enabled" : "Enable/Disable"
-        var strip = cat.strip || []
+        if (!family) return full
+        // An LED or a display page (typeNone) shows the state rather than changing it
+        if (family.enable === n) return isIndicatorType(type) || type === typeNone ? "Enabled" : "Enable/Disable"
+        var strip = family.strip || []
         for (var i = 0; i < strip.length; i++)
             if (full.indexOf(strip[i] + " ") === 0) return full.substring(strip[i].length + 1)
         return full
@@ -323,13 +295,10 @@ QtObject {
         case 29: return on ? "Locked" : "Unlocked"
         case 31: case 32: case 25: return on ? "Active" : "Idle"
         case 33: return on ? "Present" : "Absent"
+        case nounBtPlaying: return on ? "Playing" : "Not playing"
         default: return on ? "On" : "Off"
         }
     }
-
-    readonly property var tubeNames: ["Custom", "12AX7 / ECC83", "5751", "12AT7 / ECC81", "12AY7",
-        "12AU7 / ECC82", "6SN7", "6SL7", "6DJ8 / ECC88 / 6922", "EF86 / 6267", "6SJ7",
-        "EL84 / 6BQ5", "EL34", "6L6 / 5881", "6V6", "KT88 / 6550", "300B / 2A3"]
 
     // The user's source name where set, else the built-in one
     function inputSourceName(v) {
@@ -337,8 +306,11 @@ QtObject {
         return bridge.inputSourceTitle(v)
     }
 
+    // "0.67 ms", "4 ms" (macOS formatLatencyMs)
+    function latencyMs(us) { return us % 1000 === 0 ? (us / 1000) + " ms" : (us / 1000).toFixed(2) + " ms" }
+
     function enumValueLabel(noun, v) {
-        function pick(names, fallback) { return v >= 0 && v < names.length ? names[v] : fallback + " " + v }
+        var fixed = cat.enumLabels ? cat.enumLabels["" + noun] : undefined
         switch (noun) {
         case nounMacro: return macroName(v)
         case nounPreset: {
@@ -346,19 +318,26 @@ QtObject {
             return name ? "Preset " + (v + 1) + " - " + name : "Preset " + (v + 1)
         }
         case nounInputSource: return inputSourceName(v)
-        case 30: return pick(["44.1 kHz", "48 kHz", "96 kHz"], "Rate")
-        case 14: return pick(["Slow", "Medium", "Fast"], "Speed")
-        case 11: return pick(["Default", "Chu Moy", "Meier", "Custom"], "Preset")
-        case 36: return pick(["Sinner", "Logician", "Off"], "Mode")
-        case 37: return pick(["Off", "Sinner", "Logician"], "Mode")
-        case 62: return pick(["All material", "Percussive", "Sustained"], "Mode")
-        case 72: return pick(tubeNames, "Type")
-        case 77: return v === 0 ? "Unlinked" : "Group " + v
-        case 23: return pick(["Flat", "Peaking", "Low Shelf", "High Shelf", "High Cut", "Low Cut", "Notch",
-                              "All Pass", "All Pass (1st)", "Low Shelf (1st)", "High Shelf (1st)"], "Type")
-        case nounDisplayPage: return "Page " + (v + 1)
-        default: return "" + v
+        case nounLimiterLink: return v === 0 ? "Unlinked" : "Group " + v
+        case nounOutputLatency: {
+            // The nominal target from the device's option table (value = id - 1)
+            var opts = bridge.latency && bridge.latency.options ? bridge.latency.options : []
+            for (var i = 0; i < opts.length; i++) if (opts[i].id === v + 1) return latencyMs(opts[i].latencyUs)
+            return fixed && v >= 0 && v < fixed.length ? fixed[v] : "Option " + (v + 1)
         }
+        case nounDisplayPage: return "Page " + (v + 1)
+        }
+        if (fixed) {
+            if (v >= 0 && v < fixed.length) return fixed[v]
+            switch (noun) {
+            case 30: return "Rate " + v
+            case 14: return "Speed " + v
+            case 11: return "Preset " + v
+            case 72: case 23: return "Type " + v
+            default: return "Mode " + v
+            }
+        }
+        return "" + v
     }
 
     function groupName(g) {
@@ -571,12 +550,44 @@ QtObject {
         return list
     }
 
+    // Nouns a component type can drive (macOS CsCatalog.bindableNouns):
+    // text never binds
     function validNouns(type) {
         var td = typeDesc(type), list = []
         if (!td) return list
-        for (var n = 0; n < nouns.length; n++) if ((nouns[n].actions & td.actions) !== 0) list.push(n)
+        for (var n = 0; n < nouns.length; n++)
+            if (nouns[n].bindable && (nouns[n].actions & td.actions) !== 0 && offered(n)) list.push(n)
         return list
     }
+    // Nouns a display page can show: text included, trigger-only and the
+    // display nouns left out (macOS CsCatalog.displayPageNouns)
+    readonly property var pageNouns: {
+        var list = []
+        for (var n = 0; n < nouns.length; n++) if (nouns[n].pageNoun && offered(n)) list.push(n)
+        return list
+    }
+    // A page's level bar: caps v13, and a noun with a range (Now Playing
+    // plots the track progress)
+    readonly property bool displayBarSupported: m.displayBar === true
+    function barAllowed(noun) { var nd = nounDesc(noun); return !!nd && nd.barAllowed === true }
+    // Text Scroll Speed: caps v24, on a build that serves text pages
+    readonly property bool displayScrollSupported: {
+        if (m.displayScroll !== true) return false
+        for (var i = 0; i < pageNouns.length; i++) if (nouns[pageNouns[i]].kind === kindText) return true
+        return false
+    }
+    // Its choices; a value another host set off the list shows as itself
+    function scrollStepOptions(config) {
+        var list = (cat.scrollSteps || []).slice(), current = config.scrollStep || 0
+        if (!list.some(function (o) { return o.value === current })) {
+            list.push({ value: current, text: config.scrollLabel || "" + current })
+            list.sort(function (a, b) { return a.value - b.value })
+        }
+        return list
+    }
+    // The page picker's title: "Freq" fits the page row
+    function displayPageNounLabel(n) { return nounName(n, typeNone).replace("Frequency", "Freq") }
+    function btCommand(n) { return cat.btCommands ? cat.btCommands["" + n] : undefined }
     // The families for a component type: [{ cat, nouns }], unknown nouns under Other
     function nounGroups(type, nounList) {
         var valid = nounList || validNouns(type), used = {}, out = []
@@ -710,7 +721,8 @@ QtObject {
         var mask = 0, list = []
         for (var i = 0; i < macroStepActions.length; i++) mask |= 1 << macroStepActions[i]
         for (var n = 0; n < nouns.length; n++)
-            if (n !== nounMacro && n !== nounPageValue && (nouns[n].actions & mask) !== 0) list.push(n)
+            if (n !== nounMacro && n !== nounPageValue && nouns[n].bindable && (nouns[n].actions & mask) !== 0 && offered(n))
+                list.push(n)
         return list
     }
     function stepActions(noun) {
@@ -836,7 +848,7 @@ QtObject {
     // ── Wording ──
     function pinDetail(type) {
         switch (type) {
-        case typePot: return "ADC pin (GPIO 26, 27, or 28), wiper to the pin."
+        case typePot: return "ADC-capable pin, wiper to the pin."
         case typeLed: case typeLedPwm: return "Output pin driving the LED."
         case typeIr: return "GPIO wired to the receiver module's OUT (VCC to 3V3, GND to GND)."
         case typeAuxOut: return "Output pin driving the relay or MOSFET input."
@@ -953,7 +965,11 @@ QtObject {
         case actSet: return press + " to set " + noun + "."
         case actMomentary: return "Hold to engage " + noun + "; releases when let go."
         case actFollow: return noun + " follows the switch position."
-        case actTrigger: return press + " to " + noun.toLowerCase() + "."
+        // The noun name carries the verb for a trigger ("Clear Clipping")
+        case actTrigger: {
+            var cmd = btCommand(b.noun)
+            return cmd ? press + " to send " + cmd + " to the Bluetooth device." : press + " to " + noun.toLowerCase() + "."
+        }
         case actIndEquals: return "Lights to indicate " + noun + "."
         case actIndAbove: return "Lights when " + noun + " is above a level."
         case actIndLevel: return "Brightness follows " + noun + "."
@@ -1010,7 +1026,11 @@ QtObject {
         case actToggle: verb = "toggle " + noun + target; break
         case actInc: verb = "raise " + noun + target; break
         case actDec: verb = "lower " + noun + target; break
-        case actTrigger: verb = noun.toLowerCase(); break
+        case actTrigger: {
+            var cmd = btCommand(st.noun)
+            verb = cmd ? "send " + cmd + " to the Bluetooth device" : noun.toLowerCase()
+            break
+        }
         default: verb = noun
         }
         return wait === "" ? verb.charAt(0).toUpperCase() + verb.substring(1) : wait + verb
