@@ -118,7 +118,7 @@ Rectangle {
 
         ValueField {
             visible: isActive
-            fieldWidth: 70; height: 28; suffix: "Hz"; decimals: 1; wheelStep: 10; minValue: 10; maxValue: 20000
+            fieldWidth: 70; height: 28; suffix: "Hz"; decimals: 1; wheelStep: 10; minValue: 10; maxValue: 21600
             value: filterFreq
             anchors.verticalCenter: parent.verticalCenter
             onValueEdited: bridge.setCrossover(channelId, bandIndex, filterType, newValue)

@@ -38,6 +38,7 @@ QVector<ChannelCurve> BodePlotItem::buildCurves() const {
         if (eqCh == m_excludeChannel) continue;     // drawn by the editor
 
         ChannelCurve curve;
+        curve.channel = eqCh;
         curve.color = QColor(m_bridge->channelColor(eqCh));
         curve.visible = true;
 
@@ -58,7 +59,7 @@ QVector<ChannelCurve> BodePlotItem::buildCurves() const {
 static bool sameCurves(const QVector<ChannelCurve> &a, const QVector<ChannelCurve> &b) {
     if (a.size() != b.size()) return false;
     for (int i = 0; i < a.size(); i++)
-        if (a[i].color != b[i].color || a[i].magnitudes != b[i].magnitudes) return false;
+        if (a[i].channel != b[i].channel || a[i].color != b[i].color || a[i].magnitudes != b[i].magnitudes) return false;
     return true;
 }
 
@@ -66,12 +67,15 @@ static bool sameCurves(const QVector<ChannelCurve> &a, const QVector<ChannelCurv
 QVector<ChannelCurve> BodePlotItem::shownCurves() const {
     if (m_animProgress >= 1.0f) return m_targetCurves;
     QVector<ChannelCurve> shown = m_targetCurves;
-    for (int i = 0; i < shown.size() && i < m_currentCurves.size(); i++) {
-        const auto &from = m_currentCurves[i].magnitudes;
-        auto &to = shown[i].magnitudes;
-        for (int j = 0; j < to.size() && j < from.size(); j++)
-            to[j] = from[j] + (to[j] - from[j]) * m_animProgress;
-    }
+    for (auto &curve : shown)
+        for (const auto &was : m_currentCurves) {
+            if (was.channel != curve.channel) continue;
+            const auto &from = was.magnitudes;
+            auto &to = curve.magnitudes;
+            for (int j = 0; j < to.size() && j < from.size(); j++)
+                to[j] = from[j] + (to[j] - from[j]) * m_animProgress;
+            break;
+        }
     return shown;
 }
 
@@ -247,54 +251,62 @@ QPainterPath BodePlotItem::buildCurvePath(const QVector<double> &magnitudes, con
     return path;
 }
 
+// Curves that lie on each other as one line shaded through their colours, each
+// solid around the middle of its share (macOS gradientStops)
+static QBrush groupBrush(const QVector<QColor> &colors, const QRectF &rect) {
+    if (colors.size() == 1) return colors.first();
+    QLinearGradient g(rect.topLeft(), rect.topRight());
+    const int n = colors.size();
+    const double share = 1.0 / n;
+    const double solid = qMax(0.0, share - (n == 2 ? 0.4 : n == 3 ? 0.25 : 0.15));
+    for (int i = 0; i < n; i++) {
+        const double centre = (i + 0.5) * share;
+        g.setColorAt(i == 0 ? 0.0 : centre - solid / 2, colors[i]);
+        g.setColorAt(i == n - 1 ? 1.0 : centre + solid / 2, colors[i]);
+        if (i == 0) g.setColorAt(centre + solid / 2, colors[i]);
+        if (i == n - 1) g.setColorAt(centre - solid / 2, colors[i]);
+    }
+    return g;
+}
+
+// The open channel's curve is solid and the others dashed and fainter;
+// identical curves are drawn once, in all their colours (macOS GraphView)
 void BodePlotItem::drawCurves(QPainter *painter, const QRectF &rect) {
-    // Determine which curves to draw based on animation progress
-    auto &fromCurves = m_currentCurves;
-    auto &toCurves = m_targetCurves;
-    float t = m_animProgress;
-
-    for (int ci = 0; ci < toCurves.size(); ci++) {
-        const auto &target = toCurves[ci];
-        QVector<double> interpolated(MAGNITUDE_POINTS, 0.0);
-
-        if (ci < fromCurves.size() && t < 1.0f) {
-            // Interpolate between old and new
-            const auto &from = fromCurves[ci];
-            for (int i = 0; i < MAGNITUDE_POINTS; i++) {
-                double fromVal = (i < from.magnitudes.size()) ? from.magnitudes[i] : 0.0;
-                double toVal = (i < target.magnitudes.size()) ? target.magnitudes[i] : 0.0;
-                interpolated[i] = fromVal + (toVal - fromVal) * t;
-            }
-        } else {
-            interpolated = target.magnitudes;
+    const QVector<ChannelCurve> curves = shownCurves();
+    const int active = activeChannel();
+    QVector<bool> done(curves.size(), false);
+    painter->setBrush(Qt::NoBrush);
+    for (int ci = 0; ci < curves.size(); ci++) {
+        if (done[ci]) continue;
+        QVector<QColor> colors;
+        bool solid = active < 0;
+        for (int j = ci; j < curves.size(); j++) {
+            if (done[j] || curves[j].magnitudes != curves[ci].magnitudes) continue;
+            done[j] = true;
+            colors.append(curves[j].color);
+            solid |= curves[j].channel == active;
         }
+        const bool group = colors.size() > 1;
+        const QBrush brush = groupBrush(colors, rect);
+        const QPainterPath path = buildCurvePath(curves[ci].magnitudes, rect);
+        const qreal opacity = painter->opacity();
 
-        QPainterPath path = buildCurvePath(interpolated, rect);
-
-        // Glow effect
-        if (m_showGlow) {
-            QColor glowColor = target.color;
-            glowColor.setAlphaF(0.3);
-            QPen glowPen(glowColor, m_lineWidth * 4.0);
-            glowPen.setCapStyle(Qt::RoundCap);
-            glowPen.setJoinStyle(Qt::RoundJoin);
-            painter->setPen(glowPen);
+        if (m_showGlow && solid) {
+            painter->setOpacity(opacity * (group ? 0.07 : 0.3));
+            painter->setPen(QPen(brush, m_lineWidth * (group ? 5.0 : 4.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->drawPath(path);
-
-            glowColor.setAlphaF(0.6);
-            QPen glow2Pen(glowColor, m_lineWidth * 2.0);
-            glow2Pen.setCapStyle(Qt::RoundCap);
-            glow2Pen.setJoinStyle(Qt::RoundJoin);
-            painter->setPen(glow2Pen);
+            painter->setOpacity(opacity * (group ? 0.07 : 0.6));
+            painter->setPen(QPen(brush, m_lineWidth * (group ? 2.5 : 2.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->drawPath(path);
         }
 
-        // Main curve
-        QPen curvePen(target.color, m_lineWidth);
-        curvePen.setCapStyle(Qt::RoundCap);
-        curvePen.setJoinStyle(Qt::RoundJoin);
-        painter->setPen(curvePen);
+        const qreal width = m_lineWidth * (group ? 1.25 : 1.0);
+        QPen pen(brush, width, Qt::SolidLine, solid ? Qt::RoundCap : Qt::FlatCap, Qt::RoundJoin);
+        if (!solid) pen.setDashPattern({6.0 / width, 4.0 / width});
+        painter->setOpacity(opacity * (solid ? 1.0 : 0.6));
+        painter->setPen(pen);
         painter->drawPath(path);
+        painter->setOpacity(opacity);
     }
 }
 

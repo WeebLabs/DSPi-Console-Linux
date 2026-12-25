@@ -1,5 +1,6 @@
 #include "BackupController.h"
 #include "DSPiBridge.h"
+#include "DeviceOperations.h"
 
 #include <QCoreApplication>
 #include <QDate>
@@ -59,15 +60,9 @@ void BackupController::setRunning(bool running, const QString &kind)
 
 QString BackupController::suggestedFileName() const
 {
-    QString label;
-    if (m_bridge->deviceNameSupported() && !m_bridge->deviceName().trimmed().isEmpty()) {
-        label = m_bridge->deviceName().trimmed();
-    } else {
-        const QString serial = m_bridge->selectedSerial().trimmed();
-        if (!serial.isEmpty()) label = serial.length() > 8 ? serial.right(8) : serial;
-    }
-    const QString date = QDate::currentDate().toString("yyyy-MM-dd");
-    QString name = label.isEmpty() ? QString("DSPi Backup %1").arg(date) : QString("DSPi Backup %1 %2").arg(label, date);
+    const QString label = m_bridge->deviceNameSupported() ? m_bridge->deviceName().trimmed() : QString();
+    QString name = QString("%1 Backup %2").arg(label.isEmpty() ? QStringLiteral("DSPi") : label,
+                                               QDate::currentDate().toString("yyyy-MM-dd"));
 
     // Characters a file name can't hold, and control characters, become spaces
     for (QChar &c : name) {
@@ -76,15 +71,21 @@ QString BackupController::suggestedFileName() const
             c = ' ';
     }
     name = name.simplified();
-    while (name.endsWith('.') || name.endsWith(' ')) name.chop(1);
-    return name.isEmpty() ? QStringLiteral("DSPi Backup") : name;
+    // Not a hidden file
+    while (name.startsWith('.')) name.remove(0, 1);
+    return name;
+}
+
+QVariantMap BackupController::check() const
+{
+    return jsonMap(coreJson([&](char *buf, uint32_t len) { return dspi_backup_check_json(m_bridge->core(), buf, len); }));
 }
 
 bool BackupController::startBackup(const QUrl &file)
 {
-    if (m_running || !m_bridge->connected()) return false;
+    if (m_running || m_bridge->operations()->running() || !m_bridge->connected()) return false;
     const QByteArray version = QCoreApplication::applicationVersion().toUtf8();
-    if (!dspi_backup_start_capture(m_bridge->core(), version.constData(), m_bridge->inputLinks())) return false;
+    if (!dspi_backup_start_capture(m_bridge->core(), version.constData())) return false;
     m_target = file;
     m_fraction = 0;
     m_status = QStringLiteral("Starting\u2026");
@@ -106,18 +107,14 @@ QVariantMap BackupController::inspect(const QUrl &file)
         return dspi_backup_inspect_json(m_bridge->core(), text.constData(), buf, len);
     }));
     if (!m.value("ok").toBool()) {
-        m["error"] = "Failed to read file: " + m.value("message", "Not a valid device backup.").toString();
+        m["error"] = m.value("message", "Not a valid DSPi backup file.").toString();
         return m;
     }
     m_restoreText = text;
 
-    // "Backup of Living Room, RP2350, firmware 1.1.7 beta 3, 2026-12-10 14:02."
+    // "RP2350, firmware 1.1.7-beta4, 2026-12-10 14:02"
     const QVariantMap meta = m.value("meta").toMap();
     QStringList provenance;
-    const QString name = meta.value("deviceName").toString().trimmed();
-    const QString tail = m.value("serialTail").toString();
-    if (!name.isEmpty()) provenance << name;
-    else if (!tail.isEmpty()) provenance << QString("DSPi (%1)").arg(tail);
     const QString platform = meta.value("platform").toString().trimmed();
     if (!platform.isEmpty()) provenance << platform;
     const QString firmware = meta.value("firmwareVersion").toString().trimmed();
@@ -125,26 +122,13 @@ QVariantMap BackupController::inspect(const QUrl &file)
     QDateTime saved = QDateTime::fromString(meta.value("savedUtc").toString(), Qt::ISODateWithMs);
     if (!saved.isValid()) saved = QDateTime::fromString(meta.value("savedUtc").toString(), Qt::ISODate);
     if (saved.isValid() && saved.date().year() > 1) provenance << saved.toLocalTime().toString("yyyy-MM-dd HH:mm");
-    m["provenance"] = provenance.isEmpty() ? QStringLiteral("A device backup.")
-                                           : "Backup of " + provenance.join(", ") + ".";
-
-    // A backup from newer firmware or another board still restores; say so
-    // up front (only when both sides are known)
-    QStringList reasons;
-    if (m.value("firmwareNewer").toBool())
-        reasons << QString("was made on firmware %1, newer than the %2 this device runs")
-                       .arg(firmware, m.value("deviceFirmware").toString());
-    if (m.value("platformDiffers").toBool())
-        reasons << QString("came from an %1 board and this one is an %2").arg(platform, m.value("devicePlatform").toString());
-    m["warning"] = reasons.isEmpty() ? QString()
-                                     : "This backup " + reasons.join(", and ")
-                                           + ". Settings the connected device does not have will be skipped and listed afterwards.";
+    m["provenance"] = provenance.join(", ");
     return m;
 }
 
 bool BackupController::startRestore(int options)
 {
-    if (m_running || !m_bridge->connected() || m_restoreText.isEmpty()) return false;
+    if (m_running || m_bridge->operations()->running() || !m_bridge->connected() || m_restoreText.isEmpty()) return false;
     if (!dspi_backup_start_restore(m_bridge->core(), m_restoreText.constData(), uint32_t(options))) return false;
     m_fraction = 0;
     m_status = QStringLiteral("Starting\u2026");
@@ -187,11 +171,10 @@ void BackupController::finish()
         return dspi_backup_result_json(m_bridge->core(), buf, len);
     }));
     if (r.isEmpty())
-        r = { { "kind", m_kind }, { "ok", false }, { "crashed", true }, { "message", "the run ended without a result" } };
+        r = { { "kind", m_kind }, { "ok", false }, { "crashed", true }, { "message", "The run ended without a result." } };
 
     if (m_kind == QLatin1String("backup")) {
-        // Only a finished backup is written: complete, or complete with the
-        // device not put back as it was (still worth keeping)
+        // Only a finished backup is written
         const QString document = r.value("document").toString();
         if (!document.isEmpty() && !m_target.isEmpty()) {
             QSaveFile f(m_target.toLocalFile());
@@ -205,10 +188,6 @@ void BackupController::finish()
     }
     m_target.clear();
     m_restoreText.clear();
-    // The input-pair links the restored documents carry (app state; Windows
-    // sets them per applied document)
-    if (m_kind == QLatin1String("restore") && r.contains("inputLinks") && !r.value("inputLinks").isNull())
-        m_bridge->restoreInputLinks(uint8_t(r.value("inputLinks").toUInt()));
     // The device was walked through its presets or rewritten: show what it
     // holds now
     m_bridge->refreshAll();

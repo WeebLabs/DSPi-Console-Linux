@@ -52,6 +52,18 @@ pub struct Tuning {
     pub telemetry_keepalive: Duration,
     pub telemetry_backoff: Vec<Duration>,
     pub telemetry_evaluate: Duration,
+    /// One request on the air at a time across both lanes (BLE: the device
+    /// has one message buffer, and a second request is dropped or cuts the
+    /// reply off).
+    pub single_flight: bool,
+    /// Single flight only: after a reliable answer, polls wait this long so
+    /// the caller's next write goes first. A poll that has already waited
+    /// `poll_deadline` is not held, so meters still move during a drag.
+    pub poll_hold: Duration,
+    /// A display poll repeated sooner than this is answered from the last reply.
+    pub poll_floor: Duration,
+    /// STORE.ALL_PARAMS chunk size; it must fit the carrier's largest message.
+    pub chunk_size: usize,
 }
 
 impl Default for Tuning {
@@ -74,6 +86,10 @@ impl Default for Tuning {
             telemetry_keepalive: ms(3000),
             telemetry_backoff: [500, 1000, 2000, 4000, 8000, 15_000, 30_000].into_iter().map(ms).collect(),
             telemetry_evaluate: ms(250),
+            single_flight: false,
+            poll_hold: Duration::ZERO,
+            poll_floor: Duration::ZERO,
+            chunk_size: wire::CHUNK_MAX,
         }
     }
 }
@@ -191,11 +207,12 @@ struct Pending {
     /// A HELLO sent while control was not known to be ours.
     claims: bool,
     take: bool,
+    queued_at: Duration,
 }
 
 impl Pending {
     fn hello(guard: bool) -> Pending {
-        Pending { id: 0, submit: Submit::hello(), guard_hello: guard, claims: false, take: false }
+        Pending { id: 0, submit: Submit::hello(), guard_hello: guard, claims: false, take: false, queued_at: Duration::ZERO }
     }
 }
 
@@ -224,6 +241,9 @@ pub struct Engine {
     in_flight: Option<InFlight>,
     polls: VecDeque<Pending>,
     poll_in_flight: Option<InFlight>,
+    poll_hold_until: Option<Duration>,
+    /// The path was lost and is not back (BLE): nothing can be sent.
+    carrier_down: bool,
     last_reply: Option<Duration>,
     last_push: Option<Duration>,
     started_at: Duration,
@@ -256,6 +276,8 @@ impl Engine {
             in_flight: None,
             polls: VecDeque::new(),
             poll_in_flight: None,
+            poll_hold_until: None,
+            carrier_down: false,
             last_reply: None,
             last_push: None,
             started_at: Duration::ZERO,
@@ -304,7 +326,7 @@ impl Engine {
 
     /// When `on_tick` next has something to do.
     pub fn next_deadline(&self) -> Option<Duration> {
-        [self.in_flight.as_ref().map(|f| f.deadline), self.poll_in_flight.as_ref().map(|f| f.deadline), self.next_liveness]
+        [self.in_flight.as_ref().map(|f| f.deadline), self.poll_in_flight.as_ref().map(|f| f.deadline), self.next_liveness, self.poll_hold_until]
             .into_iter()
             .flatten()
             .min()
@@ -318,6 +340,7 @@ impl Engine {
             return false;
         }
         self.running = true;
+        self.carrier_down = false;
         self.last_reply = None;
         self.last_push = None;
         self.started_at = now;
@@ -355,6 +378,35 @@ impl Engine {
                 self.out.push(Action::Send(f.datagram.clone()));
             }
         }
+    }
+
+    /// A path that takes a while to come up (a BLE connection) is up: the
+    /// device does not know this computer on it, so HELLO first; a request
+    /// made while it was coming up goes out now.
+    pub fn carrier_opened(&mut self, now: Duration) {
+        if !self.running {
+            return;
+        }
+        self.carrier_down = false;
+        self.hello_due = true;
+        if self.in_flight.is_some() {
+            self.transmit(now);
+        }
+        self.pump(now);
+        self.pump_poll(now);
+    }
+
+    /// The path is gone (a BLE disconnect): everything is answered and the
+    /// link reads offline at once, rather than after `offline_after` of silence.
+    pub fn carrier_lost(&mut self, now: Duration) {
+        if !self.running {
+            return;
+        }
+        self.carrier_down = true;
+        self.holding = false;
+        self.hello_due = true;
+        self.fail_all(VcStatus::NoDevice);
+        self.evaluate_liveness(now);
     }
 
     /// A person pressed Take Control: the next HELLO displaces the holder.
@@ -395,14 +447,14 @@ impl Engine {
     pub fn submit(&mut self, now: Duration, id: RequestId, mut submit: Submit) {
         // After AUTH the device mutes bad-token replies, and after IN_USE this
         // computer is not the controller: nothing more is sent until a person acts.
-        if !self.running || self.access.as_ref().is_some_and(|a| a.is_terminal()) {
+        if !self.running || self.carrier_down || self.access.as_ref().is_some_and(|a| a.is_terminal()) {
             self.out.push(Action::Complete(id, Err(VcStatus::NoDevice)));
             return;
         }
         if submit.kind != PacketType::Get {
             submit.delivery = Delivery::Reliable;
         }
-        let p = Pending { id, submit, guard_hello: false, claims: false, take: false };
+        let p = Pending { id, submit, guard_hello: false, claims: false, take: false, queued_at: now };
         if p.submit.delivery == Delivery::Disposable {
             self.polls.push_back(p);
             self.pump_poll(now);
@@ -451,6 +503,12 @@ impl Engine {
         if self.poll_in_flight.is_some() || !self.running || self.polls.is_empty() {
             return;
         }
+        if self.tuning.single_flight {
+            // One on the air: a waiting reliable request goes first.
+            if self.in_flight.is_some() || !self.queue.is_empty() || self.poll_hold_until.is_some_and(|t| now < t) {
+                return;
+            }
+        }
         if self.identity.is_some() && self.needs_hello(now) {
             let hello_queued = self.in_flight.as_ref().is_some_and(|f| f.pending.submit.kind == PacketType::Hello)
                 || self.queue.iter().any(|q| q.submit.kind == PacketType::Hello);
@@ -476,11 +534,15 @@ impl Engine {
     fn finish_poll(&mut self, now: Duration, result: Outcome) {
         let Some(f) = self.poll_in_flight.take() else { return };
         self.out.push(Action::Complete(f.pending.id, result));
+        self.pump(now);
         self.pump_poll(now);
     }
 
     fn pump(&mut self, now: Duration) {
         if self.in_flight.is_some() || !self.running || self.queue.is_empty() {
+            return;
+        }
+        if self.tuning.single_flight && self.poll_in_flight.is_some() {
             return;
         }
         if self.identity.is_some()
@@ -523,6 +585,10 @@ impl Engine {
     fn finish(&mut self, now: Duration, result: Outcome) {
         let Some(f) = self.in_flight.take() else { return };
         let failed = result.is_err();
+        if self.tuning.single_flight && !self.tuning.poll_hold.is_zero() {
+            let starved = self.polls.front().is_some_and(|p| now.saturating_sub(p.queued_at) >= self.tuning.poll_deadline);
+            self.poll_hold_until = (!starved).then(|| now + self.tuning.poll_hold);
+        }
         self.complete(f.pending.id, result.clone());
         // The device did not answer the HELLO: the request it guarded fails the same way.
         if f.pending.guard_hello && failed {
@@ -531,6 +597,7 @@ impl Engine {
             }
         }
         self.pump(now);
+        self.pump_poll(now);
     }
 
     fn complete(&mut self, id: RequestId, result: Outcome) {
@@ -547,6 +614,7 @@ impl Engine {
     }
 
     fn fail_all(&mut self, status: VcStatus) {
+        self.poll_hold_until = None;
         let mut waiting = Vec::new();
         if let Some(f) = self.in_flight.take() {
             waiting.push(f.pending);
@@ -583,6 +651,10 @@ impl Engine {
         if self.poll_in_flight.as_ref().is_some_and(|f| f.deadline <= now) {
             self.counters.dropped_polls += 1;
             self.finish_poll(now, Err(VcStatus::Timeout));
+        }
+        if self.poll_hold_until.is_some_and(|t| t <= now) {
+            self.poll_hold_until = None;
+            self.pump_poll(now);
         }
         if self.next_liveness.is_some_and(|t| t <= now) {
             self.next_liveness = Some(now + self.tuning.liveness_check);
@@ -737,7 +809,7 @@ impl Engine {
         if !self.running {
             return;
         }
-        if self.access.is_some() {
+        if self.access.is_some() || self.carrier_down {
             self.set_liveness(Liveness::Offline);
             return;
         }

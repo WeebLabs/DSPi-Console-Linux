@@ -64,6 +64,39 @@ Item {
         listSelecting = false
     }
 
+    // Whether one band is shared with the linked channels; nothing to choose
+    // while this channel's links share no EQ
+    function openBandMenu(row, band, x, y) {
+        var linked = channelLinks.bandState(channelId, band)
+        if (linked < 0) return
+        bandMenu.band = band
+        bandMenu.link = linked === 0
+        bandMenu.openAt(row, x, y)
+    }
+    function linkBand(agreed) {
+        var q = channelLinks.setBandLinked(channelId, bandMenu.band, bandMenu.link, agreed)
+        if (!q.title) return
+        bandDialog.title = q.title
+        bandDialog.message = q.text
+        bandDialog.confirm = q.confirm
+        bandDialog.open()
+    }
+    ActionMenu {
+        id: bandMenu
+        property int band: 0
+        property bool link: true
+        parent: Overlay.overlay
+        items: [{ key: "link", text: link ? "Link This Band" : "Unlink This Band", icon: "link" }]
+        onTriggered: filterListRoot.linkBand(false)
+    }
+    AppDialog {
+        id: bandDialog
+        property string confirm: ""
+        icon: "link"
+        buttons: [{ key: "cancel", text: "Cancel" }, { key: "link", text: confirm, role: "primary" }]
+        onChosen: if (key === "link") filterListRoot.linkBand(true)
+    }
+
     component HeaderText: Text {
         font.pixelSize: 10
         font.weight: Font.Bold
@@ -318,12 +351,14 @@ Item {
                         selected: filterListRoot.selectedBands.indexOf(index) >= 0
                         graphHovered: filterListRoot.graphHovered === index
 
+                        onMenuRequested: function (x, y) { filterListRoot.openBandMenu(this, bandIndex, x, y) }
                         onNumberClicked: filterListRoot.listClick(bandIndex, modifiers)
                         onPointerOver: function (over) {
                             if (over) filterListRoot.editor.listHovered = bandIndex
                             else if (filterListRoot.editor.listHovered === bandIndex) filterListRoot.editor.listHovered = -1
                         }
                         onFilterChanged: bridge.setFilter(filterListRoot.channelId, bandIndex, type, freq, gain, q)
+                        onTypeChosen: bridge.retypeBand(filterListRoot.channelId, bandIndex, type)
                         onBypassToggled: bridge.setBandBypass(filterListRoot.channelId, bandIndex, bypass)
                     }
                 }

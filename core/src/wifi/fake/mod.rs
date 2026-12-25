@@ -223,8 +223,14 @@ pub struct Faults {
     pub drop_next_in: u32,
     /// Drop the next n device datagrams.
     pub drop_next_out: u32,
+    /// Drop every request for this command, resends included.
+    pub drop_command: Option<u16>,
     /// Hear nothing at all (power off, out of range).
     pub silent: bool,
+    /// Nothing passes to or from this address (one of a computer's two paths is gone).
+    pub deaf_to: Option<Ipv4Addr>,
+    /// BLE: the least time between two packets to the central.
+    pub ble_interval: Duration,
 }
 
 /// The control-port configuration (RADIO.CTRL_CONFIG and the token).
@@ -263,6 +269,7 @@ pub struct LoopState {
     resp: Vec<u8>,
     peek: Vec<u8>,
     out: Vec<(SocketAddrV4, Vec<u8>)>,
+    ble: ble::BleState,
 }
 
 thread_local! {
@@ -659,6 +666,7 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
         resp: Vec::new(),
         peek: Vec::new(),
         out: Vec::new(),
+        ble: ble::BleState::default(),
     };
     state.config(config);
     let mut rng = XorShift::new(shared.faults.lock().unwrap().seed ^ 0x9E37_79B9_7F4A_7C15);
@@ -671,7 +679,9 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
         if let Ok((n, SocketAddr::V4(from))) = sock.recv_from(&mut buf) {
             let lost = {
                 let mut f = shared.faults.lock().unwrap();
-                if f.silent {
+                if f.silent || f.deaf_to == Some(*from.ip()) {
+                    true
+                } else if f.drop_command.is_some_and(|c| wire::Request::decode(&buf[..n]).is_some_and(|r| r.command_id() == c)) {
                     true
                 } else if f.drop_next_in > 0 {
                     f.drop_next_in -= 1;
@@ -687,6 +697,7 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
                 state.enter(|w, ctx| unsafe { fake_cw_rx(w, ctx, ip, from.port(), false, d.as_ptr(), d.len() as u16) });
             }
         }
+        state.ble_step();
         for _ in 0..8 {
             let before = state.out.len();
             state.enter(|w, ctx| unsafe { fake_cw_poll(w, ctx) });
@@ -694,10 +705,11 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
                 break;
             }
         }
+        state.ble_tx();
         let now = clock.now();
         for (to, data) in state.out.drain(..) {
             let mut f = shared.faults.lock().unwrap();
-            if f.silent {
+            if f.silent || f.deaf_to == Some(*to.ip()) {
                 continue;
             }
             if f.drop_next_out > 0 {
@@ -728,6 +740,8 @@ fn run(sock: UdpSocket, shared: Arc<Shared>, jobs: mpsc::Receiver<LoopJob>, conf
 // The codec against the firmware (byte-exact), and the fake itself
 // ═══════════════════════════════════════════════════════════════════
 
+/// cbindgen:ignore
+pub mod ble;
 mod listener;
 
 #[cfg(test)]

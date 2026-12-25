@@ -2,7 +2,7 @@ import QtQuick 2.15
 import "../../components"
 
 // The rows that set what a record does: a control's binding, a learned
-// remote button, or a macro step. The rows shown follow the record's
+// remote button, or an action of an automation. The rows shown follow the record's
 // component, function and action, as on macOS. Edits come back through
 // edited(record); nothing here talks to the device.
 Column {
@@ -10,6 +10,7 @@ Column {
     property var cs                  // CsHelper
     property string mode: "binding"  // "binding", "ir" or "step"
     property var rec
+    property var live: null          // the record as the device holds it
     property int slot: -1            // binding: its slot (pin choices)
     property int indent: 0
     signal edited(var rec)
@@ -30,7 +31,8 @@ Column {
     readonly property var actions: {
         return isStep ? cs.stepActions(rec.noun) : cs.validActions(type, rec.noun)
     }
-    readonly property bool groupsAllowed: rec.action !== cs.actTrigger
+    readonly property bool severalTargets: (rec.targets & (rec.targets - 1)) !== 0
+    property var dropped: null       // what the last change of function dropped
 
     function change(field, v) {
         var r = cs.copy(rec)
@@ -45,17 +47,9 @@ Column {
 
     function chooseNoun(n) {
         if (n === rec.noun) return
-        if (isBinding) { edited(cs.withNoun(rec, n)); return }
-        var r = cs.copy(rec)
-        r.noun = n; r.target = 0; r.index = 0; r.flags &= ~cs.flagGroup
-        if (isIr) {
-            if (cs.validActions(cs.typeIr, n).indexOf(r.action) < 0) r.action = cs.defaultAction(cs.typeIr, n)
-            edited(cs.defaultIrOperands(r))
-        } else {
-            var acts = cs.stepActions(n)
-            if (acts.indexOf(r.action) < 0) r.action = acts.length > 0 ? acts[0] : cs.actSet
-            edited(cs.defaultStepOperands(r))
-        }
+        var next = cs.changedNoun(rec, n, mode)
+        dropped = next.dropped === "" ? null : { noun: n, targets: next.rec.targets, text: next.dropped }
+        edited(next.rec)
     }
     function chooseAction(a) {
         if (a === rec.action) return
@@ -68,55 +62,40 @@ Column {
     // ── Function ──
     CsPickerRow {
         indent: ed.indent
-        title: ed.isStep ? "Change" : "Controls"
-        detail: ed.isStep ? "Which function this step changes."
+        title: ed.isStep ? "Function" : "Controls"
+        detail: ed.isStep ? "What this action controls."
               : ed.isIr ? "The device function this remote button drives." : "The device function this control drives."
-        categories: ed.cs.nounMenu(ed.type, ed.isStep ? ed.cs.stepNouns : null)
+        categories: ed.cs.nounMenu(ed.type, ed.isStep ? ed.cs.stepNouns : null, ed.isStep)
         value: ed.rec.noun
         text: ed.cs.nounName(ed.rec.noun, ed.type)
         onChosen: ed.chooseNoun(value)
     }
 
-    // A step names its action before its target, as on macOS
+    // An action names its operation before its channels, as on macOS
     CsPickerRow {
         visible: ed.isStep && ed.actions.length > 1
         indent: ed.indent
-        title: "How"
-        detail: "What this step does to it."
+        title: "Operation"
+        detail: "What it does to the function."
         options: ed.actions.map(function (a) { return { value: a, text: ed.cs.actionName(a, ed.rec.noun) } })
         value: ed.rec.action
         onChosen: ed.chooseAction(value)
     }
 
-    // ── Channel or group, band ──
-    CsPickerRow {
-        id: targetRow
-        visible: ed.cs.isTargeted(ed.nd)
-        readonly property bool grouped: (ed.rec.flags & ed.cs.flagGroup) !== 0
-        readonly property bool hasGroups: ed.groupsAllowed && ed.cs.compatibleGroups(ed.rec.noun).length > 0
+    // ── Channels, band ──
+    CsChannelRows {
+        cs: ed.cs
+        rec: ed.rec
         indent: ed.indent
-        title: !hasGroups && !grouped ? (ed.nd ? ed.cs.targetNoun(ed.nd) : "") : "Channel or Group"
-        detail: {
-            var what = ed.isStep ? "this step affects." : ed.isIr ? "this affects." : "this control affects."
-            return !hasGroups && !grouped ? "Which " + (ed.nd ? ed.cs.targetNoun(ed.nd).toLowerCase() : "") + " " + what
-                                          : "Which channel, or named set of channels, " + what
+        subject: ed.isStep ? "this action" : ed.isIr ? "this button" : "this control"
+        unassigned: ed.cs.storedWithoutChannels(ed.live)
+        dropped: ed.dropped
+        onChosen: {
+            var r = ed.cs.copy(ed.rec)
+            r.targets = targets
+            r.index = band
+            ed.edited(ed.cs.withChannelFlags(r))
         }
-        options: visible ? ed.cs.targetOptions(ed.rec.noun, ed.rec, ed.groupsAllowed) : []
-        value: ed.cs.targetValue(ed.rec)
-        onChosen: ed.edited(ed.cs.withTarget(ed.rec, value,
-                            ed.isBinding ? (ed.cs.flagGroup | ed.cs.flagLinkAbs | ed.cs.flagGroupAll) : ed.cs.flagGroup))
-    }
-    CsPickerRow {
-        visible: ed.cs.hasBand(ed.nd)
-        indent: ed.indent
-        title: "Band"
-        detail: ed.isBinding && targetRow.grouped ? "Which filter band this control affects, on every member of the group."
-              : ed.isStep ? "Which filter band this step affects."
-              : ed.isIr ? "Which filter band this affects." : "Which filter band this control affects."
-        options: visible ? ed.cs.bandOptions(ed.rec.noun, ed.rec.target, targetRow.grouped)
-                             .map(function (b) { return { value: b, text: ed.cs.bandName(b) } }) : []
-        value: ed.rec.index
-        onChosen: ed.change("index", value)
     }
 
     // ── Action ──
@@ -133,13 +112,19 @@ Column {
         onChosen: ed.chooseAction(value)
     }
     CsPickerRow {
+        // Hold works on a plain press alone
         visible: ed.isBinding && ed.type === ed.cs.typeButton
+                 && (ed.rec.action !== ed.cs.actMomentary || ed.rec.event !== ed.cs.eventPress)
         indent: ed.indent
         title: "Gesture"
         detail: "Which press gesture triggers this. Bind several to one button GPIO for multiple functions."
         options: [{ value: 0, text: "Press" }, { value: 1, text: "Long press" }, { value: 2, text: "Double press" }]
         value: ed.rec.event
-        onChosen: ed.change("event", value)
+        onChosen: {
+            var r = ed.cs.copy(ed.rec)
+            r.event = value
+            ed.edited(ed.cs.withPressRules(r))
+        }
     }
 
     // ── Pins ──
@@ -172,10 +157,10 @@ Column {
         readonly property bool atFloor: above && ed.nd && ed.rec.value <= ed.nd.min
         readonly property string span: "(" + ed.cs.fmtUnit(ed.range.lo, ed.unit) + " to " + ed.cs.fmtUnit(ed.range.hi, ed.unit) + ")."
         indent: ed.indent
-        title: above ? "Light Above" : hold ? "Hold Value" : "Set To"
+        title: above ? "Light Above" : hold ? "Hold Value" : ed.isStep ? "Value" : "Set To"
         detail: above ? "Light the LED once the value reaches this. " + span
                         + (atFloor ? " At the " + ed.cs.fmtUnit(ed.range.lo, ed.unit) + " floor this is always true, so the LED stays lit." : "")
-              : ed.isStep ? "The value this step applies " + span
+              : ed.isStep ? "The value to set (" + ed.cs.fmtUnit(ed.range.lo, ed.unit) + " to " + ed.cs.fmtUnit(ed.range.hi, ed.unit) + ")."
               : "Level each press applies " + span
         ValueField {
             value: ed.cs.decodeValue(ed.rec.value, ed.unit)
@@ -194,9 +179,9 @@ Column {
         visible: ed.kind === ed.cs.kindBool
                  && (ed.rec.action === ed.cs.actSet || ed.rec.action === ed.cs.actMomentary || light)
         indent: ed.indent
-        title: light ? "Light When" : ed.rec.action === ed.cs.actMomentary ? "Hold Value" : "Set To"
+        title: light ? "Light When" : ed.rec.action === ed.cs.actMomentary ? "Hold Value" : ed.isStep ? "Value" : "Set To"
         detail: light ? "Light the LED when the function is in this state."
-              : ed.isStep ? "The state this step applies." : "The state a press applies."
+              : ed.isStep ? "The value to set." : "The state a press applies."
         options: [{ value: 1, text: ed.cs.boolLabel(ed.rec.noun, true) }, { value: 0, text: ed.cs.boolLabel(ed.rec.noun, false) }]
         value: ed.rec.value !== 0 ? 1 : 0
         onChosen: ed.change("value", value)
@@ -207,9 +192,9 @@ Column {
         visible: ed.kind === ed.cs.kindEnum
                  && (ed.rec.action === ed.cs.actSet || ed.rec.action === ed.cs.actMomentary || light)
         indent: ed.indent
-        title: light ? "Light When" : ed.rec.action === ed.cs.actMomentary ? "Hold Value" : "Set To"
+        title: light ? "Light When" : ed.rec.action === ed.cs.actMomentary ? "Hold Value" : ed.isStep ? "Value" : "Set To"
         detail: light ? "Light the LED for this selection."
-              : ed.isStep ? "The selection this step applies." : "The selection a press applies."
+              : ed.isStep ? "The value to set." : "The selection a press applies."
         options: {
             if (!visible) return []
             var list = []
@@ -318,7 +303,7 @@ Column {
         CsNote {
             indent: ed.indent
             text: (ed.rec.onDelay || ed.rec.offDelay)
-                  ? "Applying, reverting, or rebooting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle." : ""
+                  ? "Applying, undoing, or restarting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle." : ""
         }
     }
     CsRow {
@@ -356,7 +341,8 @@ Column {
         onToggled: ed.setFlag(ed.cs.flagAccel, on)
     }
     CsSwitchRow {
-        visible: ed.kind === ed.cs.kindEnum
+        // Browse/Adjust too: what the page shows may be a list to step through
+        visible: !!ed.nd && ed.nd.kind === ed.cs.kindEnum
                  && (ed.rec.action === ed.cs.actStep || ed.rec.action === ed.cs.actInc || ed.rec.action === ed.cs.actDec)
         indent: ed.indent
         title: "Wrap Around"
@@ -375,20 +361,23 @@ Column {
         onToggled: ed.setFlag(ed.cs.flagRepeat, on)
     }
     CsSwitchRow {
-        visible: ed.isBinding && targetRow.grouped && ed.rec.action === ed.cs.actAdjust && ed.kind === ed.cs.kindContinuous
+        // Matching one link would only erase its differences. A flag already
+        // set stays reachable, so it can be turned off
+        visible: ed.isBinding && ed.severalTargets && ed.rec.action === ed.cs.actAdjust && ed.kind === ed.cs.kindContinuous
+                 && (checked || !ed.cs.isOneLink(ed.rec))
         indent: ed.indent
-        title: "Match Members Exactly"
-        detail: "Drive every member to the same value. Off keeps the offsets between them, moving the group's average to the knob."
-        checked: (ed.rec.flags & ed.cs.flagLinkAbs) !== 0
-        onToggled: ed.setFlag(ed.cs.flagLinkAbs, on)
+        title: "Match Channels Exactly"
+        detail: "Drive every channel to the same value. Off keeps the offsets between them, moving their average to the knob."
+        checked: (ed.rec.flags & ed.cs.flagMatchAbs) !== 0
+        onToggled: ed.setFlag(ed.cs.flagMatchAbs, on)
     }
     CsSwitchRow {
-        visible: ed.isBinding && targetRow.grouped && (ed.rec.action === ed.cs.actIndEquals || ed.rec.action === ed.cs.actIndAbove)
+        visible: ed.isBinding && ed.severalTargets && (ed.rec.action === ed.cs.actIndEquals || ed.rec.action === ed.cs.actIndAbove)
         indent: ed.indent
-        title: "Require Every Member"
-        detail: "Light only when all members match. Off lights when any one does."
-        checked: (ed.rec.flags & ed.cs.flagGroupAll) !== 0
-        onToggled: ed.setFlag(ed.cs.flagGroupAll, on)
+        title: "Require Every Channel"
+        detail: "Light only when every channel matches. Off lights when any one does."
+        checked: (ed.rec.flags & ed.cs.flagRequireAll) !== 0
+        onToggled: ed.setFlag(ed.cs.flagRequireAll, on)
     }
     CsSwitchRow {
         visible: ed.isBinding
@@ -399,12 +388,12 @@ Column {
         onToggled: ed.setFlag(ed.cs.flagInvert, on)
     }
 
-    // ── Step timing ──
+    // ── Action timing ──
     CsRow {
         visible: ed.isStep
         indent: ed.indent
         title: "Wait Before"
-        detail: "Delay after the previous step before this one runs."
+        detail: "Delay after the previous action before this one runs."
         ValueField {
             value: ed.rec.preDelay / 100
             suffix: "s"

@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ctrl_wire.h"
+#include "shim.h"
 
 extern uint8_t rs_cw_get(uint8_t bReq, uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                          const uint8_t **resp, uint16_t *len);
@@ -39,14 +39,8 @@ static const CtrlWireOps OPS = {
     .now_us = rs_cw_now_us,
     .peek = rs_cw_peek,
     .telem_live = rs_cw_telem_live,
+    .tx_track = NULL,   /* UDP: sent is delivered */
 };
-
-typedef struct {
-    CtrlWire w;
-    /* Two token buffers: the firmware's config call sees a new token as a new pointer. */
-    uint8_t token[2][CTRL_WIRE_TOKEN_LEN];
-    int cur;          /* -1: no token */
-} FakeCw;
 
 FakeCw *fake_cw_new(void) {
     FakeCw *f = calloc(1, sizeof *f);
@@ -56,7 +50,10 @@ FakeCw *fake_cw_new(void) {
     return f;
 }
 
-void fake_cw_free(FakeCw *f) { free(f); }
+void fake_cw_free(FakeCw *f) {
+    if (f) free(f->ble);
+    free(f);
+}
 
 /* token: CTRL_WIRE_TOKEN_LEN bytes, or NULL for none provisioned. */
 void fake_cw_config(FakeCw *f, bool enabled, bool open, uint16_t port, const uint8_t *token) {
@@ -81,7 +78,7 @@ void fake_cw_rx(FakeCw *f, void *ctx, uint32_t ip, uint16_t port, bool bcast, co
     ctrl_wire_rx(&f->w, &OPS, ctx, &from, bcast, d, n);
 }
 
-void fake_cw_poll(FakeCw *f, void *ctx) { ctrl_wire_poll(&f->w, &OPS, ctx); }
+void fake_cw_poll(FakeCw *f, void *ctx) { ctrl_wire_poll2(&f->w, &OPS, ctx, fake_ble_enter(f), ctx); }
 
 void fake_cw_drop_peer(FakeCw *f, uint8_t why) { ctrl_wire_drop_peer(&f->w, &OPS, why); }
 

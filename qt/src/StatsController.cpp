@@ -2,6 +2,7 @@
 #include "DSPiBridge.h"
 
 #include <QDateTime>
+#include <QJsonDocument>
 #include <QThreadPool>
 #include <QPainter>
 #include <QPainterPath>
@@ -10,8 +11,7 @@
 #endif
 #include <algorithm>
 
-// One slow poll's device reads, taken on the UI thread over USB and on a
-// worker over a hub or Wi-Fi; applied on the UI thread
+// One slow poll's device reads, taken on a worker and applied on the UI thread
 struct StatsSlowRead {
     bool haveStats = false;
     StatsSnapshot st {};
@@ -31,6 +31,9 @@ struct StatsSlowRead {
     AdatOutStatus adat {};
     bool i2sOk = false;
     InputLockStatus i2s {};
+    // The selected radio input's section; unread keeps what is shown
+    bool radioOk = false;
+    QVariantMap radio;
 };
 
 namespace {
@@ -44,6 +47,8 @@ QString inputSourceName(int s) {
     case 5: return "S/PDIF 3";
     case 6: return "S/PDIF 4";
     case 7: return "Bluetooth";
+    case 8: return "AirPlay";
+    case 9: return "VBAN";
     default: return "USB";
     }
 }
@@ -108,6 +113,7 @@ void StatsController::onDeviceChanged() {
     m_lastEvent = m_previousEvent = 0;
     for (auto &h : m_history) h.fill(Absent);
     m_buffers.clear();
+    if (!m_info.isEmpty()) { m_info.clear(); emit infoChanged(); }
     emit buffersChanged();
     if (!serial.isEmpty()) {
         if (m_seenDevice) m_reconnects++;
@@ -133,8 +139,6 @@ void StatsController::updateTimers() {
     else { m_slow.stop(); m_fast.stop(); }
 }
 
-bool StatsController::remote() const { return m_bridge->isRemote() || m_bridge->onWifi(); }
-
 void StatsController::pollSlow() {
     if (m_bridge->deviceFlowRunning()) return;
     if (m_serial.isEmpty()) {
@@ -143,17 +147,14 @@ void StatsController::pollSlow() {
     }
     const bool decode = m_bridge->decode().value("supported").toBool();
     const bool rp2350 = m_bridge->platformName() == "RP2350";
-    if (!remote()) {
-        applySlow(readSlow(m_core, decode, rp2350));
-        return;
-    }
+    const int source = m_bridge->inputSource();
     if (m_slowInFlight) return;
     m_slowInFlight = true;
     FfiCore *core = m_core;
     const quint64 generation = m_generation;
-    QThreadPool::globalInstance()->start([this, core, decode, rp2350, generation]() {
+    QThreadPool::globalInstance()->start([this, core, decode, rp2350, source, generation]() {
         dspi_set_thread_reads_capped(true);
-        const StatsSlowRead r = readSlow(core, decode, rp2350);
+        const StatsSlowRead r = readSlow(core, decode, rp2350, source);
         dspi_set_thread_reads_capped(false);
         QMetaObject::invokeMethod(this, [this, r, generation]() {
             if (generation != m_generation) return;
@@ -165,7 +166,7 @@ void StatsController::pollSlow() {
 
 // Each telemetry struct read once, so the per-output starvation counts and
 // their total are one snapshot. Device reads only: no bridge state.
-StatsSlowRead StatsController::readSlow(FfiCore *core, bool decode, bool rp2350) {
+StatsSlowRead StatsController::readSlow(FfiCore *core, bool decode, bool rp2350, int source) {
     StatsSlowRead r;
     r.haveStats = dspi_fetch_stats(core, &r.st);
     r.ring = dspi_fetch_ring_health(core, &r.health);
@@ -182,6 +183,14 @@ StatsSlowRead StatsController::readSlow(FfiCore *core, bool decode, bool rp2350)
     r.lgOk = dspi_fetch_lg_status(core, &r.lg);
     r.adatOk = rp2350 && dspi_fetch_adat_out_status(core, &r.adat);
     r.i2sOk = dspi_fetch_input_lock(core, 0, &r.i2s);
+    if (source >= INPUT_SOURCE_BLUETOOTH) {
+        QByteArray buf(8192, '\0');
+        const uint32_t n = dspi_fetch_wireless_stats(core, uint8_t(source), buf.data(), uint32_t(buf.size()));
+        r.radioOk = n > 0;
+        if (n > 0) r.radio = QJsonDocument::fromJson(QByteArray(buf.constData(), int(n) - 1)).toVariant().toMap();
+    } else {
+        r.radioOk = true;
+    }
     return r;
 }
 
@@ -189,15 +198,24 @@ void StatsController::applySlow(const StatsSlowRead &r) {
     QVariantMap m;
     const StatsSnapshot &st = r.st;
     const bool haveStats = r.haveStats;
+    // A lost read keeps what was shown rather than blanking it until the next
+    const auto keep = [this, &m](std::initializer_list<const char *> keys) {
+        for (const char *k : keys) if (m_info.contains(k)) m[k] = m_info[k];
+    };
     if (haveStats && st.has_system) {
         m["clockMHz"] = st.clock_hz / 1e6;
         m["coreVolts"] = st.core_mv / 1000.0;
         m["sampleKHz"] = st.sample_rate / 1000.0;
         m["tempC"] = st.temperature_centi / 100.0;
+    } else {
+        keep({ "clockMHz", "coreVolts", "sampleKHz", "tempC" });
     }
-    m["usbRingOver"] = haveStats && st.has_usb ? QVariant(qulonglong(st.usb_ring_overruns)) : QVariant();
-    m["spdifOver"] = haveStats ? QVariant(0ull) : QVariant();     // no longer counted by the firmware
-    m["spdifUnder"] = haveStats && st.has_spdif_tx ? QVariant(qulonglong(st.spdif_underruns)) : QVariant();
+    if (haveStats && st.has_usb) m["usbRingOver"] = qulonglong(st.usb_ring_overruns);
+    else keep({ "usbRingOver" });
+    if (haveStats) m["spdifOver"] = 0ull;      // no longer counted by the firmware
+    else keep({ "spdifOver" });
+    if (haveStats && st.has_spdif_tx) m["spdifUnder"] = qulonglong(st.spdif_underruns);
+    else keep({ "spdifUnder" });
 
     // S/PDIF DMA starvation: the delta since the last poll, and when
     if (haveStats && st.has_spdif_tx) {
@@ -215,6 +233,9 @@ void StatsController::applySlow(const StatsSlowRead &r) {
         m["starvationTotal"] = qulonglong(total);
         m["starvationDelta"] = qulonglong(delta);
         m["starvationPer"] = per;
+    } else {
+        keep({ "starvationTotal", "starvationPer" });
+        if (m_info.contains("starvationDelta")) m["starvationDelta"] = 0ull;
     }
     m["lastEventMs"] = m_lastEvent;
 
@@ -283,6 +304,8 @@ void StatsController::applySlow(const StatsSlowRead &r) {
             }
         }
         m["spdifRx"] = s;
+    } else if (m_info.contains("spdifRx")) {
+        m["spdifRx"] = m_info["spdifRx"];     // one failed read keeps the section, as last read
     }
 
     // LG Sound Sync (shown once the device has answered)
@@ -290,6 +313,8 @@ void StatsController::applySlow(const StatsSlowRead &r) {
         m_lgSupported = true;
         m["lg"] = QVariantMap{ { "enabled", r.lg.enabled }, { "present", r.lg.present },
                                { "volume", int(r.lg.volume) }, { "muted", r.lg.muted } };
+    } else if (m_info.contains("lg")) {
+        m["lg"] = m_info["lg"];
     }
 
     // ADAT bulk output (RP2350)
@@ -297,6 +322,8 @@ void StatsController::applySlow(const StatsSlowRead &r) {
         m["adatOut"] = QVariantMap{ { "enabled", r.adat.enabled }, { "active", r.adat.active }, { "pin", int(r.adat.pin) },
                                     { "rateOk", r.adat.rate_ok }, { "resyncCount", int(r.adat.resync_count) },
                                     { "slipCount", int(r.adat.slip_count) } };
+    } else if (m_info.contains("adatOut")) {
+        m["adatOut"] = m_info["adatOut"];
     }
 
     // I2S input as clock slave
@@ -306,20 +333,38 @@ void StatsController::applySlow(const StatsSlowRead &r) {
             { "state", i2s.state }, { "detectedKHz", i2s.detected_rate / 1000.0 },
             { "measuredKHz", i2s.measured_hz / 1000.0 }, { "lockCount", i2s.lock_count }, { "lossCount", i2s.loss_count },
         };
+    } else if (!r.i2sOk) {
+        keep({ "i2sSlave" });
     }
 
+    // The radio input that is the source (macOS fetchWirelessStats)
+    const QVariantMap radio = r.radioOk ? r.radio : m_info.value("radio").toMap();
+    if (!radio.isEmpty()) m["radio"] = radio;
+
     if (m != m_info) { m_info = m; emit infoChanged(); }
+}
+
+void StatsController::clearVbanCounters() {
+    if (m_serial.isEmpty()) return;
+    FfiCore *core = m_core;
+    command([core]() { dspi_clear_vban_stats(core); }, [this]() { pollSlow(); });
+}
+
+// A reset on a worker; what follows it reads the fresh values
+void StatsController::command(std::function<void()> send, std::function<void()> then) {
+    const quint64 generation = m_generation;
+    QThreadPool::globalInstance()->start([this, send, then, generation]() {
+        send();
+        QMetaObject::invokeMethod(this, [this, then, generation]() {
+            if (generation == m_generation) then();
+        }, Qt::QueuedConnection);
+    });
 }
 
 void StatsController::pollFast() {
     if (m_bridge->deviceFlowRunning()) return;
     if (m_serial.isEmpty()) {
         if (!m_buffers.isEmpty()) { m_buffers.clear(); emit buffersChanged(); }
-        return;
-    }
-    if (!remote()) {
-        BufferStats b {};
-        if (dspi_fetch_buffer_stats(m_core, &b)) applyFast(b);
         return;
     }
     if (m_fastInFlight) return;
@@ -348,7 +393,8 @@ void StatsController::applyFast(const BufferStats &stats) {
     // firmware's ring can pass its scale; pin the trace to the graph top
     for (int i = 0; i < SeriesCount; i++) {
         std::rotate(m_history[i].begin(), m_history[i].begin() + 1, m_history[i].end());
-        m_history[i].back() = i < b.num_spdif ? float(qMin(100.0, dspi_buffer_precise_fill(&b.spdif[i]))) : Absent;
+        // A slot that is stopped leaves a gap: its fill reads 0, which would look like an underrun
+        m_history[i].back() = i < b.num_spdif && !m_bridge->outputSlotStopped(i) ? float(qMin(100.0, dspi_buffer_precise_fill(&b.spdif[i]))) : Absent;
     }
 
     QVariantMap m;
@@ -364,8 +410,9 @@ void StatsController::applyFast(const BufferStats &stats) {
 }
 
 void StatsController::resetWatermarks() {
-    if (!m_serial.isEmpty()) dspi_reset_buffer_stats(m_core);
-    pollFast();
+    if (m_serial.isEmpty()) return;
+    FfiCore *core = m_core;
+    command([core]() { dspi_reset_buffer_stats(core); }, [this]() { pollFast(); });
 }
 
 // ── BufferTraceItem ──

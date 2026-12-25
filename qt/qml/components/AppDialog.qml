@@ -331,7 +331,7 @@ Popup {
                                     id: box
                                     y: 5
                                     width: 16; height: 16; radius: 4
-                                    color: isMacOS ? (parent.ticked ? MacColors.checkboxOn : Qt.rgba(1, 1, 1, 0.21)) : parent.ticked ? "#0a7cff" : Qt.rgba(1, 1, 1, 0.06)
+                                    color: isMacOS ? (parent.ticked ? MacColors.checkboxOn : Qt.rgba(1, 1, 1, 0.21)) : parent.ticked ? "#0a7cff" : Qt.rgba(1, 1, 1, checkMouse.containsMouse ? 0.14 : 0.06)
                                     border.color: isMacOS ? (parent.ticked ? MacColors.checkboxOn : Qt.rgba(1, 1, 1, 0.21)) : parent.ticked ? "#0a7cff" : Qt.rgba(1, 1, 1, 0.25)
                                     Icon { anchors.centerIn: parent; visible: parent.parent.ticked; name: "check"; size: 13; color: isMacOS ? Qt.rgba(1, 1, 1, 0.85) : "white" }
                                 }
@@ -344,7 +344,7 @@ Popup {
                                     Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WordWrap; text: modelData.text; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
                                     Text { textFormat: Text.PlainText; visible: !!modelData.detail; width: parent.width; wrapMode: Text.WordWrap; text: modelData.detail || ""; font.pixelSize: 11; color: Qt.rgba(1, 1, 1, 0.5) }
                                 }
-                                MouseArea { anchors.fill: parent; enabled: parent.usable; cursorShape: Qt.PointingHandCursor; onClicked: dlg.toggleCheck(modelData.key) }
+                                MouseArea { id: checkMouse; anchors.fill: parent; enabled: parent.usable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dlg.toggleCheck(modelData.key) }
                             }
                         }
                     }

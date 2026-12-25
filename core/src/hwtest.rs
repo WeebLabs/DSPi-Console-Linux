@@ -2,7 +2,8 @@
 //! Console's live sweep tests). They change the board's settings and leave it
 //! with them; they never touch the preset slots other than the last one,
 //! except `hw_device_backup_restore_round_trip` (DSPI_HW_BACKUP=restore),
-//! which rewrites every slot from a backup it takes first.
+//! which rewrites every slot from a backup it takes first, and
+//! `hw_device_backup_after_erase` (DSPI_HW_BACKUP=erase), which empties it.
 //!
 //! ```text
 //! cargo test --release hwtest -- --ignored --test-threads=1 --nocapture
@@ -93,7 +94,7 @@ fn hw_probe() {
     }
 }
 
-/// The bulk image decodes to a sane V38 model.
+/// The bulk image decodes to a sane model.
 #[test]
 #[ignore]
 fn hw_bulk_read_sanity() {
@@ -122,7 +123,7 @@ fn hw_bulk_read_sanity() {
     eprintln!(
         "inputs {}, outputs {}, pins {:?}, R pins {:?}, types {:?}, input mask {}, S/PDIF rx count {}, decode {:?}",
         s.num_input_channels, s.num_output_channels, s.output_pins, s.output_pins_r, s.output_types,
-        s.input_enable_mask, s.spdif_rx_count, s.decode_config_p1
+        s.input_enable_mask, s.spdif_rx_count, s.decode_config
     );
 }
 
@@ -296,8 +297,9 @@ fn hw_bulk_set_round_trip() {
     assert!(close(got.filters[2][5].freq, 777.0, 0.5));
     assert!(close(got.spatial[0], 110.0, 0.01), "spatial width {}", got.spatial[0]);
     eprintln!("channel delay 0 after bulk: {}", got.channel_delays[0]);
-    // Every raw byte we did not model round-trips untouched
-    assert_eq!(&got.bulk_raw[OFF_UPMIX2..OFF_UPMIX2 + 116], &original.bulk_raw[OFF_UPMIX2..OFF_UPMIX2 + 116]);
+    // The sections it did not touch, and the device's, are as they were
+    assert_eq!(&got.bulk_raw[OFF_UPMIX..OFF_LINKS], &original.bulk_raw[OFF_UPMIX..OFF_LINKS]);
+    assert_eq!(&got.bulk_raw[OFF_PRESET_OPTIONS..], &original.bulk_raw[OFF_PRESET_OPTIONS..]);
     core.state = original;
     core.apply_all_params().expect("restore");
 }
@@ -317,25 +319,25 @@ fn hw_status_stats_siggen() {
     let b = core.fetch_buffer_stats().unwrap();
     eprintln!("buffers: {} slots, streaming {}", b.num_spdif, b.streaming);
     assert_eq!(b.num_spdif, core.state.num_pin_outputs);
-    core.reset_buffer_stats().unwrap();
+    core.dev().unwrap().reset_buffer_stats().unwrap();
     eprintln!("core 1 mode {}", core.fetch_core1_mode().unwrap());
 
-    let caps = core.fetch_siggen_caps().expect("siggen caps");
+    let caps = core.dev().unwrap().fetch_siggen_caps().expect("siggen caps");
     eprintln!("siggen: {} types", caps.type_count);
-    let mut cfg = core.fetch_siggen_config().unwrap();
+    let mut cfg = core.dev().unwrap().fetch_siggen_config().unwrap();
     cfg.signal_type = 0;
     cfg.channel_mask = 0b1;
     cfg.level_db = -60.0;
     cfg.duration_ms = 0;
-    core.set_siggen_config(&cfg).unwrap();
-    core.siggen_control(SIGGEN_CTL_START).unwrap();
+    core.dev().unwrap().set_siggen_config(&cfg).unwrap();
+    core.dev().unwrap().siggen_control(SIGGEN_CTL_START).unwrap();
     thread::sleep(Duration::from_millis(300));
-    let s = core.fetch_siggen_status().unwrap();
+    let s = core.dev().unwrap().fetch_siggen_status().unwrap();
     eprintln!("siggen status {s:?}");
     assert_ne!(s.state, 0, "generator should be running");
-    core.siggen_control(SIGGEN_CTL_STOP_NOW).unwrap();
+    core.dev().unwrap().siggen_control(SIGGEN_CTL_STOP_NOW).unwrap();
     thread::sleep(Duration::from_millis(200));
-    assert_eq!(core.fetch_siggen_status().unwrap().state, 0);
+    assert_eq!(core.dev().unwrap().fetch_siggen_status().unwrap().state, 0);
 }
 
 #[test]
@@ -343,13 +345,13 @@ fn hw_status_stats_siggen() {
 fn hw_rta() {
     let mut core = paged();
     // Something to analyse with no host streaming: pink noise on output 1
-    let mut cfg = core.fetch_siggen_config().unwrap();
+    let mut cfg = core.dev().unwrap().fetch_siggen_config().unwrap();
     cfg.signal_type = 1;
     cfg.channel_mask = 0b1;
     cfg.level_db = -50.0;
     cfg.duration_ms = 0;
-    core.set_siggen_config(&cfg).unwrap();
-    core.siggen_control(SIGGEN_CTL_START).unwrap();
+    core.dev().unwrap().set_siggen_config(&cfg).unwrap();
+    core.dev().unwrap().siggen_control(SIGGEN_CTL_START).unwrap();
 
     core.device_manager.start_rta();
     let hub = core.device_manager.rta_hub();
@@ -373,7 +375,7 @@ fn hw_rta() {
     let snap = hub.snapshot();
     eprintln!("bins {} (channel {}, {} Hz)", snap.bins_count, snap.bins_channel, snap.bins_sample_rate);
     hub.set_request(RtaRequest::default());
-    core.siggen_control(SIGGEN_CTL_STOP_NOW).unwrap();
+    core.dev().unwrap().siggen_control(SIGGEN_CTL_STOP_NOW).unwrap();
     thread::sleep(Duration::from_millis(300));
     assert!(snap.bins_count > 0, "no FFT bins");
 }
@@ -449,7 +451,7 @@ fn hw_enter_bootloader() {
 }
 
 /// Capture the board's bulk image as the fixture `bulk_image_tests` reads
-/// (src/testdata/v38_rp2350.bin). Some sections are filled first so the
+/// (src/testdata/v42_rp2350.bin). Some sections are filled first so the
 /// image is not all defaults: names, a band, crossovers, matrix gains and
 /// both upmix profiles. Only with DSPI_HW_CAPTURE=1, since it overwrites the fixture.
 #[test]
@@ -483,7 +485,7 @@ fn hw_capture_bulk_image() {
     thread::sleep(Duration::from_millis(200));
     let got = reread(&mut core);
     assert_eq!(got.bulk_raw.len(), BULK_PARAMS_SIZE);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/v38_rp2350.bin");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/v42_rp2350.bin");
     std::fs::write(path, &got.bulk_raw[..]).expect("write the fixture");
     eprintln!("wrote {} bytes to {path}", got.bulk_raw.len());
 }
@@ -495,6 +497,8 @@ fn hw_capture_bulk_image() {
 fn hw_import_preset() {
     use crate::presetfile::{parse, IMPORT_HARDWARE, IMPORT_VOLUMES};
     let mut core = paged();
+    // UART control's default pins are the file's I2S data pins on some boards
+    core.set_uart(UartConfig { enabled: false, ..core.state.uart }).unwrap();
     let doc = parse(include_str!("testdata/macos_1.1.7.dspipreset")).unwrap();
     let r = core.import_preset(&doc, IMPORT_HARDWARE | IMPORT_VOLUMES).expect("import 1.1.7 file");
     eprintln!("1.1.7 file: {:#?}", r.lines);
@@ -502,11 +506,12 @@ fn hw_import_preset() {
     eprintln!(
         "types {:?} pins {:?} R {:?} levels {:?} mask {} count {} source {} decode {:?} limiter {:?} groups {:?}",
         got.output_types, got.output_pins, got.output_pins_r, got.pwm_levels, got.input_enable_mask, got.spdif_rx_count,
-        got.input_source, got.decode_config_p1, got.limiter_enabled, got.limiter_link_group
+        got.input_source, got.decode_config, got.limiter_enabled, got.limiter_link_group
     );
+    assert!(!r.lines.iter().any(|l| l.contains("GPIO 6 is held by Output 1")), "an output does not stand in its own way");
     assert_eq!(got.spdif_rx_count, 2);
     assert_ne!(got.input_enable_mask & INPUT_ENABLE_I2S, 0, "I2S block on");
-    assert_eq!(got.decode_config_p1, [1, 3, 1]);
+    assert_eq!(got.decode_config, [0, 2, 0]);
     assert_eq!(got.input_source, INPUT_SOURCE_USB, "Bluetooth is skipped, the source stays");
     let p = crate::upmix::profiles(&got);
     assert_eq!((p[1].src_a, p[1].src_b, p[1].active_counts), (2, 3, 0x02));
@@ -522,7 +527,8 @@ fn hw_import_preset() {
     assert_eq!(got.input_source, INPUT_SOURCE_I2S);
     assert_eq!(got.output_types, [0, 0, 0, 0]);
     // Back to a plain board
-    core.factory_reset().expect("factory reset");
+    assert_eq!(core.reset_sound().expect("sound reset"), FLASH_OK);
+    core.set_input_source_and_wait(INPUT_SOURCE_USB).unwrap();
 }
 
 /// Poll the latency status until the device has applied a change (macOS
@@ -577,7 +583,9 @@ fn hw_output_latency() {
     assert_eq!(core.state.latency.requested_id, other, "a refused id must not be stored");
 
     // Below 3 ms with a PWM slot: VC_ERR_STATE
-    let slot = core.state.num_pin_outputs - 1;
+    let all = core.state.num_pin_outputs;
+    let slots0 = run_slots(&mut core, all);
+    let slot = all - 1;
     let kind = core.state.output_types[slot as usize];
     let pin_l = core.state.output_pins[slot as usize];
     let pin_r = core.state.output_pins_r[slot as usize];
@@ -619,6 +627,7 @@ fn hw_output_latency() {
         let _ = core.set_output_pin_r(slot, pin_r);
     }
 
+    run_slots(&mut core, slots0);
     core.set_output_latency(original).expect("restore latency");
     wait_latency(&mut core);
     assert_eq!(core.state.latency.requested_id, original);
@@ -773,8 +782,8 @@ fn hw_pin_map_read() {
     }
     assert_eq!(st.claim_count as usize, snap.claims.len());
     assert!(!snap.claims.is_empty());
-    // Every pin output slot holds its pin (fn OUTPUT or PWM, active)
-    for slot in 0..core.state.num_pin_outputs {
+    // Every output slot in use holds its pin (fn OUTPUT or PWM, active)
+    for slot in 0..core.state.output_slot_count {
         let pin = core.state.output_pins[slot as usize];
         assert!(
             snap.claims.iter().any(|c| c.gpio == pin && c.index == slot && c.active
@@ -993,7 +1002,9 @@ fn hw_input_blocks() {
 fn hw_pwm_slot() {
     let mut core = pin_core();
     let types: Vec<u8> = core.state.output_types[..core.state.num_pin_outputs as usize].to_vec();
-    let slot = core.state.num_pin_outputs - 1;
+    let all = core.state.num_pin_outputs;
+    let slots0 = run_slots(&mut core, all);
+    let slot = all - 1;
     let s = slot as usize;
     let level0 = core.state.pwm_levels[s];
     // PWM needs 3 ms or more
@@ -1041,6 +1052,7 @@ fn hw_pwm_slot() {
     // Back
     core.set_pwm_level(slot, level0).unwrap();
     restore_outputs(&mut core, &types);
+    run_slots(&mut core, slots0);
     if core.state.latency.requested_id != latency0 {
         core.set_output_latency(latency0).unwrap();
         wait_latency(&mut core);
@@ -1300,10 +1312,10 @@ fn hw_decode_config() {
         core.set_decode_config(en, drc, dn).unwrap();
         let n = pump(&core, &mut img, "decode config");
         let mut seen = core.state.clone();
-        seen.decode_config_p1 = [0; 3];
+        seen.decode_config = [0; 3];
         decode_bulk(&img, &mut seen).unwrap();
         assert_eq!(seen.decode_config(), (en, drc, dn), "notifications ({n} patches)");
-        core.state.decode_config_p1 = [0; 3];
+        core.state.decode_config = [0; 3];
         core.fetch_decode_config().unwrap();
         assert_eq!(core.state.decode_config(), (en, drc, dn), "INPUT.DECODE_CONFIG");
         assert_eq!(reread(&mut core).decode_config(), (en, drc, dn), "bulk image");
@@ -1332,15 +1344,14 @@ fn hw_bulk_round_trip_new_sections() {
     crate::upmix::set_profiles(&mut core.state, &p);
     core.state.spatial_mode = 1;
     core.state.spatial[3] = 17.0;
-    let (en, _, _) = core.state.decode_config();
-    core.state.decode_config_p1 = [(!en) as u8 + 1, 3, 1];
+    core.state.tone_bass_db = -3.5;
+    core.state.links[2] = ChannelLink { channels: 0b1100, settings: LINK_S_GAIN, keep: LINK_S_GAIN, ..Default::default() };
+    let sound = OFF_BYPASS..OFF_PRESET_OPTIONS;
     let sent = encode_bulk(&core.state);
     core.apply_all_params().expect("apply_all_params");
     let got = reread(&mut core);
-    let r = OFF_UPMIX..OFF_UPMIX + 44;
-    assert_eq!(&got.bulk_raw[r.clone()], &sent[r], "upmix section");
-    let r = OFF_UPMIX2..BULK_PARAMS_SIZE;
-    assert_eq!(&got.bulk_raw[r.clone()], &sent[r], "upmix v2, spatial and decode sections");
+    let diff: Vec<usize> = sound.filter(|&i| got.bulk_raw[i] != sent[i]).collect();
+    assert!(diff.is_empty(), "the sound sections differ at {diff:?}");
     // Back, and the image is the one we started from
     core.state = original.clone();
     core.apply_all_params().expect("restore");
@@ -1350,13 +1361,12 @@ fn hw_bulk_round_trip_new_sections() {
     assert!(diff.is_empty(), "bulk image not byte-identical at {diff:?}");
 }
 
-// ── Control Surfaces, caps v21–v24 ────────────────────────────────────────
+// ── Control Surfaces, caps v30 ────────────────────────────────────────
 // Each test works in a spare binding slot or page slot and puts it back as
-// it found it, so the configuration reads clean afterwards if it was clean
-// before. Only `hw_cs_save_revert` saves, and only an unchanged
-// configuration.
+// it found it; the device stores each change by itself.
 
 use crate::cs::catalog::{self, noun};
+use crate::cs::DisplayPage;
 
 /// A paged board with Control Surfaces read.
 fn cs_core() -> DspiCore {
@@ -1387,18 +1397,18 @@ fn cs_free_button_pin(core: &mut DspiCore, slot: usize) -> u8 {
 
 /// The first unused display page.
 fn cs_free_page(core: &DspiCore) -> usize {
-    (0..core.cs.display_limits.0.max(1) as usize).find(|&i| core.cs.pages[i][3] & 1 == 0).expect("no free page slot")
+    (0..core.cs.display_limits.0.max(1) as usize).find(|&i| core.cs.pages[i].flags & 1 == 0).expect("no free page slot")
 }
 
-/// CS.CAPS at v24 with the full noun table, and the catalogue agrees with
+/// CS.CAPS at v30 with the full noun table, and the catalogue agrees with
 /// the device's descriptors (every noun named, the caps-gated rules sane).
 #[test]
 #[ignore]
-fn hw_cs_caps_v24() {
+fn hw_cs_caps() {
     let core = cs_core();
     let c = &core.cs;
     eprintln!("caps v{}, {} nouns, {} types, {} bindings", c.caps_version, c.nouns.len(), c.types.len(), c.max_bindings);
-    assert!(c.caps_version >= 24, "caps v{} (firmware 1.1.7-beta3 reports 24)", c.caps_version);
+    assert!(c.caps_version >= 30, "caps v{} (firmware 1.1.7-beta4 reports 30)", c.caps_version);
     assert!(c.nouns.len() >= noun::COUNT, "{} nouns", c.nouns.len());
     let names = catalog::catalog_json()["names"].as_array().unwrap().len();
     assert!(names >= c.nouns.len().min(noun::COUNT));
@@ -1409,7 +1419,7 @@ fn hw_cs_caps_v24() {
     let radio = d(noun::BT_TITLE).dflags & catalog::NDF_DISPLAY != 0;
     eprintln!("Bluetooth nouns {}", if radio { "offered (radio build)" } else { "absent (no radio)" });
     for n in catalog::BLUETOOTH {
-        let nd = d(n);
+        let nd = d(*n);
         assert_eq!(nd.is_displayable() || nd.is_bindable(), radio, "noun {n} disagrees with the radio build");
     }
     assert_eq!(catalog::scroll_supported(c.caps_version, &c.nouns), radio);
@@ -1440,6 +1450,69 @@ fn hw_cs_new_noun_bindings() {
     let st = cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": { "type": 0 } }));
     assert_eq!(st, 0, "clearing slot {slot}");
     assert_eq!(core.cs.bindings[slot].kind, 0);
+}
+
+/// An automation, stored and started by the device itself: muting starts it,
+/// it turns Loudness on, and the counts say so. Paused, it stays still; an
+/// edit it refuses leaves the old one running. Everything is put back.
+#[test]
+#[ignore]
+fn hw_automation_runs_by_itself() {
+    let mut core = cs_core();
+    core.refresh_params().unwrap();
+    let (muted, loud) = (core.state.user_mute, core.state.loudness_enabled);
+    let was_armed = core.cs_snapshot()["runs"]["armed"].as_bool().unwrap();
+    let empty = |s: &serde_json::Value, i: usize| s["macros"][i]["steps"].as_array().unwrap().is_empty()
+        && s["macros"][i]["name"] == "" && s["triggers"][i]["flags"] == 0;
+    let snap = core.cs_snapshot();
+    let slot = (0..8).find(|&i| empty(&snap, i)).expect("no free automation");
+    core.set_user_mute(false).unwrap();
+    core.set_loudness(false).unwrap();
+    // The board may have them paused (an undo leaves them so)
+    core.cs_apply(&serde_json::json!({ "op": "autoArm", "mode": 2 })).unwrap();
+    let write = |core: &mut DspiCore, noun: u8| cs_ok(core, serde_json::json!({ "op": "automation", "index": slot,
+        "macro": { "name": "hw test", "steps": [{ "noun": noun, "action": 5, "value": 1 }] },
+        "trigger": { "flags": 1, "holdOff": 0, "release": 10, "conditions": [],
+                     "events": [{ "noun": 2, "op": 1, "flags": 0, "index": 0, "targets": 0, "value": 1 }] } }));
+    let runs = |core: &mut DspiCore| {
+        cs_ok(core, serde_json::json!({ "op": "autoStatus" }));
+        core.cs_snapshot()["runs"]["runs"][slot].as_u64().unwrap()
+    };
+    let mute_twice = |core: &mut DspiCore| {
+        core.set_user_mute(true).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        core.set_user_mute(false).unwrap();
+        thread::sleep(Duration::from_millis(400));
+    };
+    assert_eq!(write(&mut core, 3), 0);
+    let s = core.cs_snapshot();
+    assert_eq!((s["macros"][slot]["name"].clone(), s["triggers"][slot]["events"][0]["noun"].clone()), ("hw test".into(), 2.into()));
+    let before = runs(&mut core);
+    mute_twice(&mut core);
+    assert_eq!(runs(&mut core), before + 1, "one mute starts it once");
+    core.refresh_params().unwrap();
+    assert!(core.state.loudness_enabled, "it turned Loudness on");
+
+    // An automation may not run another: refused, and the old one goes on
+    assert_ne!(write(&mut core, 52), 0);
+    core.cs_fetch_all().unwrap();
+    let s = core.cs_snapshot();
+    assert_eq!((s["macros"][slot]["steps"][0]["noun"].clone(), s["triggers"][slot]["flags"].clone()), (3.into(), 1.into()));
+    let before = runs(&mut core);
+    mute_twice(&mut core);
+    assert_eq!(runs(&mut core), before + 1);
+
+    core.cs_apply(&serde_json::json!({ "op": "autoArm", "mode": 0 })).unwrap();
+    assert_eq!(core.cs_snapshot()["runs"]["armed"], false);
+    mute_twice(&mut core);
+    assert_eq!(runs(&mut core), before + 1, "paused");
+
+    core.cs_apply(&serde_json::json!({ "op": "autoArm", "mode": if was_armed { 2 } else { 0 } })).unwrap();
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "automation", "index": slot, "macro": {}, "trigger": {} })), 0);
+    core.cs_fetch_all().unwrap();
+    assert!(empty(&core.cs_snapshot(), slot));
+    core.set_loudness(loud).unwrap();
+    core.set_user_mute(muted).unwrap();
 }
 
 /// DISPLAY_CONFIG byte 10: each Text Scroll Speed choice is taken and read
@@ -1474,52 +1547,65 @@ fn hw_cs_display_scroll_step() {
 fn hw_cs_display_pages() {
     let mut core = cs_core();
     let i = cs_free_page(&core);
-    let mut cases = vec![[noun::FILTER_GAIN, 0, 2, 1 | 8]];
+    let page = |noun: u8, targets: u16, index: u8, flags: u8, label: &str| DisplayPage { noun, index, targets, flags, label: label.into() };
+    let mut cases = vec![page(noun::FILTER_GAIN, 0b1, 2, 1 | 8, ""), page(noun::OUTPUT_GAIN, 0b110, 0, 1, "Tweeters")];
     if core.cs.nouns[noun::BT_NOW_PLAYING as usize].is_displayable() {
-        cases.push([noun::BT_NOW_PLAYING, 0, 0, 1 | 8]); // the bar plots the track progress
-        cases.push([noun::BT_TITLE, 0, 0, 1]);
+        cases.push(page(noun::BT_NOW_PLAYING, 0, 0, 1 | 8, "")); // the bar plots the track progress
+        cases.push(page(noun::BT_TITLE, 0, 0, 1, "Title"));
     }
     for p in cases {
-        let st = cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
-            "page": { "noun": p[0], "target": p[1], "index": p[2], "flags": p[3] } }));
+        let st = cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i, "page": p.json() }));
         eprintln!("page {i} = {p:?}: status {st:#x}, read back {:?}", core.cs.pages[i]);
         assert_eq!(st, 0, "page {p:?} refused");
         assert_eq!(core.cs.pages[i], p);
     }
     // v24: a trigger-only noun is not a page
     let st = cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
-        "page": { "noun": noun::PRESET_SAVE, "target": 0, "index": 0, "flags": 1 } }));
+        "page": { "noun": noun::PRESET_SAVE, "targets": 0, "index": 0, "flags": 1 } }));
     assert_ne!(st, 0, "Save Preset accepted as a page");
     assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
-        "page": { "noun": 0, "target": 0, "index": 0, "flags": 0 } })), 0);
-    assert_eq!(core.cs.pages[i], [0, 0, 0, 0]);
+        "page": { "noun": 0, "targets": 0, "index": 0, "flags": 0 } })), 0);
+    assert_eq!(core.cs.pages[i].flags & 1, 0);
 }
 
-/// Revert drops an applied edit; Save of the unchanged configuration
-/// succeeds and leaves it clean. Skipped when the board holds unsaved CS
-/// edits (a revert would lose them).
+/// The device stores a Control Surfaces change by itself, and a hold that is
+/// discarded takes one back (what a failed restore relies on).
 #[test]
 #[ignore]
-fn hw_cs_save_revert() {
+fn hw_cs_changes_follow_the_hold() {
     let mut core = cs_core();
-    if core.cs.unsaved() {
-        eprintln!("the board has unsaved Control Surfaces edits: skipped");
-        return;
-    }
     let i = cs_free_page(&core);
-    let before = core.cs.pages[i];
-    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i,
-        "page": { "noun": noun::OUTPUT_LATENCY, "target": 0, "index": 0, "flags": 1 } })), 0);
-    assert!(core.cs.unsaved(), "an applied page should read unsaved");
-    let st = cs_ok(&mut core, serde_json::json!({ "op": "revert" }));
-    eprintln!("revert: status {st:#x}, page {i} {:?}", core.cs.pages[i]);
-    assert_eq!(st, 0);
-    assert_eq!(core.cs.pages[i], before);
-    assert!(!core.cs.unsaved());
-    let st = cs_ok(&mut core, serde_json::json!({ "op": "save" }));
-    eprintln!("save: status {st:#x}");
-    assert_eq!(st, 0);
-    assert!(!core.cs.unsaved());
+    let before = core.cs.pages[i].clone();
+    let dev = core.device_manager.device().unwrap();
+    core.save_now().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let hold = crate::saving::SaveHold::begin(&dev).expect("hold");
+    let page = DisplayPage { noun: noun::OUTPUT_LATENCY, index: 0, targets: 0, flags: 1, label: "Held".into() };
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "displayPage", "index": i, "page": page.json() })), 0);
+    assert_eq!(core.cs.pages[i], page);
+    assert!(hold.discard(), "the device did not put its settings back");
+    core.cs_fetch_all().unwrap();
+    assert_eq!(core.cs.pages[i].flags & 1, before.flags & 1, "the page went back");
+}
+
+/// A button on two channels, a macro step and a remote button keep their
+/// channel masks.
+#[test]
+#[ignore]
+fn hw_cs_channel_masks() {
+    let mut core = cs_core();
+    let slot = cs_free_slot(&core);
+    let pin = cs_free_button_pin(&mut core, slot);
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": {
+        "type": 1, "noun": noun::OUTPUT_MUTE, "action": 4, "gpio0": pin, "targets": 0b1010 } }));
+    let b = core.cs.bindings[slot];
+    eprintln!("status {st:#x}, {b:?}");
+    assert_eq!((st, b.targets, b.flags), (0, 0b1010, 0));
+    // A channel the board lacks is refused, and nothing changes
+    let st = cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": {
+        "type": 1, "noun": noun::OUTPUT_MUTE, "action": 4, "gpio0": pin, "targets": 0x8000 } }));
+    assert_eq!(st, 0x17);
+    assert_eq!(cs_ok(&mut core, serde_json::json!({ "op": "binding", "index": slot, "binding": { "type": 0 } })), 0);
 }
 
 // ── Radio (Wi-Fi / Bluetooth) ──
@@ -1535,9 +1621,10 @@ fn hw_radio_presence() {
     let raw = dev.get(&vc::RADIO::PRESENCE, 0);
     let present = crate::wifi::radio::radio_present(&dev);
     eprintln!("RADIO.PRESENCE implements {implements:?}, reply {raw:?}, radio present {present}");
-    eprintln!("RADIO.BT_CONFIG implements {:?}", dev.implements(&vc::RADIO::BT_CONFIG));
+    eprintln!("RADIO.WL_SOURCES implements {:?}: {:?}", dev.implements(&vc::RADIO::WL_SOURCES), core.state.wireless_sources);
     eprintln!("state: radio {} bluetooth supported {} enabled {}", core.state.radio_present, core.state.bluetooth_supported, core.state.bluetooth_enabled);
     assert_eq!(core.state.radio_present, present);
+    assert_eq!(core.state.wireless_sources_supported, present);
     if !present {
         assert!(!core.state.bluetooth_supported, "no radio: no Bluetooth input");
         assert!(!core.input_source_selectable(INPUT_SOURCE_BLUETOOTH));
@@ -1572,7 +1659,7 @@ fn hw_capture_get_replies() {
             AddrKind::Index => (0..16).collect(),
             AddrKind::Preset => (0..10).collect(),
             AddrKind::Page => vc::PAGES.iter().map(|p| p.number as u16).collect(),
-            AddrKind::CsSlot | AddrKind::CsPage | AddrKind::CsGroup | AddrKind::CsMacro | AddrKind::CsNoun => (0..4).collect(),
+            AddrKind::CsSlot | AddrKind::CsPage | AddrKind::CsMacro | AddrKind::CsNoun => (0..4).collect(),
             AddrKind::Offset => (0..15).collect(),
             _ => continue,
         };
@@ -1591,13 +1678,13 @@ fn hw_capture_get_replies() {
 
 /// A backup of the board, as the File menu's Export > Device Backup makes
 /// it: every stored preset is loaded in turn, then the board is put back on
-/// the preset it was on, with any unsaved changes. Written to
+/// the preset it was on. Written to
 /// `target/hw-device-backup.dspibackup`. Only with DSPI_HW_BACKUP=1 (or
 /// `restore`): the sound changes while it runs.
 #[test]
 #[ignore]
 fn hw_device_backup() {
-    use crate::backup::{capture, document, Cancel, CaptureInput, Progress};
+    use crate::backup::{capture, document, Cancel, Progress};
     if !matches!(std::env::var("DSPI_HW_BACKUP").as_deref(), Ok("1") | Ok("restore")) {
         eprintln!("skipped: set DSPI_HW_BACKUP=1");
         return;
@@ -1608,21 +1695,19 @@ fn hw_device_backup() {
     let before = core.state.clone();
     let c = std::sync::Mutex::new(core);
     let started = Instant::now();
-    let doc = capture(&c, &CaptureInput { app_version: "hwtest".into(), links: 0 }, &Cancel::default(), &Progress::default())
-        .unwrap_or_else(|e| panic!("backup failed: {}", e.message));
+    let doc = capture(&c, "hwtest", &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("backup failed: {}", e.message)).document;
     eprintln!("backup took {:.1} s", started.elapsed().as_secs_f64());
     let text = document::serialize(&doc);
     std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/hw-device-backup.dspibackup"), &text).unwrap();
     eprintln!(
-        "{} presets, live section {}, warnings {:?}, CS {}, interfaces {}, wireless {}",
-        doc.presets.as_ref().map_or(0, Vec::len),
-        doc.live.is_some(),
-        doc.meta.warnings,
+        "{} presets, CS {}, interfaces {}, wireless {}",
+        doc.presets.len(),
         doc.control_surfaces.is_some(),
         doc.control_interfaces.is_some(),
         doc.wireless.is_some()
     );
-    assert_eq!(document::deserialize(&text).unwrap(), doc);
+    assert_eq!(document::serialize(&document::deserialize(&text).unwrap()), text);
     // Back on the same preset, with the same live state.
     let mut core = c.into_inner().unwrap();
     let after = reread(&mut core);
@@ -1642,20 +1727,17 @@ fn hw_device_backup() {
 #[ignore]
 fn hw_device_backup_restore_round_trip() {
     use crate::backup::tests_engine::{differences, without_times};
-    use crate::backup::{capture, document, restore, Cancel, CaptureInput, Progress, RestoreOptions};
+    use crate::backup::{capture, document, restore, Cancel, Progress, RestoreOptions};
     if std::env::var("DSPI_HW_BACKUP").as_deref() != Ok("restore") {
         eprintln!("skipped: set DSPI_HW_BACKUP=restore (rewrites every stored preset from a fresh backup)");
         return;
     }
-    // As the app has it after a connect: the live state is the active
-    // preset's until something changes (else the first backup keeps a live
-    // section and the second, after the restore set a baseline, does not)
     let mut core = paged();
     core.capture_baseline();
     let c = std::sync::Mutex::new(core);
-    let input = CaptureInput { app_version: "hwtest".into(), links: 0 };
-    let first = capture(&c, &input, &Cancel::default(), &Progress::default())
-        .unwrap_or_else(|e| panic!("backup failed: {}", e.message));
+    let backup = |what: &str| capture(&c, "hwtest", &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("{what} failed: {}", e.message)).document;
+    let first = backup("backup");
     std::fs::write(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../target/hw-device-backup-before-restore.dspibackup"),
         document::serialize(&first),
@@ -1665,16 +1747,568 @@ fn hw_device_backup_restore_round_trip() {
     let started = Instant::now();
     let report = restore(&c, &first, RestoreOptions::default(), &Cancel::default(), &Progress::default());
     eprintln!("restore took {:.1} s: {:#}", started.elapsed().as_secs_f64(), report.to_json());
-    assert!(report.completed, "{:?}", report.abort_reason);
-    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    assert!(report.completed(), "{:?}", report.aborted);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    {
+        let mut g = c.lock().unwrap();
+        g.poll_save_state();
+        assert!(!g.sound_changed(), "the restore left the active preset changed: {:?}", g.preset_changes());
+    }
 
-    let second = capture(&c, &input, &Cancel::default(), &Progress::default())
-        .unwrap_or_else(|e| panic!("second backup failed: {}", e.message));
+    let second = backup("second backup");
     let mut out = Vec::new();
     differences(&without_times(&first), &without_times(&second), "", &mut out);
-    // Control Surfaces changes the board had not saved are saved by the
-    // restore (its notes say so), so the second backup finds none
-    let saved_cs = report.notes().iter().any(|n| n.contains("unsaved Control Surfaces changes"));
-    out.retain(|d| !(saved_cs && d.starts_with(".controlSurfaces.hadUnsavedChanges: true / false")));
     assert!(out.is_empty(), "the backups differ:\n{}", out.join("\n"));
+}
+
+/// Everything a backup holds, set to something the factory does not have.
+/// Returns the preset it ends on, whose wiring is its own.
+fn configure_for_backup(core: &mut DspiCore) -> u8 {
+    use crate::saving::SAVE_POLICY_AT_SILENCE;
+    let ok = |status: u8, what: &str| assert_eq!(status, 0, "{what}");
+    pin_refresh(core, true);
+    let claimed: Vec<u8> = core.pin_map().claims.iter().map(|c| c.gpio).collect();
+    let mut free: Vec<u8> = (2..23u8).chain(26..29).filter(|p| !claimed.contains(p)).collect();
+    eprintln!("free pins {free:?}");
+    let mut pin = || free.pop().expect("a free pin");
+
+    core.set_device_name("Backup Test").unwrap();
+    core.set_source_name(INPUT_SOURCE_USB, "Mac \u{e9}").unwrap();
+    core.set_source_name(INPUT_SOURCE_SPDIF, "TV").unwrap();
+    core.set_save_policy(SAVE_POLICY_AT_SILENCE, 7).unwrap();
+    core.set_startup_volume(1, -33.0).unwrap();
+    core.set_lg_sound_sync(true).unwrap();
+    core.fetch_output_latency().unwrap();
+    let (now, options) = (core.state.latency.requested_id, core.state.latency_options);
+    let other = options.iter().find(|o| o.id > now && o.flags & LATENCY_FLAG_STREAM_ONLY == 0).expect("another latency option").id;
+    core.set_output_latency(other).unwrap();
+    core.set_dac_mute(true, false, pin(), 25, 15).unwrap();
+
+    // The device's wiring
+    assert!(core.state.num_output_channels >= 6, "an RP2350");
+    ok(core.set_output_slot_count(3).unwrap(), "output count");
+    assert!(core.await_output_block());
+    ok(core.set_spdif_rx_count(2).unwrap(), "S/PDIF inputs");
+    for (param, value) in [(LIMITER_PARAM_THRESHOLD_DB, -4.5), (LIMITER_PARAM_ENABLED, 1.0)] {
+        core.set_limiter_param(2, param, value).unwrap();
+    }
+    let _ = core.set_uart(UartConfig { enabled: true, tx_pin: 0, rx_pin: 1, notify: true, baud: 57600 });
+    thread::sleep(Duration::from_millis(300));
+    core.fetch_ctrl_ifaces().unwrap();
+    eprintln!("UART {:?}", core.state.uart);
+
+    // The controls
+    core.cs_fetch_all().unwrap();
+    let b = |core: &mut DspiCore, i: usize, v: serde_json::Value| cs_ok(core, serde_json::json!({ "op": "binding", "index": i, "binding": v }));
+    let (button, led) = (pin(), pin());
+    ok(b(core, 0, serde_json::json!({ "type": 1, "noun": noun::OUTPUT_MUTE, "action": 4, "gpio0": button, "targets": 0b1010 })), "button");
+    ok(cs_ok(core, serde_json::json!({ "op": "name", "index": 0, "name": "Mute Subs" })), "its name");
+    ok(b(core, 1, serde_json::json!({ "type": 9, "gpio0": led, "index": 0, "onDelay": 5 })), "aux output");
+    ok(cs_ok(core, serde_json::json!({ "op": "automation", "index": 2,
+        "macro": { "name": "Night", "steps": [{ "noun": noun::OUTPUT_GAIN, "action": 5, "targets": 3, "value": -1536, "preDelay": 50 },
+                                              { "noun": 3, "action": 5, "value": 1 }] },
+        "trigger": { "flags": 1, "holdOff": 20, "release": 30, "events": [{ "noun": 2, "op": 1, "flags": 0, "index": 0, "targets": 0, "value": 1 }],
+                     "conditions": [{ "noun": noun::LEVEL, "op": 4, "flags": 0, "index": 0, "targets": 0x0300, "value": -10240 }] } })), "automation");
+    ok(cs_ok(core, serde_json::json!({ "op": "displayPage", "index": 1,
+        "page": DisplayPage { noun: noun::OUTPUT_GAIN, index: 0, targets: 0b110, flags: 1, label: "Tweeters".into() }.json() })), "page");
+    core.cs_apply(&serde_json::json!({ "op": "autoArm", "mode": 0 })).unwrap();
+
+    // Presets: the usual recall with links and tone, one with its own wiring
+    // and volume, and one without a name on another input
+    let usual = PRESET_RECALL_INPUT | PRESET_RECALL_USER_VOLUME;
+    core.set_preset_recall(usual).unwrap();
+    core.set_master_volume(-12.0).unwrap();
+    core.set_user_volume(-8.0).unwrap();
+    core.set_tone_enabled(true).unwrap();
+    core.set_tone_mode(TONE_MODE_QUAD33).unwrap();
+    core.set_tone_knob(TONE_KNOB_BASS, 4.5).unwrap();
+    core.set_loudness_treble(true).unwrap();
+    let ins = core.state.num_input_channels;
+    core.set_filter(ins, 1, FilterParams { filter_type: FILTER_PEAKING, freq: 120.0, q: 2.0, gain: -5.5, ..Default::default() }).unwrap();
+    core.set_output_gain(1, -3.5).unwrap();
+    core.set_output_delay(2, 1.25).unwrap();
+    let mut table = core.state.links;
+    table[0] = ChannelLink { channels: 0b11 << ins, settings: LINK_S_GAIN, keep: LINK_S_GAIN, ..Default::default() };
+    table[0].set_name("Fronts");
+    core.set_channel_links(&table, None).unwrap();
+    core.set_preset_name(0, "Music").unwrap();
+    ok(core.save_preset(0).unwrap(), "preset 1");
+
+    core.set_tone_enabled(false).unwrap();
+    ok(core.set_input_source_and_wait(INPUT_SOURCE_SPDIF).unwrap(), "S/PDIF input");
+    thread::sleep(Duration::from_millis(1500));
+    core.set_matrix_route(1, 3, true, -2.0, true).unwrap();
+    ok(core.save_preset(5).unwrap(), "preset 6");
+    ok(core.set_input_source_and_wait(INPUT_SOURCE_USB).unwrap(), "USB input");
+    thread::sleep(Duration::from_millis(1500));
+
+    core.set_preset_recall(usual | PRESET_RECALL_WIRING | PRESET_RECALL_MASTER_VOLUME).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    ok(core.set_output_slot_count(2).unwrap(), "its own output count");
+    assert!(core.await_output_block());
+    core.set_limiter_param(0, LIMITER_PARAM_THRESHOLD_DB, -9.0).unwrap();
+    core.set_master_volume(-25.0).unwrap();
+    core.set_preset_name(3, "Own Wiring").unwrap();
+    ok(core.save_preset(3).unwrap(), "preset 4");
+    core.set_preset_startup(0, 3).unwrap();
+    settle(core);
+    core.save_now().unwrap();
+    thread::sleep(Duration::from_millis(1000));
+    core.fetch_all().unwrap();
+    3
+}
+
+/// Configure the board, back it up, erase it, restore the file and compare.
+/// Empties the board first and leaves the test's settings on it; the wireless
+/// inputs are put back, also when a step fails. Only with DSPI_HW_BACKUP=erase.
+#[test]
+#[ignore]
+fn hw_device_backup_after_erase() {
+    use crate::backup::tests_engine::{differences, without_times};
+    use crate::backup::{capture, document, restore, Cancel, Progress, RestoreOptions};
+    use crate::saving::{ERASE_PRESETS, ERASE_SETTINGS};
+    if std::env::var("DSPI_HW_BACKUP").as_deref() != Ok("erase") {
+        eprintln!("skipped: set DSPI_HW_BACKUP=erase (empties the board, twice)");
+        return;
+    }
+    let erased = |mut core: DspiCore| {
+        core.erase_device(ERASE_PRESETS | ERASE_SETTINGS).expect("STORE.ERASE");
+        drop(core);
+        thread::sleep(Duration::from_secs(4));
+        paged()
+    };
+    let radio = |core: &DspiCore| core.dev().unwrap().get(&vc::RADIO::WL_SOURCES, 0).ok()
+        .and_then(|b| crate::wifi::sources::Sources::decode(&b)).unwrap_or_default();
+    let vban = |core: &DspiCore| core.dev().unwrap().get(&vc::RADIO::VBAN_NAME, 0).ok()
+        .and_then(|b| crate::wifi::sources::VbanName::decode(&b));
+    let set_vban = |core: &DspiCore, name: &str| {
+        core.dev().unwrap().set(&vc::RADIO::VBAN_NAME, 0, &crate::wifi::sources::VbanName::payload(name), true)
+    };
+    let backup = |c: &std::sync::Mutex<DspiCore>, what: &str| capture(c, "hwtest", &Cancel::default(), &Progress::default())
+        .unwrap_or_else(|e| panic!("{what} failed: {}", e.message)).document;
+
+    let core = erased(paged());
+    let (rows, stream) = (radio(&core), vban(&core));
+    drop(core);
+    let other_name = if stream.as_ref().is_some_and(|v| v.in_effect == "HwTest") { "HwTest 2" } else { "HwTest" };
+    // Each row's auto switch the other way round, then back before the restore
+    let flip = |core: &mut DspiCore, flipped: bool| {
+        for r in rows.rows.iter().filter(|r| r.is_built() && r.has_auto_switch()) {
+            let bits = if flipped { r.in_effect ^ WIRELESS_AUTO_SWITCH } else { r.in_effect };
+            core.set_wireless_source(r.index, bits).unwrap_or_else(|e| panic!("wireless row {}: {e:?}", r.index));
+        }
+        if let Some(v) = &stream {
+            assert_eq!(set_vban(core, if flipped { other_name } else { &v.in_effect }), VcStatus::Ok);
+        }
+    };
+    let run = || {
+        let mut core = paged();
+        flip(&mut core, true);
+        let active = configure_for_backup(&mut core);
+        let c = std::sync::Mutex::new(core);
+        let started = Instant::now();
+        let first = backup(&c, "backup");
+        eprintln!("backup took {:.1} s", started.elapsed().as_secs_f64());
+        let text = document::serialize(&first);
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/hw-configured.dspibackup"), &text).unwrap();
+        assert_eq!(first.presets.iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 3, 5]);
+        assert!(first.control_surfaces.is_some() && first.control_interfaces.is_some());
+
+        let mut core = erased(c.into_inner().unwrap());
+        flip(&mut core, false);
+        core.set_preset_name(8, "Stray").unwrap();
+        assert_eq!(core.save_preset(8).unwrap(), PRESET_OK);
+        core.fetch_all().unwrap();
+        core.cs_fetch_all().unwrap();
+        let c = std::sync::Mutex::new(core);
+        let doc = document::deserialize(&text).unwrap();
+        let started = Instant::now();
+        let report = restore(&c, &doc, RestoreOptions::default(), &Cancel::default(), &Progress::default());
+        eprintln!("restore took {:.1} s: {:#}", started.elapsed().as_secs_f64(), report.to_json());
+        assert!(report.completed(), "{:?}", report.aborted);
+        assert_eq!(report.skipped, Vec::<String>::new());
+        assert_eq!(report.presets_removed, ["\"Stray\" (slot 9)"]);
+        let same = |c: &std::sync::Mutex<DspiCore>, what: &str| {
+            let mut out = Vec::new();
+            differences(&without_times(&first), &without_times(&backup(c, what)), "", &mut out);
+            assert!(out.is_empty(), "{what}: the backups differ:\n{}", out.join("\n"));
+        };
+        same(&c, "right after");
+        {
+            let mut core = c.lock().unwrap();
+            assert_eq!(core.get_preset_active().unwrap(), active);
+            core.poll_save_state();
+            assert!(!core.sound_changed() && !core.saving_counts_down(), "{:?}", core.saving());
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let mut core = paged();
+    flip(&mut core, false);
+    thread::sleep(Duration::from_millis(500));
+    let settings = |s: &crate::wifi::sources::Sources| s.rows.iter().map(|r| r.in_effect).collect::<Vec<_>>();
+    assert_eq!(settings(&radio(&core)), settings(&rows), "wireless inputs put back");
+    assert_eq!(vban(&core).map(|v| v.in_effect), stream.map(|v| v.in_effect), "stream name put back");
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+// ── Firmware 1.1.7 beta 4: tone, links, output block, saving ─────────
+
+/// Tone controls and the treble half of loudness.
+#[test]
+#[ignore]
+fn hw_tone_and_loudness_treble() {
+    let mut core = paged();
+    let o = core.state.clone();
+    for (mode, mask, knobs) in [(TONE_MODE_QUAD33, 0x0003, [4.5, -6.0, 1.5]), (TONE_MODE_STANDARD, 0x00FF, [-12.0, 12.0, 0.0])] {
+        core.set_tone_enabled(true).unwrap();
+        core.set_tone_mode(mode).unwrap();
+        core.set_tone_mask(mask).unwrap();
+        for (k, db) in [TONE_KNOB_BASS, TONE_KNOB_TREBLE, TONE_KNOB_TILT].into_iter().zip(knobs) {
+            core.set_tone_knob(k, db).unwrap();
+        }
+        core.set_loudness_treble(mode != TONE_MODE_STANDARD).unwrap();
+        let want = core.state.clone();
+        let got = reread(&mut core);
+        let of = |s: &DspState| (s.tone_enabled, s.tone_mode, s.tone_output_mask, s.tone_bass_db, s.tone_treble_db, s.tone_tilt_db, s.loudness_treble);
+        assert_eq!(of(&got), of(&want));
+        assert_eq!((got.tone_mode, got.tone_bass_db, got.tone_treble_db), (mode, knobs[0], knobs[1]));
+    }
+    core.set_tone_knob(TONE_KNOB_BASS, 99.0).unwrap();
+    assert_eq!(reread(&mut core).tone_bass_db, TONE_RANGE_DB);
+    core.state = o;
+    core.apply_all_params().unwrap();
+}
+
+/// What the state shows after writes to linked channels is what the device
+/// did, for every linked setting, and its own notifications agree.
+#[test]
+#[ignore]
+fn hw_channel_links() {
+    let mut core = paged();
+    let original = core.state.clone();
+    let first = core.state.num_input_channels;
+    let compare = |core: &mut DspiCore, what: &str| {
+        settle(core);
+        thread::sleep(Duration::from_millis(250));
+        let shown = core.state.clone();
+        core.process_notifications();
+        let told = core.state.clone();
+        core.refresh_params().unwrap();
+        let held = core.state.clone();
+        for (which, s) in [("the prediction", &shown), ("the notifications", &told)] {
+            let n = s.num_output_channels as usize;
+            for o in 0..n {
+                assert!(close(s.output_gain_db[o], held.output_gain_db[o], 0.02), "{what}: {which}, gain {o}: {} / {}", s.output_gain_db[o], held.output_gain_db[o]);
+                assert!(close(s.output_delay_ms[o], held.output_delay_ms[o], 0.03), "{what}: {which}, delay {o}: {} / {}", s.output_delay_ms[o], held.output_delay_ms[o]);
+            }
+            assert_eq!(s.output_muted, held.output_muted, "{what}: {which}, mutes");
+            for i in 0..s.num_input_channels as usize {
+                assert!(close(s.input_preamp_db[i], held.input_preamp_db[i], 0.02), "{what}: {which}, trim {i}");
+            }
+            for c in 0..s.num_channels as usize {
+                for b in 0..BANDS_PER_CHANNEL {
+                    assert!(crate::links::bands_agree(&s.filters[c][b], &held.filters[c][b]), "{what}: {which}, channel {c} band {b}");
+                }
+            }
+            assert_eq!(s.links, held.links, "{what}: {which}, links");
+        }
+        held
+    };
+    let mut t = crate::links::LinkTable::default();
+    t[0] = ChannelLink { channels: 0b0011 << first, settings: LINK_S_OUTPUTS, keep: LINK_S_GAIN | LINK_S_DELAY, eq_bands: 0x0FFF, ..Default::default() };
+    t[0].set_name("Woofers");
+    t[1] = crate::links::starting(&t, 0b11, true);
+    // Linked already: each write moves the other output, and the step the
+    // device announces for output 2 is older than our own write of it
+    core.set_channel_links(&Default::default(), None).unwrap();
+    let mut before = crate::links::LinkTable::default();
+    before[0] = t[0];
+    core.set_channel_links(&before, None).unwrap();
+    compare(&mut core, "a link without matching");
+    core.set_output_gain(0, -3.0).unwrap();
+    core.set_output_gain(1, -5.0).unwrap();
+    let s = compare(&mut core, "both ends of a link in turn");
+    assert!(close(s.output_gain_db[1], -5.0, 0.02), "{}", s.output_gain_db[1]);
+    core.set_channel_links(&Default::default(), None).unwrap();
+    core.set_output_gain(0, -3.0).unwrap();
+    core.set_output_gain(1, -5.0).unwrap();
+    core.set_channel_links(&t, Some((0, first))).expect("LINK.ENTRY, MATCH");
+    let s = compare(&mut core, "linking");
+    assert_eq!(s.links[0].name_str(), "Woofers");
+    core.set_output_gain(0, -9.0).unwrap();
+    let s = compare(&mut core, "gain");
+    assert!(close(s.output_gain_db[1], -11.0, 0.02), "they keep their 2 dB: {}", s.output_gain_db[1]);
+    // The first to reach the end stops the others
+    core.set_output_gain(1, 12.0).unwrap();
+    core.set_output_gain(0, 12.0).unwrap();
+    compare(&mut core, "the end of the range");
+    core.set_channel_gain_alone(first, -20.0).unwrap();
+    core.set_output_delay_alone(1, 3.0).unwrap();
+    compare(&mut core, "one alone");
+    core.set_output_delay(0, 1.5).unwrap();
+    core.set_output_mute(1, true).unwrap();
+    core.set_filter(first + 1, 4, FilterParams { filter_type: FILTER_PEAKING, freq: 900.0, q: 1.2, gain: 3.0, qp: 0.707, bypass: false }).unwrap();
+    core.set_input_preamp(1, -4.0).unwrap();
+    compare(&mut core, "delay, mute, a band and a trim");
+    // A drag: many steps, the partner never shows an older one afterwards
+    core.note_link_drag(true);
+    for k in 0..60 {
+        core.set_output_gain(0, -40.0 + k as f32 * 0.5).unwrap();
+        core.process_notifications();
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.note_link_drag(false);
+    core.set_output_gain(0, -10.5).unwrap();
+    compare(&mut core, "a drag");
+    // The device refuses what the table check refuses
+    let mut bad = core.state.links;
+    bad[3] = bad[0];
+    assert!(core.set_channel_links(&bad, None).is_err());
+    core.set_channel_links(&Default::default(), None).unwrap();
+    core.state = original;
+    core.apply_all_params().unwrap();
+}
+
+/// Run `n` output slots and wait for them; returns how many ran before. Only
+/// a slot in use claims its pins and counts as PWM.
+fn run_slots(core: &mut DspiCore, n: u8) -> u8 {
+    let was = core.state.output_slot_count;
+    if n != was {
+        assert_eq!(core.set_output_slot_count(n).unwrap(), PIN_CONFIG_SUCCESS, "{n} slots");
+        assert!(core.await_output_block(), "{n} slots never ran");
+        eprintln!("{n} output slots run, {was} before");
+    }
+    was
+}
+
+/// The number of running output slots, and the main outputs' switch.
+#[test]
+#[ignore]
+fn hw_output_block() {
+    let mut core = paged();
+    let slots = core.state.num_pin_outputs;
+    let was = (core.state.output_slot_count, core.state.outputs_on);
+    for n in [slots - 1, 1, slots] {
+        assert_eq!(core.set_output_slot_count(n).unwrap(), PIN_CONFIG_SUCCESS);
+        let started = Instant::now();
+        assert!(core.await_output_block(), "{n} slots never ran");
+        eprintln!("{n} slots after {:?}", started.elapsed());
+        assert_eq!(reread(&mut core).output_slot_count, n);
+    }
+    assert_eq!(core.set_output_slot_count(slots + 1).unwrap(), PIN_CONFIG_INVALID_PARAM);
+    assert_eq!(core.has_output_switch(), core.state.platform_id == 1);
+    if core.has_output_switch() {
+        for on in [false, true] {
+            assert_eq!(core.set_outputs_enabled(on).unwrap(), PIN_CONFIG_SUCCESS);
+            assert!(core.await_output_block());
+            assert_eq!(reread(&mut core).outputs_on, on);
+        }
+        core.set_outputs_enabled(was.1).unwrap();
+        core.await_output_block();
+    }
+    core.set_output_slot_count(was.0).unwrap();
+    assert!(core.await_output_block());
+}
+
+/// The device saves its settings by itself; the policy, the volume at
+/// startup, the LED and what a hold does with them.
+#[test]
+#[ignore]
+fn hw_saving() {
+    let mut core = paged();
+    let was = (*core.saving(), core.state.startup_volume_mode, core.state.startup_volume_db);
+    eprintln!("{:?}", was.0);
+    assert!(was.0.supported);
+    core.set_save_policy(crate::saving::SAVE_POLICY_DELAY, 2).unwrap();
+    core.set_startup_volume(1, -33.0).unwrap();
+    core.set_led_mode(1).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    core.fetch_all().unwrap();
+    let s = *core.saving();
+    assert_eq!((s.policy_mode, s.policy_seconds, s.led_mode), (crate::saving::SAVE_POLICY_DELAY, 2, 1));
+    assert_eq!((core.state.startup_volume_mode, core.state.startup_volume_db), (1, -33.0));
+    assert!(core.saving_counts_down(), "a save is due: {s:?}");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while core.saving_counts_down() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(500));
+        core.poll_save_state();
+    }
+    assert_eq!(core.saving().status, crate::saving::SAVE_STATUS_SAVED, "{:?}", core.saving());
+
+    // A hold that is saved, and one that is discarded
+    let dev = core.device_manager.device().unwrap();
+    let hold = crate::saving::SaveHold::begin(&dev).unwrap();
+    core.set_startup_volume(1, -20.0).unwrap();
+    assert!(hold.save());
+    let hold = crate::saving::SaveHold::begin(&dev).unwrap();
+    core.set_startup_volume(1, -50.0).unwrap();
+    assert!(hold.discard());
+    core.fetch_all().unwrap();
+    assert_eq!(core.state.startup_volume_db, -20.0, "the discarded one went back to the saved one");
+
+    core.set_led_mode(was.0.led_mode).unwrap();
+    core.set_startup_volume(was.1, was.2).unwrap();
+    core.set_save_policy(was.0.policy_mode, was.0.policy_seconds).unwrap();
+    core.save_now().unwrap();
+}
+
+/// What a preset brings back, taking a save back, and a reset of the sound.
+/// Uses the last preset slot.
+#[test]
+#[ignore]
+fn hw_preset_recall_undo_reset() {
+    let mut core = paged();
+    let slot = (MAX_PRESETS - 1) as u8;
+    let active = core.get_preset_active().unwrap();
+    core.set_bypass(false).unwrap();
+    core.set_output_gain(0, -6.0).unwrap();
+    assert_eq!(core.save_preset(slot).unwrap(), PRESET_OK);
+    core.set_output_gain(0, -12.0).unwrap();
+    assert_eq!(core.save_preset(slot).unwrap(), PRESET_OK);
+    core.get_preset_directory().unwrap();
+    let s = *core.saving();
+    assert_eq!((s.undo_kind, s.undo_slot), (crate::saving::PRESET_UNDO_SAVE, slot));
+    assert_eq!(core.undo_preset(s.undo_kind, s.undo_slot), crate::saving::UNDO_DONE);
+    thread::sleep(Duration::from_millis(500));
+    assert!(close(reread(&mut core).output_gain_db[0], -6.0, 0.02), "the first save is back");
+    assert_eq!(core.undo_preset(s.undo_kind, s.undo_slot), crate::saving::UNDO_SUPERSEDED, "once only");
+
+    // The recall is the preset's, saved with it
+    let usual = core.state.preset_recall;
+    core.set_preset_recall(PRESET_RECALL_MASTER_VOLUME).unwrap();
+    assert_eq!(reread(&mut core).preset_recall, PRESET_RECALL_MASTER_VOLUME);
+    core.set_preset_recall(usual | PRESET_RECALL_WIRING).unwrap();
+    assert_eq!(reread(&mut core).preset_recall, usual | PRESET_RECALL_WIRING);
+    core.set_preset_recall(usual).unwrap();
+
+    let before = reread(&mut core);
+    assert_eq!(core.reset_sound().unwrap(), FLASH_OK);
+    let after = reread(&mut core);
+    assert_eq!(after.output_gain_db[0], 0.0);
+    assert_eq!((after.input_source, after.user_volume_db, after.master_volume_db), (before.input_source, before.user_volume_db, before.master_volume_db));
+    assert_eq!(&after.bulk_raw[OFF_WIRING..OFF_WIRING + wiring::SIZE], &before.bulk_raw[OFF_WIRING..OFF_WIRING + wiring::SIZE]);
+    assert!(core.sound_changed(), "a reset is not saved");
+    assert_eq!(core.delete_preset(slot).unwrap(), PRESET_OK);
+    if active != slot {
+        core.load_preset(active).unwrap();
+    }
+}
+
+/// Settings undo (macOS SettingsHistory): a step of each kind goes back on the
+/// board, the outputs running again before the undo returns.
+#[test]
+#[ignore]
+fn hw_settings_undo() {
+    use crate::history::{Entry, HISTORY_CONTROLS, HISTORY_DEVICE, HISTORY_WIRING};
+    let mut core = paged();
+    core.cs_fetch_all().expect("CS caps");
+    let before = reread(&mut core);
+    let slots = before.num_pin_outputs;
+    let volume = if before.startup_volume_db == -41.0 { -42.0 } else { -41.0 };
+
+    core.history_record(HISTORY_DEVICE);
+    core.set_startup_volume(1, volume).unwrap();
+    core.history_record(HISTORY_WIRING);
+    let count = if before.output_slot_count == slots { 1 } else { slots };
+    assert_eq!(core.set_output_slot_count(count).unwrap(), PIN_CONFIG_SUCCESS);
+    assert!(core.await_output_block());
+    // Refused: nothing to go back to
+    thread::sleep(Duration::from_millis(1100));
+    core.history_record(HISTORY_WIRING);
+    assert_eq!(core.set_output_slot_count(slots + 1).unwrap(), PIN_CONFIG_INVALID_PARAM);
+    core.history_drop_unchanged();
+    let now = reread(&mut core);
+    assert_eq!((now.output_slot_count, now.startup_volume_db), (count, volume));
+
+    let Some(Entry::Wiring(io, decode)) = core.history_begin() else { panic!("a wiring step") };
+    let problems = core.restore_wiring(*io, decode);
+    core.history_end();
+    assert!(problems.is_empty(), "{problems:?}");
+    let now = reread(&mut core);
+    assert_eq!((now.output_slot_count, now.output_pins, now.startup_volume_db), (before.output_slot_count, before.output_pins, volume));
+
+    let Some(Entry::Device(old)) = core.history_begin() else { panic!("a device step") };
+    let problems = core.restore_device_settings(&old);
+    core.history_end();
+    assert!(problems.is_empty(), "{problems:?}");
+    let now = reread(&mut core);
+    assert_eq!((now.startup_volume_mode, now.startup_volume_db), (before.startup_volume_mode, before.startup_volume_db));
+    assert!(core.history_last().is_none());
+
+    // The controls: recorded, and unchanged ones are no step
+    core.history_record(HISTORY_CONTROLS);
+    assert_eq!(core.history_last(), Some(HISTORY_CONTROLS));
+    core.history_drop_unchanged();
+    assert!(core.history_last().is_none());
+}
+
+/// Undo brings an edited automation back with its events, and leaves Automatic
+/// Runs as it was.
+#[test]
+#[ignore]
+fn hw_automation_undo() {
+    use crate::cs::config::ControlsConfig;
+    let mut core = cs_core();
+    let before = ControlsConfig::from_state(&core.cs).unwrap();
+    let slot = (0..before.macros.len()).find(|&i| before.macros[i] == Default::default() && before.triggers[i] == Default::default())
+        .expect("no free automation");
+    let write = |core: &mut DspiCore, name: &str, noun: u8| cs_ok(core, serde_json::json!({ "op": "automation", "index": slot,
+        "macro": { "name": name, "steps": [{ "noun": noun, "action": 5, "value": 1 }] },
+        "trigger": { "flags": 1, "holdOff": 0, "release": 10, "conditions": [],
+                     "events": [{ "noun": 2, "op": 1, "flags": 0, "index": 0, "targets": 0, "value": 1 }] } }));
+    let undo = |core: &mut DspiCore, target: &ControlsConfig| {
+        let live = ControlsConfig::from_state(&core.cs).unwrap();
+        let dev = core.dev().unwrap();
+        let problems = crate::cs::CsIo { dev: &dev, cs: &mut core.cs }.write_controls(target, &live, || true);
+        assert!(problems.is_empty(), "{problems:?}");
+        core.cs_fetch_all().unwrap();
+        assert!(ControlsConfig::from_state(&core.cs).as_ref() == Some(target), "the device holds something else");
+    };
+    assert_eq!(write(&mut core, "one", 3), 0);
+    core.cs_fetch_all().unwrap();
+    let first = ControlsConfig::from_state(&core.cs).unwrap();
+    assert_eq!(write(&mut core, "two", 6), 0);
+    undo(&mut core, &first);
+    assert!(core.cs.triggers[slot].is_enabled());
+    undo(&mut core, &ControlsConfig { armed: first.armed.map(|a| !a), ..first.clone() });
+    undo(&mut core, &before);
+}
+
+/// INPUT.SOURCES agrees with the block switches.
+#[test]
+#[ignore]
+fn hw_input_sources() {
+    let mut core = paged();
+    core.fetch_input_sources().expect("INPUT.SOURCES");
+    let s = &core.state;
+    eprintln!("sources valid {:#06x}, selectable {:#06x}", s.input_sources_valid, s.input_sources_selectable);
+    assert!(s.input_sources_supported);
+    assert_eq!(s.input_sources_selectable & !s.input_sources_valid, 0);
+    assert!(core.input_source_selectable(INPUT_SOURCE_USB));
+    assert_eq!(core.input_source_selectable(INPUT_SOURCE_I2S), s.input_enable_mask & INPUT_ENABLE_I2S != 0);
+    assert_eq!(core.input_source_selectable(INPUT_SOURCE_BLUETOOTH), s.bluetooth_supported && s.bluetooth_enabled);
+}
+
+/// STORE.ERASE of the presets and the settings (never the wireless part): the
+/// board restarts with nothing stored. Only with DSPI_HW_ERASE=1.
+#[test]
+#[ignore]
+fn hw_erase() {
+    use crate::saving::{ERASE_PRESETS, ERASE_SETTINGS};
+    if std::env::var("DSPI_HW_ERASE").as_deref() != Ok("1") {
+        eprintln!("skipped: set DSPI_HW_ERASE=1 (empties every preset and the device settings)");
+        return;
+    }
+    let mut core = paged();
+    core.set_device_name("Erase me").unwrap();
+    core.save_preset(1).unwrap();
+    core.erase_device(ERASE_PRESETS | ERASE_SETTINGS).expect("STORE.ERASE");
+    drop(core);
+    thread::sleep(Duration::from_secs(4));
+    let mut core = paged();
+    core.fetch_device_name().unwrap();
+    assert_eq!(core.state.device_name, [0; NAME_LEN]);
+    assert_eq!(core.get_preset_directory().unwrap().occupied_mask & 2, 0);
 }

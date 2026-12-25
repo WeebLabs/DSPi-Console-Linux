@@ -27,6 +27,7 @@ AppWindow {
         for (var i = 0; i < 5; i++) bridge.setPsybassParam(i, p.v[i])
     }
     function outputNames() {
+        bridge.namesRevision
         var n = []
         for (var o = 0; o < numOut; o++) n.push(bridge.channelName(o + 2))
         return n
@@ -185,6 +186,7 @@ AppWindow {
 
                     // Legend
                     Rectangle {
+                        visible: bridge.psybassEnabled
                         anchors.top: parent.top
                         anchors.right: parent.right
                         anchors.margins: 16
@@ -209,7 +211,7 @@ AppWindow {
 
                 ParamRow {
                     id: cutoffRow
-                    label: "Cutoff Frequency"; unit: "Hz"; from: 30; to: 300; stepSize: 1; decimals: 0
+                    label: "Cutoff Frequency"; unit: "Hz"; from: 30; to: 300; stepSize: 1; decimals: 0; defaultValue: 80
                     value: bridge.psybassCutoff
                     caption: "The speaker's low-frequency limit. Content below this feeds the harmonic generator; generated harmonics span roughly this to 4x."
                     onLiveChanged: bridge.setPsybassParam(0, v, true)
@@ -218,7 +220,7 @@ AppWindow {
                 Divider {}
                 ParamRow {
                     id: harmonicsRow
-                    label: "Harmonics"; unit: "dB"; from: -24; to: 12; stepSize: 0.5
+                    label: "Harmonics"; unit: "dB"; from: -24; to: 12; stepSize: 0.5; defaultValue: 0
                     value: bridge.psybassHarmonics
                     caption: "Level of the synthesized harmonics. The primary amount-of-effect control. Higher = more perceived bass."
                     onLiveChanged: bridge.setPsybassParam(1, v, true)
@@ -265,7 +267,7 @@ AppWindow {
                 SectionLabel { text: "SHAPING" }
 
                 ParamRow {
-                    label: "Drive"; unit: "dB"; from: 0; to: 18; stepSize: 0.5
+                    label: "Drive"; unit: "dB"; from: 0; to: 18; stepSize: 0.5; defaultValue: 6
                     value: bridge.psybassDrive
                     caption: "Pre-gain into the odd-harmonic soft clipper. Higher makes the effect audible on quieter passages. Mostly affects aggressive character."
                     onLiveChanged: bridge.setPsybassParam(2, v, true)
@@ -273,7 +275,7 @@ AppWindow {
                 }
                 Divider {}
                 ParamRow {
-                    label: "Character"; unit: "%"; from: 0; to: 100; stepSize: 1; decimals: 0
+                    label: "Character"; unit: "%"; from: 0; to: 100; stepSize: 1; decimals: 0; defaultValue: 50
                     leftHint: "Warm"; rightHint: "Aggressive"
                     value: bridge.psybassCharacter
                     onLiveChanged: bridge.setPsybassParam(3, v, true)
@@ -282,7 +284,7 @@ AppWindow {
                 Divider {}
                 ParamRow {
                     id: originalRow
-                    label: "Original Bass"; unit: "dB"; from: -60; to: 0; stepSize: 0.5
+                    label: "Original Bass"; unit: "dB"; from: -60; to: 0; stepSize: 0.5; defaultValue: 0
                     value: bridge.psybassOriginal
                     caption: "Level of the un-reproducible fundamental below the cutoff. Lower attenuates it, freeing driver excursion and headroom. -60 dB is full removal. Speaker protection."
                     onLiveChanged: bridge.setPsybassParam(4, v, true)

@@ -22,6 +22,10 @@ add_executable(DSPiConsole
     src/PointerTracker.cpp
     src/SiggenController.cpp
     src/CsController.cpp
+    src/ToneController.cpp
+    src/ChannelLinksController.cpp
+    src/DeviceSaving.cpp
+    src/DeviceOperations.cpp
     src/FirmwareUpdater.cpp
     src/AutoEqLibrary.cpp
     src/StatsController.cpp
@@ -125,6 +129,24 @@ target_include_directories(exec_quote_tests PRIVATE src/)
 target_link_libraries(exec_quote_tests PRIVATE Qt5::Core)
 add_test(NAME exec_quote_tests COMMAND exec_quote_tests)
 
+add_executable(host_audio_tests tests/host_audio_tests.cpp)
+target_include_directories(host_audio_tests PRIVATE src/)
+target_link_libraries(host_audio_tests PRIVATE Qt5::Core)
+add_test(NAME host_audio_tests COMMAND host_audio_tests)
+
+# The QML components and pages, against a stand-in bridge
+find_package(Qt5 QUIET COMPONENTS QuickTest)
+if(Qt5QuickTest_FOUND)
+    add_executable(qml_tests tests/qml_tests.cpp)
+    target_compile_definitions(qml_tests PRIVATE
+        QUICK_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/qml"
+        QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml")
+    target_link_libraries(qml_tests PRIVATE Qt5::Core Qt5::Quick Qt5::QuickControls2 Qt5::QuickTest)
+    add_test(NAME qml_tests COMMAND qml_tests)
+    set_tests_properties(qml_tests PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/test-config")
+endif()
+
 # ── Install and packages (Linux) ──
 # `cmake --install` lays out a system install; `cpack -G DEB` / `cpack -G RPM`
 # build the packages (packaging/linux/build-release.sh runs them).
@@ -147,7 +169,7 @@ if(UNIX AND NOT APPLE)
     set(CPACK_PACKAGE_VENDOR "WeebLabs")
     set(CPACK_PACKAGE_CONTACT "WeebLabs <https://github.com/WeebLabs/DSPi-Console-Linux>")
     set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Control application for the DSPi audio processor")
-    set(CPACK_PACKAGE_DESCRIPTION "DSPi Console configures and tunes a DSPi, open source DSP firmware for the Raspberry Pi Pico: parametric EQ, crossovers, routing, delay, effects, limiters, control surfaces and firmware updates, applied live over USB or Wi-Fi. DSPi Link shares a DSPi with other Consoles, phones and browsers on the local network.")
+    set(CPACK_PACKAGE_DESCRIPTION "DSPi Console configures and tunes a DSPi, open source DSP firmware for the Raspberry Pi Pico: parametric EQ, crossovers, routing, delay, effects, limiters, control surfaces and firmware updates, applied live over USB, Wi-Fi or Bluetooth. DSPi Link shares a DSPi with other Consoles, phones and browsers on the local network.")
     set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/WeebLabs/DSPi-Console-Linux")
     set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
     set(CPACK_STRIP_FILES ON)
@@ -161,8 +183,8 @@ if(UNIX AND NOT APPLE)
     # Avahi: DSPi Link advertises and finds hubs through the system's mDNS
     # responder (over D-Bus), and falls back to its own where none runs.
     # The tray needs a StatusNotifierItem host; GNOME has one only with the
-    # AppIndicator extension.
-    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "kwayland-integration, xdg-desktop-portal, udisks2, avahi-daemon")
+    # AppIndicator extension. BlueZ: control over Bluetooth.
+    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "kwayland-integration, xdg-desktop-portal, udisks2, avahi-daemon, bluez")
     set(CPACK_DEBIAN_PACKAGE_SUGGESTS "gnome-shell-extension-appindicator")
     set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${PKG}/postinst;${PKG}/postrm")
 
@@ -175,7 +197,7 @@ if(UNIX AND NOT APPLE)
     set(CPACK_RPM_PACKAGE_REQUIRES "qt5-qtdeclarative, qt5-qtquickcontrols2, qt5-qtsvg, qt5-qtwayland")
     # Fedora 42's CMake (3.31) has no CPACK_RPM_PACKAGE_RECOMMENDS; this
     # line lands in the spec's preamble on every version
-    set(CPACK_RPM_SPEC_MORE_DEFINE "Recommends: avahi")
+    set(CPACK_RPM_SPEC_MORE_DEFINE "Recommends: avahi, bluez")
     set(CPACK_RPM_PACKAGE_SUGGESTS "kwayland-integration, xdg-desktop-portal, udisks2, gnome-shell-extension-appindicator")
     set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE ${PKG}/postinst)
     set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE ${PKG}/postrm)

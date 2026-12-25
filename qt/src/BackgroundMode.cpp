@@ -126,6 +126,11 @@ void BackgroundMode::minimise()
     emit changed();
 }
 
+bool BackgroundMode::sessionEnding() const
+{
+    return qGuiApp->isSavingSession();
+}
+
 void BackgroundMode::restore()
 {
     const bool was = m_minimised;

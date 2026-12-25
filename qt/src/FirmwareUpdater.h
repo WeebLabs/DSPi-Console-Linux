@@ -120,6 +120,8 @@ private:
     bool m_installing = false;   // from install() until reset()
     bool m_armed = false;
     bool m_watching = false;
+    bool m_activity = false;     // as the core was last told
+    void publishActivity();
     bool m_wasConnected = false;
     std::thread m_writer;        // joined on shutdown: a write is never cut short
 };

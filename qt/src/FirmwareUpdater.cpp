@@ -73,7 +73,7 @@ bool FwVersion::operator<(const FwVersion &o) const {
     return betaRank() < o.betaRank();
 }
 
-// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.7-beta3.uf2
+// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.7-beta4.uf2
 static QString imagePath(bool rp2350) {
     const QString token = rp2350 ? "-RP2350-" : "-RP2040-";
     for (const QString &name : QDir(":/firmware").entryList({ "*.uf2" }))
@@ -131,9 +131,22 @@ QString FirmwareUpdater::volumeName() const {
 }
 
 void FirmwareUpdater::publish(const QString &state) {
-    if (state == m_state) return;
-    m_state = state;
-    emit stateChanged();
+    if (state != m_state) {
+        m_state = state;
+        emit stateChanged();
+    }
+    publishActivity();
+}
+
+// While an update is decided on or holds a board, the core waits for that
+// board and connects no other by itself, so the one verified is the one
+// flashed (macOS FirmwareInstallActivity). A window only open does not count.
+void FirmwareUpdater::publishActivity() {
+    static const QStringList holding { "waitingForVolume", "ready", "writing", "waitingForDevice" };
+    const bool active = m_armed || ((m_watching || m_installing) && holding.contains(m_state));
+    if (active == m_activity) return;
+    m_activity = active;
+    dspi_wifi_set_installing(m_bridge->core(), active);
 }
 
 void FirmwareUpdater::fail(const QString &message, bool mundane, bool noBoard) {
@@ -142,6 +155,7 @@ void FirmwareUpdater::fail(const QString &message, bool mundane, bool noBoard) {
     m_noBoard = noBoard;
     m_state = "failed";
     emit stateChanged();
+    publishActivity();
 }
 
 void FirmwareUpdater::beginWatching() {
@@ -154,6 +168,7 @@ void FirmwareUpdater::stopWatching() {
     m_watching = false;
     m_scanTimer.stop();
     if (!m_installing) { m_armed = false; publish("idle"); }
+    publishActivity();
 }
 
 // Where the drive with this label is mounted. Read from the kernel's mount
@@ -250,6 +265,7 @@ void FirmwareUpdater::scan() {
 
 void FirmwareUpdater::installWhenReady() {
     m_armed = true;
+    publishActivity();
     if (m_state == "ready") install();
     else if (!m_scanTimer.isActive()) beginWatching();
 }
@@ -267,13 +283,23 @@ void FirmwareUpdater::reset() {
     emit progressChanged();
     m_state = "idle";
     emit stateChanged();
+    publishActivity();
     if (m_watching) scan();
 }
 
 void FirmwareUpdater::enterBootloader() {
     if (!m_bridge->deviceOpen()) return;
     m_flashSerial = m_bridge->selectedSerial();
-    m_bridge->enterBootloader();
+    if (m_bridge->enterBootloader()) return;
+    // Never asked to restart (another console holds the device): the
+    // decision is off, and the reason stays until reset() (macOS abandon)
+    char reason[256] = {};
+    dspi_link_lock_refusal(reason, sizeof reason);
+    const QString text = QString::fromUtf8(reason);
+    if (!m_armed) { m_bridge->showNotice(text, QString(), 5, 1); return; }
+    m_armed = false;
+    m_installing = true;
+    fail(text + ". Try again when it has finished.", false);
 }
 
 int FirmwareUpdater::compareVersions(const QString &a, const QString &b) const {
@@ -292,6 +318,7 @@ void FirmwareUpdater::install() {
     // The decision is spent here, success or not: a later board is a new one
     m_armed = false;
     m_installing = true;
+    publishActivity();
 
     const QString path = imagePath(m_chip == Rp2350);
     if (path.isEmpty()) {

@@ -96,7 +96,13 @@ pub fn default_client_name() -> String {
     } else {
         String::new()
     };
-    let name = name.strip_suffix(".local").unwrap_or(&name).to_string();
+    computer_name(&name)
+}
+
+/// `host` as people know the computer: without its domain, as the hub's own
+/// name has it.
+fn computer_name(host: &str) -> String {
+    let name = host.split('.').next().unwrap_or_default().trim().to_string();
     if name.is_empty() {
         "DSPi Console".into()
     } else {
@@ -311,11 +317,6 @@ impl ClientService {
         self.emit(EVENT_HUBS);
     }
 
-    /// Search again now (the Networking page's refresh).
-    pub fn refresh(self: &Arc<Self>) {
-        self.on_queue(|s| s.browser.refresh());
-    }
-
     pub fn add_manual(self: &Arc<Self>, text: &str) -> AddOutcome {
         let t = text.trim().to_string();
         let outcome = self.on_queue(move |s| s.browser.add_manual(&t)).unwrap_or(AddOutcome::Invalid);
@@ -363,12 +364,6 @@ impl ClientService {
         })
     }
 
-    /// Forget the token of a hub (the user un-pairs this Console).
-    pub fn forget_hub(&self, hub_id: &str) {
-        self.tokens.remove_token(hub_id);
-        self.emit(EVENT_HUBS);
-    }
-
     // ── Devices ──
 
     pub fn devices_json(&self) -> Value {
@@ -405,9 +400,13 @@ impl ClientService {
 
     pub fn notice_json(&self) -> Value {
         let n = |x: Option<super::notices::Notice>| x.map(|n| json!({ "text": n.text, "detail": n.detail }));
+        let mut refusal = n(self.notices.refusal_notice());
+        if let Some(r) = &mut refusal {
+            r["seq"] = json!(self.notices.refusal_seq());
+        }
         json!({
             "lock": n(self.notices.lock_notice()),
-            "refusal": n(self.notices.refusal_notice()),
+            "refusal": refusal,
             "last_refusal": self.notices.last_refusal(),
         })
     }
@@ -429,4 +428,15 @@ impl ClientService {
 
 fn load_prefs(path: &Path) -> ClientPrefs {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_computers_name_has_no_domain() {
+        assert_eq!(super::computer_name("studio.example.org"), "studio");
+        assert_eq!(super::computer_name("studio.local"), "studio");
+        assert_eq!(super::computer_name(" studio "), "studio");
+        assert_eq!(super::computer_name(""), "DSPi Console");
+    }
 }

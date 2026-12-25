@@ -85,16 +85,15 @@ AppWindow {
                     color: isMacOS ? MacColors.placeholderText : Qt.rgba(1, 1, 1, 0.4)
                 }
             }
-            Icon {
+            IconButton {
                 id: clear
                 visible: search.text !== ""
                 anchors.right: parent.right
-                anchors.rightMargin: 9
+                anchors.rightMargin: 4
                 anchors.verticalCenter: parent.verticalCenter
-                name: "xmark"
-                size: 12
-                color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
-                MouseArea { anchors.fill: parent; anchors.margins: -4; onClicked: search.text = "" }
+                name: "win-close"
+                size: 13
+                onClicked: search.text = ""
             }
         }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.07) }

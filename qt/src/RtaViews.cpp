@@ -411,7 +411,9 @@ void SpectrumCurveItem::paint(QPainter *p) {
     QPainter lp;
     QPainter *dp = p;
     if (fade) {
-        layer = QImage(QSize(int(std::ceil(width())), int(std::ceil(height()))), QImage::Format_ARGB32_Premultiplied);
+        const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 1;
+        layer = QImage(QSize(int(std::ceil(width() * dpr)), int(std::ceil(height() * dpr))), QImage::Format_ARGB32_Premultiplied);
+        layer.setDevicePixelRatio(dpr);
         layer.fill(Qt::transparent);
         lp.begin(&layer);
         lp.setRenderHint(QPainter::Antialiasing);
@@ -466,7 +468,7 @@ void SpectrumCurveItem::paint(QPainter *p) {
         ramp.setColorAt(0, QColor(0, 0, 0, 0));
         ramp.setColorAt(1, QColor(0, 0, 0, 255));
         lp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
-        lp.fillRect(layer.rect(), ramp);
+        lp.fillRect(QRectF(0, 0, width(), height()), ramp);
         lp.end();
         p->drawImage(0, 0, layer);
     }

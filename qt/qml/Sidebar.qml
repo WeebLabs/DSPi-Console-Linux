@@ -15,10 +15,8 @@ Rectangle {
         property bool showMaster: false
     }
 
-    // A source renamed from the picker's menu: written at once, replacing
-    // any unsaved Settings edit of that source (macOS commitSourceRename)
+    // A source renamed from the picker's menu (macOS commitSourceRename)
     function commitSourceRename(source, name) {
-        settingsWindow.dropSourceNameEdit(source)
         var trimmed = name.trim()
         if (trimmed === (bridge.sourceNames[source] || "")) return
         bridge.setSourceName(source, trimmed)
@@ -117,8 +115,8 @@ Rectangle {
                         channelColor: bridge.channelColor(appId)
                         descriptor: bridge.channelDescriptor(appId)
                         isSelected: root.selection === "channel:" + appId
-                        // Both rows of a linked pair highlight together
-                        isLinkedHighlight: root.selectedChannel >= 0 && bridge.linkedPartner(root.selectedChannel) === appId
+                        // The channels linked with the open one are tinted with it
+                        isLinkedHighlight: !isSelected && root.openChannelLinks.indexOf(appId) >= 0
 
                         onClicked: root.selectChannel(appId)
 
@@ -152,6 +150,7 @@ Rectangle {
                         descriptor: bridge.channelDescriptor(index + 2)
                         isMuted: bridge.outputMuted(index)
                         isSelected: root.selection === "output:" + index
+                        isLinkedHighlight: !isSelected && root.openChannelLinks.indexOf(index + 2) >= 0
 
                         onClicked: root.selectOutput(index)
 
@@ -196,28 +195,35 @@ Rectangle {
                     icon: "headphones"; tip: "Headphone Crossfeed (right-click for settings)"
                     lit: bridge.crossfeedEnabled
                     onClicked: bridge.setCrossfeed(!bridge.crossfeedEnabled)
-                    onRightClicked: crossfeedWindow.visible = true
+                    onRightClicked: root.openToolWindow("crossfeed")
                 }
                 QuickButton {
                     anchors.verticalCenter: parent.verticalCenter
                     icon: "loudness"; tip: "Loudness Compensation (right-click for settings)"
                     lit: bridge.loudnessEnabled
                     onClicked: bridge.setLoudness(!bridge.loudnessEnabled)
-                    onRightClicked: loudnessWindow.visible = true
+                    onRightClicked: root.openToolWindow("loudness")
+                }
+                QuickButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: "dial"; tip: "Tone Controls (right-click for settings)"
+                    lit: tone.enabled
+                    onClicked: tone.setEnabled(!tone.enabled)
+                    onRightClicked: root.openToolWindow("tone")
                 }
                 QuickButton {
                     anchors.verticalCenter: parent.verticalCenter
                     icon: "waveform"; tip: "Volume Leveller (right-click for settings)"
                     lit: bridge.levellerEnabled
                     onClicked: bridge.setLevellerEnabled(!bridge.levellerEnabled)
-                    onRightClicked: levellerWindow.visible = true
+                    onRightClicked: root.openToolWindow("leveller")
                 }
                 QuickButton {
                     anchors.verticalCenter: parent.verticalCenter
                     icon: "bassclef"; tip: "Psychoacoustic Bass (right-click for settings)"
                     lit: bridge.psybassEnabled
                     onClicked: bridge.setPsybassEnabled(!bridge.psybassEnabled)
-                    onRightClicked: psybassWindow.visible = true
+                    onRightClicked: root.openToolWindow("psybass")
                 }
                 QuickButton {
                     anchors.verticalCenter: parent.verticalCenter
@@ -265,6 +271,7 @@ Rectangle {
                         id: presetPicker
                         width: parent.width - presetRow.reveal * (presetSave.width + 2)
                         label: "Preset"
+                        labelExtra: optionsButton.width
                         enabled: bridge.connected
                         readonly property var slots: {
                             bridge.presetOccupied; bridge.activePresetSlot
@@ -284,6 +291,24 @@ Rectangle {
                                    ? slots[bridge.activePresetSlot].text : "—"
                         onChosen: if (value !== bridge.activePresetSlot) root.switchPreset(value)
                         onContextMenuRequested: presetMenu.openAt(presetPicker, x, y)
+                    }
+
+                    // What this preset brings back besides its sound
+                    IconButton {
+                        id: optionsButton
+                        x: presetPicker.labelWidth + 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        name: "more"
+                        size: 12
+                        enabled: bridge.connected
+                        opacity: enabled ? 1 : 0.4
+                        help: "Choose what this preset brings back besides its sound"
+                        onClicked: presetOptions.toggleBelow(optionsButton)
+                        PresetOptionsPopup {
+                            id: presetOptions
+                            presetTitle: presetActions.title(bridge.activePresetSlot)
+                            onSaveRequested: presetActions.save()
+                        }
                     }
 
                     Rectangle {
@@ -310,7 +335,7 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.quickSavePreset()
+                            onClicked: presetActions.save()
                         }
                         ToolTip.text: "Save changes to preset " + (bridge.activePresetSlot + 1)
                         ToolTip.visible: saveMouse.containsMouse
@@ -318,7 +343,13 @@ Rectangle {
                     }
                 }
 
-                PresetMenu { id: presetMenu; anchorItem: presetPicker; width: 0; height: 0 }
+                PresetMenu {
+                    id: presetMenu
+                    anchorItem: presetPicker
+                    actions: presetActions
+                    width: 0; height: 0
+                    onOptionsRequested: presetOptions.openBelow(optionsButton)
+                }
 
                 SidebarPicker {
                     id: sourcePicker
@@ -335,10 +366,11 @@ Rectangle {
                     }
                     onChosen: bridge.setInputSource(value)
                     // Rename the live source (macOS sourceContextMenu); nothing
-                    // on firmware without source names
+                    // on firmware without source names, or for a source the
+                    // device keeps no name for (AirPlay, VBAN)
                     onContextMenuRequested: {
-                        if (!bridge.sourceNamesSupported) return
                         var src = bridge.inputSource
+                        if (!bridge.sourceNamesSupported || src >= bridge.sourceNames.length) return
                         var items = [{ key: "rename", text: "Rename “" + bridge.inputSourceTitle(src) + "”…", icon: "pencil" }]
                         if ((bridge.sourceNames[src] || "") !== "")
                             items.push({ key: "builtIn", text: "Use Built-in Name", icon: "revert" })

@@ -8,6 +8,7 @@
 #include <QPointer>
 #include <QColor>
 #include <array>
+#include <functional>
 
 extern "C" {
 #include "dspi_core.h"
@@ -44,6 +45,8 @@ public:
     const std::array<float, HistoryLength> &history(int series) const { return m_history[series]; }
 
     Q_INVOKABLE void resetWatermarks();
+    // RADIO.VBAN_STATUS SET 1
+    Q_INVOKABLE void clearVbanCounters();
 
 signals:
     void watchingChanged();
@@ -53,12 +56,12 @@ signals:
 private:
     void pollSlow();
     void pollFast();
-    static StatsSlowRead readSlow(FfiCore *core, bool decode, bool rp2350);
+    static StatsSlowRead readSlow(FfiCore *core, bool decode, bool rp2350, int source);
     void applySlow(const StatsSlowRead &r);
     void applyFast(const BufferStats &b);
-    // Over a hub or Wi-Fi: the reads run on a worker, one at a time, each a
-    // second at most, and are dropped if the board changed meanwhile
-    bool remote() const;
+    // The reads run on a worker, one of each kind at a time, each a second at
+    // most, and are dropped if the board changed meanwhile
+    void command(std::function<void()> send, std::function<void()> then);
     void updateTimers();
     void onDeviceChanged();
     bool m_slowInFlight = false, m_fastInFlight = false;

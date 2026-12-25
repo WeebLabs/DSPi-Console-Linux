@@ -1,10 +1,9 @@
 //! Unsaved-changes tracking, as on macOS: a copy of the state taken when it
-//! last matched the active preset (connect, preset load, save to the active
-//! slot, revert, factory reset), and a readable list of what differs since.
-//! Master volume counts only in WITH_PRESET master volume mode, and the
-//! hardware wiring only in WITH_PRESET output config mode, both judged by
-//! the live mode.
+//! last matched the active preset (the device says when, STORE.SAVE_STATE),
+//! and a readable list of what differs since. Only what a preset stores is
+//! listed: its sound, its options, and with the option for it its wiring.
 
+use crate::tone_response::bass_name;
 use crate::protocol::*;
 use crate::state::DspState;
 use crate::types::*;
@@ -29,7 +28,7 @@ fn on(b: bool) -> &'static str {
     if b { "enabled" } else { "disabled" }
 }
 
-fn channel_label(s: &DspState, wire: usize) -> String {
+pub(crate) fn channel_label(s: &DspState, wire: usize) -> String {
     let name = name_from_bytes(&s.channel_names[wire]);
     if !name.is_empty() {
         return name;
@@ -39,6 +38,13 @@ fn channel_label(s: &DspState, wire: usize) -> String {
         return match wire { 0 => "USB L".into(), 1 => "USB R".into(), n => format!("Input {}", n + 1) };
     }
     format!("Output {}", wire - ins + 1)
+}
+
+/// The name the firmware gives output `i` for its slot's type
+/// (`get_default_channel_name`).
+fn default_output_name(s: &DspState, i: usize) -> String {
+    let kind = match s.output_types.get(i / 2) { Some(1) => "I2S", Some(2) => "PWM", _ => "SPDIF" };
+    format!("{kind} {} {}", i / 2 + 1, if i % 2 == 0 { "L" } else { "R" })
 }
 
 fn same_filter(a: &FilterParams, b: &FilterParams) -> bool {
@@ -132,16 +138,16 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
     let outs = n.num_output_channels as usize;
     let labels = ["L", "R", "FC", "LFE", "BL", "BR", "SL", "SR"];
 
+    if o.links != n.links {
+        c.push("Channel links changed".into());
+    }
+
     // Global
     for i in 0..ins.min(MAX_INPUTS) {
         if o.input_preamp_db[i] != n.input_preamp_db[i] {
             let l = labels.get(i).map(|s| s.to_string()).unwrap_or(format!("In {}", i + 1));
             c.push(format!("Preamp {l}: {} → {}", db(o.input_preamp_db[i]), db(n.input_preamp_db[i])));
         }
-    }
-    if n.master_volume_mode == 1 && o.master_volume_db != n.master_volume_db {
-        let mv = |v: f32| if v <= -128.0 { "-∞ dB".to_string() } else { db(v) };
-        c.push(format!("Master Volume: {} → {}", mv(o.master_volume_db), mv(n.master_volume_db)));
     }
     if o.bypass != n.bypass {
         c.push(format!("Master EQ bypass: {} → {}", if o.bypass { "on" } else { "off" }, if n.bypass { "on" } else { "off" }));
@@ -155,8 +161,30 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
     if o.loudness_ref_spl != n.loudness_ref_spl {
         c.push(format!("Loudness ref SPL: {} → {}", val(o.loudness_ref_spl), val(n.loudness_ref_spl)));
     }
+    if o.loudness_treble != n.loudness_treble {
+        let t = |b: bool| if b { "On" } else { "Off" };
+        c.push(format!("Loudness treble: {} → {}", t(o.loudness_treble), t(n.loudness_treble)));
+    }
     if o.loudness_intensity != n.loudness_intensity {
         c.push(format!("Loudness intensity: {}% → {}%", val(o.loudness_intensity), val(n.loudness_intensity)));
+    }
+
+    // Tone
+    if o.tone_enabled != n.tone_enabled { c.push(format!("Tone: {}", on(n.tone_enabled))); }
+    if o.tone_mode != n.tone_mode {
+        let mode = |m: u8| ["Standard", "Quad 33", "Quad 34"][m.min(2) as usize];
+        c.push(format!("Tone mode: {} → {}", mode(o.tone_mode), mode(n.tone_mode)));
+    }
+    if o.tone_output_mask != n.tone_output_mask {
+        c.push(format!("Tone outputs: 0x{:04X} → 0x{:04X}", o.tone_output_mask, n.tone_output_mask));
+    }
+    let positions = o.tone_mode == TONE_MODE_QUAD34 && n.tone_mode == TONE_MODE_QUAD34;
+    for (label, a, b) in [("bass", o.tone_bass_db, n.tone_bass_db), ("treble", o.tone_treble_db, n.tone_treble_db),
+                          ("tilt", o.tone_tilt_db, n.tone_tilt_db)] {
+        if a != b {
+            let show = if positions && label == "bass" { bass_name } else { db };
+            c.push(format!("Tone {label}: {} → {}", show(a), show(b)));
+        }
     }
 
     // Crossfeed
@@ -196,20 +224,20 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
     if a != b { c.push(format!("Subharmonic Synthesizer: {}", on(b != 0.0))); }
     let (a, b) = sh(SUBHARM_PARAM_MASK);
     if a != b { c.push(format!("Subharm outputs: 0x{:04X} → 0x{:04X}", a as u32, b as u32)); }
-    let level = |v: f32| if v <= -30.0 { "Off".to_string() } else { db(v) };
+    let level = |v: f32| if v <= -30.0 { "off".to_string() } else { format!("{} dB", val(v)) };
     for (name, i) in [("Subharm 24-36 Hz", SUBHARM_PARAM_LOW), ("Subharm 36-56 Hz", SUBHARM_PARAM_HIGH),
                       ("Subharm 56-80 Hz", SUBHARM_PARAM_TOP)] {
         let (a, b) = sh(i);
         if a != b { c.push(format!("{name}: {} → {}", level(a), level(b))); }
     }
-    let select = |v: f32| match v as i32 { 1 => "Percussive", 2 => "Sustained", _ => "All material" };
+    let select = |v: f32| match v as i32 { 1 => "percussive", 2 => "sustained", _ => "all material" };
     let (a, b) = sh(SUBHARM_PARAM_SELECT);
     if a != b { c.push(format!("Subharm selectivity: {} → {}", select(a), select(b))); }
     let (a, b) = sh(SUBHARM_PARAM_DEPTH);
     if a != b { c.push(format!("Subharm selectivity depth: {}% → {}%", val(a), val(b))); }
     let (a, b) = sh(SUBHARM_PARAM_HOLD);
     if a != b { c.push(format!("Subharm selectivity hold: {} ms → {} ms", val(a), val(b))); }
-    let ceiling = |v: f32| if v >= 0.0 { "Off".to_string() } else { db(v) };
+    let ceiling = |v: f32| if v >= 0.0 { "off".to_string() } else { format!("{} dBFS", val(v)) };
     let (a, b) = sh(SUBHARM_PARAM_CEILING);
     if a != b { c.push(format!("Subharm sub ceiling: {} → {}", ceiling(a), ceiling(b))); }
     let (a, b) = sh(SUBHARM_PARAM_LINK);
@@ -248,36 +276,6 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
             let unit = if unit == "%" { "" } else { unit };
             c.push(format!("{name}: {}{sep}{unit} → {}{sep}{unit}", val(a), val(b)));
         }
-    }
-
-    // Output limiters (part of the preset only with the hardware config)
-    if n.output_config_mode == 1 {
-        for i in 0..outs.min(MAX_OUTPUTS) {
-            let name = channel_label(n, ins + i);
-            if o.limiter_enabled[i] != n.limiter_enabled[i] { c.push(format!("{name} limiter: {}", on(n.limiter_enabled[i]))); }
-            if o.limiter_threshold_db[i] != n.limiter_threshold_db[i] {
-                c.push(format!("{name} limiter threshold: {:.1} → {:.1} dBFS", o.limiter_threshold_db[i], n.limiter_threshold_db[i]));
-            }
-            if o.limiter_release_ms[i] != n.limiter_release_ms[i] {
-                c.push(format!("{name} limiter release: {} ms → {} ms", val(o.limiter_release_ms[i]), val(n.limiter_release_ms[i])));
-            }
-            if o.limiter_link_group[i] != n.limiter_link_group[i] {
-                let g = |v: u8| if v == 0 { "Unlinked".to_string() } else { format!("Group {v}") };
-                c.push(format!("{name} limiter link: {} → {}", g(o.limiter_link_group[i]), g(n.limiter_link_group[i])));
-            }
-        }
-    }
-
-    // AC-3 / DTS decode settings: output_config_mode, as the limiter above
-    // (macOS PresetSnapshot "Decode")
-    if n.output_config_mode == 1 && o.decode_config() != n.decode_config() {
-        let ((oe, od, on_), (ne, nd, nn)) = (o.decode_config(), n.decode_config());
-        let drc = |v: u8| ["Off", "Full", "Half"][v.min(2) as usize];
-        let dn = |v: u8| if v == 1 { "apply" } else { "ignore" };
-        let onoff = |b: bool| if b { "on" } else { "off" };
-        if oe != ne { c.push(format!("AC-3 / DTS decoding: {} → {}", onoff(oe), onoff(ne))); }
-        if od != nd { c.push(format!("AC-3 dynamic range control: {} → {}", drc(od), drc(nd))); }
-        if on_ != nn { c.push(format!("Dialogue normalisation: {} → {}", dn(on_), dn(nn))); }
     }
 
     // Stereo upmixer, both profiles; then the spatializer (macOS
@@ -357,83 +355,33 @@ pub fn diff(o: &DspState, n: &DspState) -> Vec<String> {
         }
     }
 
-    // Channel names. Changing an output's type makes the firmware rename its
-    // channels that are still at their default: a consequence, not an edit
-    let types_changed = o.output_types != n.output_types;
+    // Channel names. The firmware renames an output still at its default when
+    // its type changes: a consequence, not an edit
     for w in 0..(ins + outs).min(MAX_CHANNELS) {
-        if o.channel_names[w] != n.channel_names[w] && !(types_changed && w >= ins) {
-            c.push(format!("'{}' → '{}'", name_from_bytes(&o.channel_names[w]), name_from_bytes(&n.channel_names[w])));
+        let (a, b) = (name_from_bytes(&o.channel_names[w]), name_from_bytes(&n.channel_names[w]));
+        let follows = w >= ins && a == default_output_name(o, w - ins) && b == default_output_name(n, w - ins);
+        if a != b && !follows {
+            c.push(format!("'{a}' → '{b}'"));
         }
     }
 
-    // Hardware configuration, when it travels with the preset
-    if n.output_config_mode == 1 {
-        let pins = (0..MAX_PHYSICAL_OUTPUTS)
-            .filter(|&i| o.output_pins[i] != n.output_pins[i] || o.output_pins_r[i] != n.output_pins_r[i])
-            .count();
-        if pins > 0 { c.push(format!("{pins} pin assignment{} changed", if pins == 1 { "" } else { "s" })); }
-        let types = (0..4).filter(|&i| o.output_types[i] != n.output_types[i]).count();
-        if types > 0 { c.push(format!("{types} output type{} changed", if types == 1 { "" } else { "s" })); }
-        let levels = (0..MAX_PHYSICAL_OUTPUTS).filter(|&i| o.pwm_levels[i] != n.pwm_levels[i]).count();
-        if levels > 0 { c.push(format!("{levels} PWM quality level{} changed", if levels == 1 { "" } else { "s" })); }
-        if o.input_enable_mask & INPUT_ENABLE_I2S != n.input_enable_mask & INPUT_ENABLE_I2S {
-            c.push(format!("I2S input: {}", on(n.input_enable_mask & INPUT_ENABLE_I2S != 0)));
-        }
-        // macOS PresetSnapshot: the block switch, then the count
-        if o.input_enable_mask & INPUT_ENABLE_SPDIF != n.input_enable_mask & INPUT_ENABLE_SPDIF {
-            c.push(format!("S/PDIF input: {}", on(n.input_enable_mask & INPUT_ENABLE_SPDIF != 0)));
-        }
-        if o.spdif_rx_count.clamp(1, 4) != n.spdif_rx_count.clamp(1, 4) {
-            c.push(format!("S/PDIF inputs: {} → {}", o.spdif_rx_count.clamp(1, 4), n.spdif_rx_count.clamp(1, 4)));
-        }
-        if o.i2s_bck_pin != n.i2s_bck_pin { c.push(format!("BCK pin: GPIO {} → GPIO {}", o.i2s_bck_pin, n.i2s_bck_pin)); }
-        if o.mck_enabled != n.mck_enabled { c.push(format!("MCK: {}", on(n.mck_enabled))); }
-        if o.mck_pin != n.mck_pin { c.push(format!("MCK pin: GPIO {} → GPIO {}", o.mck_pin, n.mck_pin)); }
-        if o.mck_multiplier != n.mck_multiplier {
-            c.push(format!("MCK multiplier: {}x → {}x", 128u32 << o.mck_multiplier.min(1), 128u32 << n.mck_multiplier.min(1)));
-        }
-        if o.spdif_rx_pins[0] != n.spdif_rx_pins[0] {
-            c.push(format!("S/PDIF RX pin: GPIO {} → GPIO {}", o.spdif_rx_pins[0], n.spdif_rx_pins[0]));
-        }
-        for k in 1..4 {
-            if o.spdif_rx_pins[k] != n.spdif_rx_pins[k] {
-                c.push(format!("S/PDIF {} RX pin: GPIO {} → GPIO {}", k + 1, o.spdif_rx_pins[k], n.spdif_rx_pins[k]));
-            }
-        }
-        if o.i2s_input_channels != n.i2s_input_channels {
-            c.push(format!("I2S input channels: {} → {}", o.i2s_input_channels, n.i2s_input_channels));
-        }
-        for p in 0..4 {
-            if o.i2s_rx_pins[p] != n.i2s_rx_pins[p] {
-                c.push(format!("I2S RX pin (pair {}): GPIO {} → GPIO {}", p + 1, o.i2s_rx_pins[p], n.i2s_rx_pins[p]));
-            }
-        }
-        if o.i2s_input_rate != n.i2s_input_rate { c.push("I2S rate changed".into()); }
-        let mode = |v: u8| if v == 1 { "Slave" } else { "Master" };
-        if o.i2s_clock_mode != n.i2s_clock_mode {
-            c.push(format!("I2S clock mode: {} → {}", mode(o.i2s_clock_mode), mode(n.i2s_clock_mode)));
-        }
-        if o.adat_out_enabled != n.adat_out_enabled { c.push(format!("ADAT output: {}", on(n.adat_out_enabled))); }
-        if o.adat_out_pin != n.adat_out_pin { c.push(format!("ADAT pin: GPIO {} → GPIO {}", o.adat_out_pin, n.adat_out_pin)); }
-        if o.adat_input_enabled != n.adat_input_enabled { c.push(format!("ADAT input: {}", on(n.adat_input_enabled))); }
-        if o.adat_input_pin != n.adat_input_pin {
-            let pin = |v: u8| if v == 0xFF { "Not set".to_string() } else { format!("GPIO {v}") };
-            c.push(format!("ADAT input pin: {} → {}", pin(o.adat_input_pin), pin(n.adat_input_pin)));
-        }
-        if o.adat_input_clock_mode != n.adat_input_clock_mode {
-            c.push(format!("ADAT input clock mode: {} → {}", mode(o.adat_input_clock_mode), mode(n.adat_input_clock_mode)));
-        }
+    if o.preset_recall != n.preset_recall {
+        c.push("Preset options changed".into());
     }
-
-    if o.input_source != n.input_source {
+    if o.preset_recall & n.preset_recall & PRESET_RECALL_WIRING != 0 && wiring_record(o) != wiring_record(n) {
+        c.push("Inputs, outputs and pins of this preset changed".into());
+    }
+    // The input, which only a preset that recalls it stores
+    if n.preset_recall & PRESET_RECALL_INPUT != 0 && o.input_source != n.input_source {
         // Named as the sidebar names them now (the user's source names)
         let src = |v: u8| n.source_title(v);
         c.push(format!("Input source: {} → {}", src(o.input_source), src(n.input_source)));
     }
-    if o.lg_sound_sync_enabled != n.lg_sound_sync_enabled {
-        c.push(format!("LG Sound Sync: {}", on(n.lg_sound_sync_enabled)));
-    }
     c
+}
+
+fn wiring_record(s: &DspState) -> Vec<u8> {
+    encode_bulk(s)[OFF_WIRING..OFF_WIRING + wiring::SIZE].to_vec()
 }
 
 impl DspiCore {
@@ -463,32 +411,89 @@ mod tests {
         assert_eq!(ms(1.2346), "1.2346");
     }
 
+    /// Only what a preset stores is an unsaved change; its options decide
+    /// about the input and the wiring.
     #[test]
-    fn diff_reports_edits_and_respects_modes() {
+    fn diff_reports_edits_and_respects_the_preset_options() {
         let mut a = DspState::default();
         a.num_input_channels = 2;
         a.num_output_channels = 4;
+        a.preset_recall = 0;
         let mut b = a.clone();
         assert!(diff(&a, &b).is_empty());
 
         b.input_preamp_db[0] = -3.0;
         b.filters[2][1].gain = 4.0;
         b.output_muted[1] = true;
-        b.master_volume_db = -10.0;     // independent mode: not part of the preset
-        b.output_pins[0] = 9;           // with preset mode by default? judged below
-        b.output_config_mode = 0;
+        b.master_volume_db = -10.0;
+        b.limiter_enabled[0] = !a.limiter_enabled[0];
+        b.decode_config = [0, 2, 0];
+        b.output_pins[0] = 9;
+        b.input_source = 1;
         let lines = diff(&a, &b);
         assert!(lines.contains(&"Preamp L: 0.0 dB → -3.0 dB".to_string()), "{lines:?}");
         assert!(lines.iter().any(|l| l == "1 band changed on Output 1"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Output 2 muted"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.starts_with("Master Volume")));
-        assert!(!lines.iter().any(|l| l.contains("pin assignment")));
+        assert_eq!(lines.len(), 3, "device settings are not the preset's: {lines:?}");
 
-        b.master_volume_mode = 1;
-        b.output_config_mode = 1;
+        (a.preset_recall, b.preset_recall) = (PRESET_RECALL_WIRING, PRESET_RECALL_WIRING);
         let lines = diff(&a, &b);
-        assert!(lines.iter().any(|l| l.starts_with("Master Volume")));
-        assert!(lines.iter().any(|l| l == "1 pin assignment changed"));
+        assert!(lines.iter().any(|l| l == "Inputs, outputs and pins of this preset changed"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Input source")), "{lines:?}");
+        b.preset_recall |= PRESET_RECALL_INPUT;
+        let lines = diff(&a, &b);
+        assert!(lines.iter().any(|l| l == "Preset options changed"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Input source: ")), "{lines:?}");
+    }
+
+    /// macOS ToneTests, ChannelLinksTests: the lines of the new sections.
+    #[test]
+    fn tone_treble_and_links_have_their_lines() {
+        let a = DspState::default();
+        let mut b = a.clone();
+        b.loudness_treble = !a.loudness_treble;
+        b.tone_enabled = true;
+        b.tone_mode = TONE_MODE_QUAD34;
+        b.tone_bass_db = 6.0;
+        b.links[0] = ChannelLink { channels: 3, settings: LINK_S_GAIN, ..Default::default() };
+        let lines = diff(&a, &b);
+        assert_eq!(lines, ["Channel links changed", "Loudness treble: On → Off", "Tone: enabled",
+                           "Tone mode: Standard → Quad 34", "Tone bass: 0.0 dB → 6.0 dB"]);
+        let mut c = b.clone();
+        c.tone_bass_db = 0.0;
+        assert_eq!(diff(&b, &c), [format!("Tone bass: {} → {}", bass_name(6.0), bass_name(0.0))]);
+    }
+
+    /// macOS PresetSnapshot.diff: a rename that follows an output's type is
+    /// no edit; the user's own is, also beside one.
+    #[test]
+    fn renames_that_follow_a_type_change_are_not_edits() {
+        let mut a = DspState::default();
+        (a.num_input_channels, a.num_output_channels) = (2, 4);
+        for (w, n) in ["USB 1", "USB 2", "SPDIF 1 L", "SPDIF 1 R", "SPDIF 2 L", "SPDIF 2 R"].iter().enumerate() {
+            a.channel_names[w] = name_to_bytes(n);
+        }
+        let mut b = a.clone();
+        b.output_types[0] = 1;
+        b.channel_names[2] = name_to_bytes("I2S 1 L");
+        b.channel_names[3] = name_to_bytes("Woofer");
+        b.channel_names[5] = name_to_bytes("Tweeter");
+        assert_eq!(diff(&a, &b), ["'SPDIF 1 R' → 'Woofer'", "'SPDIF 2 R' → 'Tweeter'"]);
+    }
+
+    /// The subharm lines as macOS words them.
+    #[test]
+    fn subharm_levels_read_as_on_macos() {
+        let mut a = DspState::default();
+        a.subharm[SUBHARM_PARAM_LOW as usize] = -30.0;
+        a.subharm[SUBHARM_PARAM_CEILING as usize] = 0.0;
+        a.subharm[SUBHARM_PARAM_SELECT as usize] = 0.0;
+        let mut b = a.clone();
+        b.subharm[SUBHARM_PARAM_LOW as usize] = -12.0;
+        b.subharm[SUBHARM_PARAM_CEILING as usize] = -1.5;
+        b.subharm[SUBHARM_PARAM_SELECT as usize] = 1.0;
+        assert_eq!(diff(&a, &b), ["Subharm 24-36 Hz: off → -12 dB", "Subharm selectivity: all material → percussive",
+                                  "Subharm sub ceiling: off → -1.5 dBFS"]);
     }
 
     /// The 1.1.7 layout: 8 inputs and 8 outputs (RP2350), both upmix
@@ -496,9 +501,12 @@ mod tests {
     #[test]
     fn diff_covers_eight_in_eight_out_and_the_new_sections() {
         let mut a = DspState::default();
-        decode_bulk(include_bytes!("testdata/v38_rp2350.bin"), &mut a).unwrap();
+        decode_bulk(include_bytes!("testdata/v42_rp2350.bin"), &mut a).unwrap();
         a.channel_names = [[0; CHANNEL_NAME_LEN]; MAX_CHANNELS];
         assert_eq!((a.num_input_channels, a.num_output_channels), (8, 8));
+        let mut p = crate::upmix::profiles(&a);
+        (p[1].src_a, p[1].src_b) = (2, 3);
+        crate::upmix::set_profiles(&mut a, &p);
         let mut b = a.clone();
         assert!(diff(&a, &b).is_empty());
         b.input_preamp_db[7] = -2.0;
@@ -507,7 +515,7 @@ mod tests {
         b.output_muted[7] = true;
         b.matrix_routing[7][7] = !a.matrix_routing[7][7];
         let mut p = crate::upmix::profiles(&b);
-        p[1].src_a = 4;
+        (p[1].src_a, p[1].src_b) = (4, 3);
         p[1].routes[6].out_mask ^= 0x80;
         p[0].back_offset_ms = 5.0;
         crate::upmix::set_profiles(&mut b, &p);
@@ -525,24 +533,5 @@ mod tests {
         assert!(has(&format!("Upmixer profile 1: back offset {} ms → 5 ms", val(a.upmix_v2[4..8].try_into().map(f32::from_le_bytes).unwrap()))), "{lines:?}");
         assert!(has("Spatializer mode: Width → Crosstalk Cancellation"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Spatializer speaker span: ") && l.ends_with("→ 20°")), "{lines:?}");
-    }
-
-    /// Decode settings travel with the preset only with the hardware config
-    /// (macOS PresetSnapshot "Decode" lines).
-    #[test]
-    fn decode_lines_follow_output_config_mode() {
-        let mut a = DspState::default();
-        decode_bulk(include_bytes!("testdata/v38_rp2350.bin"), &mut a).unwrap();
-        a.decode_config_p1 = [2, 2, 2]; // on, full, apply
-        let mut b = a.clone();
-        b.decode_config_p1 = [1, 3, 1]; // off, half, ignore
-        b.output_config_mode = 0;
-        assert!(!diff(&a, &b).iter().any(|l| l.contains("AC-3") || l.contains("Dialogue")));
-        b.output_config_mode = 1;
-        a.output_config_mode = 1;
-        let lines = diff(&a, &b);
-        for want in ["AC-3 / DTS decoding: on → off", "AC-3 dynamic range control: Full → Half", "Dialogue normalisation: apply → ignore"] {
-            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
-        }
     }
 }

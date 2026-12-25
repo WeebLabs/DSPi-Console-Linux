@@ -91,13 +91,36 @@ AppWindow {
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.08) }
     }
 
+    // Why nothing arrives, when the device's notifications can't be read
+    Item {
+        id: errorStrip
+        anchors.bottom: parent.bottom
+        width: parent.width
+        height: visible ? 30 : 0
+        visible: monitor.error !== ""
+        Rectangle { width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.08) }
+        Icon { id: errorIcon; x: 12; anchors.verticalCenter: parent.verticalCenter; name: "warning"; size: 14; color: "#ff453a" }
+        Text {
+            textFormat: Text.PlainText
+            anchors.left: errorIcon.right
+            anchors.leftMargin: 8
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            text: monitor.error
+            font.pixelSize: 12
+            color: "#ff6961"
+        }
+    }
+
     // Hidden helper for the clipboard
     TextEdit { id: clip; visible: false }
 
     ListView {
         id: list
         anchors.top: toolbar.bottom
-        anchors.bottom: parent.bottom
+        anchors.bottom: errorStrip.top
         width: parent.width
         clip: true
         model: monitor

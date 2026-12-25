@@ -8,15 +8,14 @@
 
 class DSPiBridge;
 
-// Device backup and restore (.dspibackup, the Windows Console's format):
-// File › Export › Device Backup and File › Import › Device Backup. The run
+// Device backup and restore (.dspibackup, the format the Consoles share):
+// File › Back Up Device and File › Restore Device from Backup. The run
 // itself is the core's (dspi_backup_*), on a core thread; this polls its
 // progress while it runs, writes the backup file when it ends, and hands the
-// outcome to the QML dialogs (Windows MainWindow.Backup.cs).
+// outcome to the QML dialogs (macOS DeviceBackupActions.swift).
 //
-// While a run holds the device (`running`) the rest of the app is gated as
-// Windows gates it (MainWindow.DeviceFlowGate.cs): other windows are inert,
-// shortcuts are turned away. While any of its dialogs are up as well
+// While a run holds the device (`running`) the rest of the app is gated: other
+// windows are inert, shortcuts are turned away. While any of its dialogs are up as well
 // (`busy`) the menu items are off and the app cannot be quit.
 class BackupController : public QObject
 {
@@ -40,17 +39,20 @@ public:
     QString status() const { return m_status; }
     bool cancelling() const { return m_cancelling; }
 
-    // "DSPi Backup Living Room 2026-12-10": the board's name, or the tail of
-    // its serial when it has none, made safe for a file name
+    // "Living Room Backup 2026-12-10", "DSPi" where the board has no name;
+    // made safe for a file name
     Q_INVOKABLE QString suggestedFileName() const;
+
+    // What to ask or say before a run (dspi_backup_check_json)
+    Q_INVOKABLE QVariantMap check() const;
 
     // Back up the connected device to `file` (written only once the backup
     // is complete). False if a run is going or nothing is connected.
     Q_INVOKABLE bool startBackup(const QUrl &file);
 
     // What a backup file holds, for the restore options dialog: the core's
-    // inspect JSON plus {error, provenance, warning}. Keeps the file's text
-    // for startRestore.
+    // inspect JSON plus {error, provenance}. Keeps the file's text for
+    // startRestore.
     Q_INVOKABLE QVariantMap inspect(const QUrl &file);
 
     // Restore the inspected file with DSPI_BACKUP_RESTORE_* options.

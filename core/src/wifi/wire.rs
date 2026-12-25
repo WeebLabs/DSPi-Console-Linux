@@ -716,7 +716,11 @@ pub struct ControlConflict {
 }
 
 impl ControlConflict {
-    pub fn message(&self, device_name: &str) -> String {
+    /// Names the device when its name is known, else says "this DSPi".
+    pub fn message(&self, device_name: Option<&str>) -> String {
+        let Some(device_name) = device_name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return self.problem.user_message();
+        };
         let who = self.problem.holder_name().unwrap_or("another controller");
         if self.problem.kind == AccessKind::ControlTaken {
             format!("Disconnected from {device_name} because {who} took control.")
@@ -972,9 +976,11 @@ mod tests {
         assert_eq!(AccessProblem::in_use(None).naming(Some("Bo")).holder.as_deref(), Some("Bo"));
         assert_eq!(AccessProblem::TOKEN_REJECTED.naming(Some("Bo")).holder, None);
         let c = ControlConflict { serial: "S".into(), problem: AccessProblem::control_taken(Some("Ann".into())) };
-        assert_eq!(c.message("Kitchen"), "Disconnected from Kitchen because Ann took control.");
+        assert_eq!(c.message(Some("Kitchen")), "Disconnected from Kitchen because Ann took control.");
         let c = ControlConflict { serial: "S".into(), problem: AccessProblem::in_use(None) };
-        assert_eq!(c.message("Kitchen"), "Kitchen is in use by another controller.");
+        assert_eq!(c.message(Some("Kitchen")), "Kitchen is in use by another controller.");
+        assert_eq!(c.message(Some(" ")), "This DSPi is in use by another controller.");
+        assert_eq!(c.message(None), "This DSPi is in use by another controller.");
         assert_eq!(take_control_help(None), "Disconnects the other controller and controls this DSPi from this computer.");
         // No copy says Mac or PC.
         for p in [AccessProblem::TOKEN_REJECTED, AccessProblem::OPEN_MODE_OFF, AccessProblem::CONTROL_DISABLED] {
@@ -996,7 +1002,7 @@ mod tests {
         // SET_USB_ONLY: the SET only.
         assert!(is_refused_over_wifi(&vc::RADIO::CTRL_CONFIG, true));
         assert!(!is_refused_over_wifi(&vc::RADIO::CTRL_CONFIG, false));
-        assert!(is_refused_over_wifi(&vc::RADIO::BT_CONFIG, true));
+        assert!(is_refused_over_wifi(&vc::RADIO::WL_SOURCES, true));
         // Wired only: the bootloader.
         assert!(is_refused_over_wifi(&vc::SYS::ENTER_BOOTLOADER, true));
         // Ordinary controls go.

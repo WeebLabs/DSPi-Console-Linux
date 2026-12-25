@@ -124,7 +124,7 @@ Popup {
         contentHeight: list.implicitHeight
         interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
-        ScrollIndicator.vertical: ScrollIndicator {}
+        ScrollBar.vertical: ScrollBar {}
         Keys.onUpPressed: menu.current = (menu.current <= 0 ? menu.categories.length : menu.current) - 1
         Keys.onDownPressed: menu.current = (menu.current + 1) % menu.categories.length
         Keys.onRightPressed: menu.openSub(menu.current, true)

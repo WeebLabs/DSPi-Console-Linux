@@ -27,27 +27,34 @@ AppWindow {
     readonly property bool shown: visible && visibility !== Window.Minimized
     // 0 curves, 1 bars, 2 both; follows the page's switches each time it opens
     property int mode: 0
+    // By side and channel: the inputs' and the outputs' are apart
     property var hiddenChannels: []
-    readonly property var visibleChannels: sel.channels.filter(function (c) { return hiddenChannels.indexOf(c) < 0 })
+    function keyOf(c) { return sel.tap + ":" + c }
+    readonly property var visibleChannels: sel.channels.filter(function (c) { return hiddenChannels.indexOf(keyOf(c)) < 0 })
+    // Neither curves nor bars on the page: nothing asks the device for data
+    readonly property bool switchedOff: !!app && !app.rtaShowGraph && !app.rtaShowBars
 
     onVisibleChanged: if (visible && app) mode = app.rtaShowGraph && app.rtaShowBars ? 2 : app.rtaShowBars ? 1 : 0
-    onSelChanged: hiddenChannels = hiddenChannels.filter(function (c) { return sel.channels.indexOf(c) >= 0 })
 
     SpectrumRequest {
         controller: rta
-        active: win.shown && win.following
+        active: win.shown && win.following && !win.switchedOff
         tap: win.own.tap
         channels: win.own.channels
-        bins: win.mode !== 1 && win.own.channels.length === 1
+        bins: win.mode !== 1
     }
 
-    component Stat: Text { font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); visible: rta.running }
+    // A channel that leaves the selection forgets it was hidden here
+    onSelChanged: {
+        var h = hiddenChannels.filter(function (k) { return sel.channels.some(function (c) { return keyOf(c) === k }) })
+        if (h.length !== hiddenChannels.length) hiddenChannels = h
+    }
 
     function colorOf(c) { return bridge.channelColor(rta.appChannel(sel.tap, c)) }
-    function nameOf(c) { return bridge.channelName(rta.appChannel(sel.tap, c)) }
+    function nameOf(c) { bridge.namesRevision; return bridge.channelName(rta.appChannel(sel.tap, c)) }
     function toggleHidden(c) {
-        var h = hiddenChannels.slice(), i = h.indexOf(c)
-        if (i >= 0) h.splice(i, 1); else h.push(c)
+        var h = hiddenChannels.slice(), k = keyOf(c), i = h.indexOf(k)
+        if (i >= 0) h.splice(i, 1); else h.push(k)
         hiddenChannels = h
     }
 
@@ -67,7 +74,7 @@ AppWindow {
                 spacing: 10
                 Text {
                     textFormat: Text.PlainText
-                    text: !win.app || win.app.onDashboard ? "Dashboard" : bridge.channelName(win.app.openChannelId)
+                    text: !win.app || win.app.onDashboard ? "Dashboard" : (bridge.namesRevision, bridge.channelName(win.app.openChannelId))
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
@@ -93,7 +100,7 @@ AppWindow {
                         Repeater {
                             model: win.sel.channels
                             Item {
-                                readonly property bool hidden: win.hiddenChannels.indexOf(modelData) >= 0
+                                readonly property bool hidden: win.hiddenChannels.indexOf(win.keyOf(modelData)) >= 0
                                 width: chipRow.width
                                 height: parent.height
                                 Row {
@@ -132,7 +139,13 @@ AppWindow {
                     Layout.preferredWidth: 180
                     height: 24
                     model: ["Curves", "Bars", "Both"]
+                    enabled: !win.switchedOff
+                    opacity: enabled ? 1 : 0.4
                     currentIndex: win.mode
+                    HoverHandler { id: modeHover }
+                    ToolTip.visible: modeHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: "How this window draws the page's spectrum. It does not change the main window."
                     onActivated: win.mode = index
                 }
             }
@@ -149,9 +162,12 @@ AppWindow {
 
             readonly property string notice: !rta.supported ? (bridge.connected ? "This firmware has no spectrum analyser" : "Connect a DSPi to see its spectrum")
                 : win.sel.channels.length === 0 ? "No channels selected"
+                : win.switchedOff ? "Spectrum switched off"
                 : win.visibleChannels.length === 0 ? "Every channel is hidden in this window" : ""
             readonly property string noticeDetail: !rta.supported ? ""
-                : win.sel.channels.length === 0 ? "Pick channels with the gear on the response graph." : ""
+                : win.sel.channels.length === 0 ? "Pick channels with the gear on the response graph."
+                : win.switchedOff ? "Switch on FFT Graph or RTA Bars with the gear on the response graph."
+                : win.visibleChannels.length === 0 ? "Click a channel name above to show it again." : ""
 
             Column {
                 visible: body.notice !== ""
@@ -305,15 +321,29 @@ AppWindow {
                     Rectangle { width: 6; height: 6; radius: 3; color: isMacOS ? (rta.running ? MacColors.green : MacColors.opacity(MacColors.secondaryLabel, 0.5)) : rta.running ? "#32d74b" : Qt.rgba(1, 1, 1, 0.3); anchors.verticalCenter: parent.verticalCenter }
                     Text { textFormat: Text.PlainText; text: rta.running ? "Running" : "Idle"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55) }
                 }
-                Stat {
-                    text: rta.liveCount + (rta.liveCount === 1 ? " channel" : " channels") + ", each refreshed every "
-                          + Math.round(rta.refreshMs) + " ms"
+                // Gives way to what stands at the right end
+                Text {
+                    id: stats
+                    objectName: "rtaStats"
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    font.pixelSize: 11
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+                    readonly property var parts: !rta.running ? [] : [
+                        rta.liveCount + (rta.liveCount === 1 ? " channel" : " channels") + ", each refreshed every " + Math.round(rta.refreshMs) + " ms",
+                        rta.framesPerSecond > 0 ? rta.framesPerSecond + " frames/s" : "",
+                        rta.transformUs > 0 ? "transform " + rta.transformUs + " µs" : "",
+                        rta.mainLoopPercent > 0 ? "main loop " + rta.mainLoopPercent.toFixed(1) + "%" : "",
+                        rta.bassPercent > 0 ? "bass " + (rta.bassSaturated ? "≥" : "") + rta.bassPercent.toFixed(2) + "%" : ""
+                    ].filter(function (p) { return p !== "" })
+                    text: parts.join("    ")
+                    HoverHandler { id: statsHover }
+                    ToolTip.visible: statsHover.hovered && parts.length > 0
+                    ToolTip.delay: 600
+                    ToolTip.text: (truncated ? parts.join("\n") + "\n\n" : "")
+                        + "Bass: processing time summed across both cores. Already included in the audio CPU meters; ≥ means the counter is saturated."
                 }
-                Stat { text: rta.framesPerSecond + " frames/s" }
-                Stat { text: "transform " + rta.transformUs + " µs" }
-                Stat { text: "main loop " + rta.mainLoopPercent.toFixed(1) + "%" }
-                Stat { text: "bass " + (rta.bassSaturated ? "≥" : "") + rta.bassPercent.toFixed(2) + "%" }
-                Item { Layout.fillWidth: true }
                 // Another console drives the analyser (macOS RtaStatusBar);
                 // a refused configuration still outranks it
                 RtaFollowingRow {
@@ -325,8 +355,6 @@ AppWindow {
                     visible: rta.configRejected || dspiLink.rtaSharing.following !== true
                     readonly property bool shaded: win.mode !== 0 && rta.running && rta.appliedOrder < rta.orderMax && rta.lowestShadedHz > 0
                     font.pixelSize: 11
-                    elide: Text.ElideLeft
-                    Layout.maximumWidth: 320
                     color: isMacOS ? (rta.configRejected || shaded ? MacColors.orange : MacColors.secondaryLabel) : rta.configRejected || shaded ? "#ff9f0a" : Qt.rgba(1, 1, 1, 0.4)
                     text: rta.configRejected ? "Device refused this configuration"
                         : shaded ? "Bands up to " + rta.lowestShadedHz + " Hz need a larger transform size in Settings"

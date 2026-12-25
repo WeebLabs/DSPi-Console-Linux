@@ -11,7 +11,7 @@ Column {
     property string unit: ""
     property string caption: ""
     property string subtitle: ""      // grey line under the label
-    property string tip: ""           // tooltip on the label
+    property string tip: ""           // tooltip over the whole row
     property real offAt: NaN          // value shown as "Off"
     property string leftHint: ""      // optional slider end labels
     property string rightHint: ""
@@ -20,6 +20,7 @@ Column {
     property real to: 100
     property real stepSize: 0.1
     property int decimals: 1
+    property real wheelStep: stepSize
     property var defaultValue: undefined
     readonly property real displayValue: slider.pressed ? slider.value : value
     signal liveChanged(real v)
@@ -27,6 +28,11 @@ Column {
 
     spacing: 4
     width: parent ? parent.width : 300
+
+    HoverHandler { id: rowHover; enabled: row.tip !== "" }
+    ToolTip.visible: rowHover.hovered && !slider.pressed && row.tip !== ""
+    ToolTip.delay: 700
+    ToolTip.text: row.tip
 
     Item {
         width: parent.width
@@ -39,15 +45,6 @@ Column {
                 text: row.label
                 font.pixelSize: 13
                 color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
-                MouseArea {
-                    id: labelHover
-                    anchors.fill: parent
-                    hoverEnabled: row.tip !== ""
-                    acceptedButtons: Qt.NoButton
-                }
-                ToolTip.visible: labelHover.containsMouse
-                ToolTip.delay: 500
-                ToolTip.text: row.tip
             }
             Text {
                 textFormat: Text.PlainText
@@ -68,7 +65,7 @@ Column {
             minValue: row.from
             maxValue: row.to
             offAt: row.offAt
-            wheelStep: row.stepSize
+            wheelStep: row.wheelStep
             onValueEdited: row.committed(newValue)
         }
     }

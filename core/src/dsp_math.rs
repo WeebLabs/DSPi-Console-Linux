@@ -343,14 +343,48 @@ pub fn compute_phase_curve(filters: &[FilterParams], unwrap: bool) -> [f64; MAGN
     out
 }
 
-/// Quantize gain to 0.1 dB, mapping −0.0 to 0.0.
+/// Quantize an input trim or output gain to 0.1 dB as the macOS Console does,
+/// mapping −0.0 to 0.0.
 pub fn quantize_gain(db: f32) -> f32 {
-    let val = (db * 10.0).round() / 10.0;
+    // + 0.0 turns −0.0 into 0.0
+    (db * 10.0).round() / 10.0 + 0.0
+}
+
+/// A matrix crosspoint keeps the two decimals its field takes.
+pub fn quantize_route_gain(db: f32) -> f32 {
+    (db * 100.0).round() / 100.0 + 0.0
+}
+
+/// Quantize a band's gain to 0.001 dB, the precision the band row shows, so the
+/// value the device echoes back is the one that was sent. A Linkwitz
+/// Transform's gain is fp in Hz and takes the same grid. Maps −0.0 to 0.0.
+pub fn quantize_band_gain(db: f32) -> f32 {
+    let val = (db * 1000.0).round() / 1000.0;
     if val == 0.0 {
         0.0
     } else {
         val
     }
+}
+
+/// The band as another type, keeping frequency, Q and gain. Only a Linkwitz
+/// Transform differs: its gain is fp in Hz and its Qp the target Q, so carrying
+/// dB across would turn +6 dB into fp = 6 Hz. Entering one starts it neutral
+/// (fp = f0, Qp = Q0, f0 and Q0 in range); leaving one drops fp back to 0 dB.
+pub fn retype_band(p: FilterParams, new_type: u8) -> FilterParams {
+    let mut n = p;
+    n.filter_type = new_type;
+    let was = p.filter_type == FILTER_LINKWITZ_TRANSFORM;
+    let is = new_type == FILTER_LINKWITZ_TRANSFORM;
+    if is && !was {
+        n.freq = p.freq.max(10.0);
+        n.q = p.q.clamp(0.1, 20.0);
+        n.gain = n.freq;
+        n.qp = n.q;
+    } else if was && !is {
+        n.gain = 0.0;
+    }
+    n
 }
 
 /// Quantize delay to 0.0001 ms (as the Windows Console does), mapping −0.0 to 0.0.
@@ -369,6 +403,25 @@ mod tests {
 
     fn band(t: u8, freq: f32, q: f32, gain: f32) -> FilterParams {
         FilterParams { filter_type: t, freq, q, gain, ..Default::default() }
+    }
+
+    /// Hz and dB mean different things in a Linkwitz band's gain field, so a
+    /// retype never carries one into the other.
+    #[test]
+    fn retyping_a_band_never_turns_hz_into_db() {
+        let peak = band(FILTER_PEAKING, 45.0, 0.9, 6.0);
+        let lt = retype_band(peak, FILTER_LINKWITZ_TRANSFORM);
+        assert_eq!((lt.freq, lt.q, lt.gain, lt.qp), (45.0, 0.9, 45.0, 0.9), "the target starts at the driver: no change in sound");
+        let set = FilterParams { gain: 25.0, qp: 0.5, ..lt };
+        let back = retype_band(set, FILTER_PEAKING);
+        assert_eq!((back.freq, back.q, back.gain), (45.0, 0.9, 0.0), "25 Hz must not become 25 dB");
+        // Within the range the transform takes
+        let low = retype_band(band(FILTER_PEAKING, 5.0, 0.01, 0.0), FILTER_LINKWITZ_TRANSFORM);
+        assert_eq!((low.freq, low.q), (10.0, 0.1));
+        // Every other change keeps the values
+        let shelf = retype_band(peak, FILTER_LOWSHELF);
+        assert_eq!((shelf.freq, shelf.q, shelf.gain), (45.0, 0.9, 6.0));
+        assert_eq!(retype_band(set, FILTER_LINKWITZ_TRANSFORM).gain, 25.0);
     }
 
     #[test]
@@ -479,8 +532,14 @@ mod tests {
 
     #[test]
     fn quantize() {
+        assert_eq!(quantize_band_gain(-3.456), -3.456);
+        assert_eq!(quantize_band_gain(2.00049), 2.0);
+        assert_eq!(quantize_band_gain(-0.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(quantize_gain(3.14), 3.1);
         assert_eq!(quantize_gain(3.15), 3.2);
+        assert_eq!(quantize_route_gain(-12.25), -12.25);
+        assert_eq!(quantize_route_gain(3.146), 3.15);
+        assert_eq!(quantize_route_gain(-0.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(quantize_gain(-0.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(quantize_delay(-0.00002).to_bits(), 0.0f32.to_bits());
         assert_eq!(quantize_delay(0.25), 0.25);

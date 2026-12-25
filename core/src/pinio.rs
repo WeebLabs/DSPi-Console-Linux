@@ -57,6 +57,10 @@ pub struct PinIoConfig {
     /// By slot: the PWM right pin, stored for every slot type.
     pub output_pins_r: Option<Vec<u8>>,
     pub pwm_levels: Option<Vec<u8>>,
+    /// The main outputs' switch (OUTPUT.ENABLE; None on a board without one)
+    /// and how many slots run. A slot that does not run holds no pins.
+    pub outputs_on: Option<bool>,
+    pub output_count: Option<u8>,
     /// Index 0 the master or unified pair, 1 the slave pair.
     pub bck_pins: Option<Vec<u8>>,
     pub clock_pin_mode: Option<u8>,
@@ -92,6 +96,8 @@ pub enum PinIoOp {
     OutputPin(usize, u8),
     OutputPinR(usize, u8),
     PwmLevel(usize, u8),
+    OutputsEnable(bool),
+    OutputCount(u8),
     BckPin(usize, u8),
     ClockPinMode(u8),
     ClockMode(u8),
@@ -113,6 +119,24 @@ pub enum PinIoOp {
     AdatInEnable(bool),
 }
 
+impl PinIoOp {
+    /// The function (claim id, index) whose own pins never stand in the way.
+    fn pin_owner(self) -> Option<(u8, u8)> {
+        use crate::pinmap::function::*;
+        use PinIoOp::*;
+        match self {
+            SlotType(i, _) | OutputPin(i, _) | OutputPinR(i, _) => Some((OUTPUT, i as u8)),
+            BckPin(role, _) => Some((I2S_CLOCK, role as u8)),
+            MckEnable(_) | MckPin(_) => Some((MCK, 0)),
+            SpdifPin(i, _) => Some((SPDIF_RX, i as u8)),
+            I2sRxPin(i, _) => Some((I2S_RX, i as u8)),
+            AdatPin(_) | AdatEnable(_) => Some((ADAT_TX, 0)),
+            AdatInPin(_) | AdatInEnable(_) => Some((ADAT_RX, 0)),
+            _ => None,
+        }
+    }
+}
+
 /// What the routine needs from a device. Statuses are PIN_CONFIG_* bytes,
 /// 0xFF when there was no answer.
 pub trait PinIoDevice {
@@ -129,11 +153,13 @@ pub trait PinIoDevice {
     /// Every GPIO with any claim, active or stored.
     fn claimed_pins(&mut self) -> Option<HashSet<u8>>;
     /// Who holds `pins`, for the report of a refused op.
-    fn conflict_text(&mut self, pins: &[u8]) -> Option<String>;
+    fn conflict_text(&mut self, op: PinIoOp, pins: &[u8]) -> Option<String>;
     /// False once the device changed (abort the run).
     fn still_current(&mut self) -> bool {
         true
     }
+    /// How much of the run is done, 0..1.
+    fn progress(&mut self, _done: f32) {}
 }
 
 /// A pending move of a function that stays in use.
@@ -247,6 +273,8 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
             OutputPin(i, _) => format!("Output {} GPIO", i + 1),
             OutputPinR(i, _) => format!("Output {} PWM right GPIO", i + 1),
             PwmLevel(i, _) => format!("Output {} PWM level", i + 1),
+            OutputsEnable(_) => "Main outputs".into(),
+            OutputCount(_) => "Main output count".into(),
             BckPin(r, _) => if r == 0 { "I2S BCK pin".into() } else { "I2S slave BCK pin".into() },
             ClockPinMode(_) => "I2S clock pin mode".into(),
             ClockMode(_) => "I2S clock mode".into(),
@@ -274,6 +302,13 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
             match status {
                 PIN_CONFIG_OUTPUT_ACTIVE => return "needs an output latency of 3 ms or more at a rate PWM supports".into(),
                 PIN_CONFIG_INVALID_PIN => return "its two pins are not one PWM slice".into(),
+                _ => {}
+            }
+        }
+        if matches!(op, PinIoOp::OutputsEnable(_) | PinIoOp::OutputCount(_)) {
+            match status {
+                PIN_CONFIG_OUTPUT_ACTIVE => return "a PWM output needs an output latency of 3 ms or more at a rate PWM supports".into(),
+                PIN_CONFIG_INVALID_PIN => return "an output that would start has invalid pins".into(),
                 _ => {}
             }
         }
@@ -305,7 +340,7 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
                 };
                 if status == PIN_CONFIG_PIN_IN_USE {
                     let pins = self.pins_needed(op);
-                    if let Some(who) = self.device.conflict_text(&pins) {
+                    if let Some(who) = self.device.conflict_text(op, &pins) {
                         text += &format!(": {who}");
                     }
                 }
@@ -323,7 +358,8 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
 
     /// SETs the device only queues; see `PinIoDevice::wait_for_apply`.
     pub fn is_deferred(op: PinIoOp) -> bool {
-        matches!(op, PinIoOp::SlotType(..) | PinIoOp::InputSource(_) | PinIoOp::ClockMode(_))
+        matches!(op, PinIoOp::SlotType(..) | PinIoOp::OutputsEnable(_) | PinIoOp::OutputCount(_) | PinIoOp::InputSource(_)
+            | PinIoOp::ClockMode(_))
     }
 
     /// The pins `op` would take, from the routine's own view of the device.
@@ -337,6 +373,11 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
             }
             BckPin(_, p) => vec![p, p.wrapping_add(1)],
             SlotType(s, OUTPUT_TYPE_PWM) => [at(&self.cur.output_pins, s), at(&self.cur.output_pins_r, s)].into_iter().flatten().collect(),
+            OutputsEnable(on) => if on { self.start_pins(0, self.running_count(), clock) } else { vec![] },
+            OutputCount(n) => {
+                let have = self.running_count();
+                if self.cur.outputs_on != Some(false) && n as usize > have { self.start_pins(have, n as usize, clock) } else { vec![] }
+            }
             MckEnable(_) => self.cur.mck_pin.into_iter().collect(),
             SpdifEnable(_) => self.spdif_pins(0, self.cur.spdif_count.unwrap_or(1) as usize),
             SpdifCount(n) => {
@@ -360,6 +401,24 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
         }
     }
 
+    /// The pins slots `from..to` take when they start, with the clock pair if
+    /// they bring it up.
+    fn start_pins(&self, from: usize, to: usize, clock: Vec<u8>) -> Vec<u8> {
+        let (mut pins, mut starts_clocks) = (vec![], false);
+        for s in from..to {
+            let (Some(kind), Some(left)) = (at(&self.cur.slot_types, s), at(&self.cur.output_pins, s)) else { continue };
+            pins.push(left);
+            if kind == OUTPUT_TYPE_PWM {
+                pins.extend(at(&self.cur.output_pins_r, s));
+            }
+            starts_clocks |= kind == OUTPUT_TYPE_I2S;
+        }
+        if starts_clocks && !self.any_i2s_slot() && !self.i2s_block_on() {
+            pins.extend(clock);
+        }
+        pins
+    }
+
     fn spdif_pins(&self, from: usize, to: usize) -> Vec<u8> {
         let Some(pins) = &self.cur.spdif_pins else { return vec![] };
         (from..to).filter(|&i| i < pins.len()).map(|i| pins[i]).collect()
@@ -381,6 +440,8 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
             }
             OutputPinR(i, p) => set_at(&mut c.output_pins_r, i, p),
             PwmLevel(i, l) => set_at(&mut c.pwm_levels, i, l),
+            OutputsEnable(on) => c.outputs_on = Some(on),
+            OutputCount(n) => c.output_count = Some(n),
             BckPin(r, p) => set_at(&mut c.bck_pins, r, p),
             ClockPinMode(m) => c.clock_pin_mode = Some(m),
             ClockMode(m) => c.clock_mode = Some(m),
@@ -403,8 +464,15 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
         }
     }
 
+    /// Slots that run while the outputs are on.
+    fn running_count(&self) -> usize {
+        self.cur.output_count.map_or(self.cur.slot_types.as_ref().map_or(0, Vec::len), usize::from)
+    }
+    fn slot_in_use(&self, s: usize) -> bool {
+        self.cur.outputs_on != Some(false) && s < self.running_count()
+    }
     fn any_i2s_slot(&self) -> bool {
-        self.cur.slot_types.as_ref().is_some_and(|t| t.contains(&OUTPUT_TYPE_I2S))
+        self.cur.slot_types.as_ref().is_some_and(|t| (0..t.len()).any(|s| self.slot_in_use(s) && t[s] == OUTPUT_TYPE_I2S))
     }
     fn i2s_block_on(&self) -> bool {
         self.cur.i2s_enabled == Some(true)
@@ -431,19 +499,14 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
     // ── Run ──
 
     pub fn run(&mut self) {
-        self.release();
-        if !self.device.still_current() {
-            return;
+        let phases = [Self::release, Self::store, Self::do_move, Self::start];
+        for (i, phase) in phases.iter().enumerate() {
+            if !self.device.still_current() {
+                return;
+            }
+            phase(self);
+            self.device.progress((i + 1) as f32 / phases.len() as f32);
         }
-        self.store();
-        if !self.device.still_current() {
-            return;
-        }
-        self.do_move();
-        if !self.device.still_current() {
-            return;
-        }
-        self.start();
     }
 
     /// Whether `source` can be selected with the input blocks in `c`. The
@@ -497,10 +560,18 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
         if let Some(n) = change(self.tgt.i2s_channels, self.cur.i2s_channels) {
             if n < self.cur.i2s_channels.unwrap_or(0) { self.send(PinIoOp::I2sChannels(n), false); }
         }
+        // Outputs that end switched off or past a smaller count stop first, so
+        // their pins are free for the rest and their own changes are stores.
+        if self.cur.outputs_on == Some(true) && self.tgt.outputs_on == Some(false) {
+            self.send(PinIoOp::OutputsEnable(false), false);
+        }
+        if let Some(n) = change(self.tgt.output_count, self.cur.output_count) {
+            if n < self.cur.output_count.unwrap_or(0) { self.send(PinIoOp::OutputCount(n), false); }
+        }
         // Slots that end as another type go through S/PDIF.
         if let Some(types) = self.cur.slot_types.clone() {
             for s in 0..types.len() {
-                if types[s] != OUTPUT_TYPE_SPDIF && element(&self.tgt.slot_types, &self.cur.slot_types, s).is_some() {
+                if self.slot_in_use(s) && types[s] != OUTPUT_TYPE_SPDIF && element(&self.tgt.slot_types, &self.cur.slot_types, s).is_some() {
                     self.send(PinIoOp::SlotType(s, OUTPUT_TYPE_SPDIF), false);
                 }
             }
@@ -509,7 +580,7 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
         // half-moved pair is ever checked as a running unit.
         if let Some(n) = self.cur.slot_types.as_ref().map(Vec::len) {
             for s in 0..n {
-                if at(&self.cur.slot_types, s) == Some(OUTPUT_TYPE_PWM) && self.slot_pins_move(s) {
+                if self.slot_in_use(s) && at(&self.cur.slot_types, s) == Some(OUTPUT_TYPE_PWM) && self.slot_pins_move(s) {
                     if self.send(PinIoOp::SlotType(s, OUTPUT_TYPE_SPDIF), true) {
                         self.parked.insert(s, OUTPUT_TYPE_PWM);
                     } else {
@@ -524,7 +595,7 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
         if self.any_i2s_slot() && element(&self.tgt.bck_pins, &self.cur.bck_pins, pair).is_some() {
             if let Some(types) = self.cur.slot_types.clone() {
                 for s in 0..types.len() {
-                    if types[s] == OUTPUT_TYPE_I2S {
+                    if self.slot_in_use(s) && types[s] == OUTPUT_TYPE_I2S {
                         if self.send(PinIoOp::SlotType(s, OUTPUT_TYPE_SPDIF), true) {
                             self.parked.insert(s, OUTPUT_TYPE_I2S);
                         } else {
@@ -550,6 +621,18 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
     }
 
     fn store(&mut self) {
+        // The type first: a slot stored as PWM has its pin checked as a pair.
+        for s in 0..self.cur.slot_types.as_ref().map_or(0, Vec::len) {
+            if self.slot_in_use(s) {
+                continue;
+            }
+            if let Some(t) = element(&self.tgt.slot_types, &self.cur.slot_types, s) {
+                self.send(PinIoOp::SlotType(s, t), false);
+            }
+            if let Some(p) = element(&self.tgt.output_pins, &self.cur.output_pins, s) {
+                self.send(PinIoOp::OutputPin(s, p), false);
+            }
+        }
         for role in 0..2 {
             if !self.bck_in_use(role) {
                 if let Some(p) = element(&self.tgt.bck_pins, &self.cur.bck_pins, role) {
@@ -613,7 +696,8 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
     }
 
     fn pending_moves(&self) -> Vec<Mover> {
-        let mut all: Vec<Mover> = (0..self.cur.output_pins.as_ref().map_or(0, Vec::len)).map(Mover::Output).collect();
+        let mut all: Vec<Mover> = (0..self.cur.output_pins.as_ref().map_or(0, Vec::len))
+            .filter(|&s| self.slot_in_use(s)).map(Mover::Output).collect();
         all.extend((0..self.cur.spdif_pins.as_ref().map_or(0, Vec::len)).filter(|&i| self.spdif_in_use(i)).map(Mover::Spdif));
         all.extend((0..self.cur.i2s_rx_pins.as_ref().map_or(0, Vec::len)).filter(|&p| self.i2s_pair_in_use(p)).map(Mover::I2sRx));
         all.extend((0..2).filter(|&r| self.bck_in_use(r)).map(Mover::Bck));
@@ -804,6 +888,14 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
                 }
             }
         }
+        // The slots that start do so as one unit, with their settings stored
+        // above. While the switch is off the count is a plain store, so it goes first.
+        if let Some(n) = change(self.tgt.output_count, self.cur.output_count) {
+            self.send(PinIoOp::OutputCount(n), false);
+        }
+        if self.tgt.outputs_on == Some(true) && self.cur.outputs_on == Some(false) {
+            self.send(PinIoOp::OutputsEnable(true), false);
+        }
         if let Some(n) = change(self.tgt.i2s_channels, self.cur.i2s_channels) {
             if n > self.cur.i2s_channels.unwrap_or(0) { self.send(PinIoOp::I2sChannels(n), false); }
         }
@@ -863,6 +955,8 @@ pub fn input_source_title(s: u8, multi_spdif: bool) -> String {
         INPUT_SOURCE_I2S => "I2S".into(),
         INPUT_SOURCE_ADAT => "ADAT".into(),
         INPUT_SOURCE_BLUETOOTH => "Bluetooth".into(),
+        INPUT_SOURCE_AIRPLAY => "AirPlay".into(),
+        INPUT_SOURCE_VBAN => "VBAN".into(),
         _ => format!("Source {s}"),
     }
 }
@@ -915,6 +1009,8 @@ impl PinIoDevice for CorePinIoDevice<'_> {
             OutputPin(i, p) => c.set_output_pin(i as u8, p),
             OutputPinR(i, p) => c.set_output_pin_r(i as u8, p),
             PwmLevel(i, l) => c.set_pwm_level(i as u8, l).map(|_| PIN_CONFIG_SUCCESS),
+            OutputsEnable(on) => c.set_outputs_enabled(on),
+            OutputCount(n) => c.set_output_slot_count(n),
             BckPin(r, p) => c.set_i2s_bck_pin(r as u8, p),
             ClockPinMode(m) => c.set_i2s_clock_pin_mode(m),
             ClockMode(m) => c.set_i2s_clock_mode_and_wait(m),
@@ -941,6 +1037,8 @@ impl PinIoDevice for CorePinIoDevice<'_> {
     fn wait_for_apply(&mut self, op: PinIoOp) -> bool {
         // The switch waits for a fade to silence and the DAC mute hold.
         let ok = match op {
+            // The pins of a stopped slot are free only once it has stopped
+            PinIoOp::OutputsEnable(_) | PinIoOp::OutputCount(_) => return self.core.await_output_block(),
             PinIoOp::SlotType(slot, t) => self.wait_read(&vc::OUTPUT::TYPE, slot as u16, t),
             PinIoOp::InputSource(s) => self.wait_read(&vc::INPUT::SOURCE, 0, s),
             PinIoOp::ClockMode(m) => self.wait_read(&vc::CLOCK::I2S_CLOCK_MODE, 0, (m == I2S_CLOCK_MODE_SLAVE) as u8),
@@ -981,12 +1079,17 @@ impl PinIoDevice for CorePinIoDevice<'_> {
         Some(self.claims()?.into_iter().map(|c| c.gpio).collect())
     }
 
-    fn conflict_text(&mut self, pins: &[u8]) -> Option<String> {
-        self.core.describe_pin_conflict(None, pins)
+    fn conflict_text(&mut self, op: PinIoOp, pins: &[u8]) -> Option<String> {
+        self.core.describe_pin_conflict(op.pin_owner(), pins)
     }
 
     fn still_current(&mut self) -> bool {
         self.core.device_manager.transport().map(|t| t.generation()) == self.generation
+    }
+
+    /// The pins are the middle of an import, the only run that shows it.
+    fn progress(&mut self, done: f32) {
+        self.core.report_progress(0.4 + 0.5 * done);
     }
 }
 
@@ -1003,6 +1106,8 @@ impl DspiCore {
             output_pins: Some(s.output_pins[..slots].to_vec()),
             output_pins_r: Some(s.output_pins_r[..slots].to_vec()),
             pwm_levels: Some(s.pwm_levels[..slots].to_vec()),
+            outputs_on: self.has_output_switch().then_some(s.outputs_on),
+            output_count: Some(s.output_slot_count),
             bck_pins: Some(vec![s.i2s_bck_pin, s.i2s_bck_pin_slave]),
             clock_pin_mode: Some(s.i2s_clock_pin_mode),
             clock_mode: Some(s.i2s_clock_mode),
@@ -1070,10 +1175,7 @@ impl DspiCore {
     /// How many S/PDIF inputs this build has (INPUT.SPDIF_RX_CONFIG byte 0,
     /// macOS `spdifInputCount`); 4 when the device does not say.
     pub fn spdif_input_limit(&self) -> usize {
-        match self.dev().and_then(|d| d.get_len(&vc::INPUT::SPDIF_RX_CONFIG, 0, 7)) {
-            Ok(d) if d.len() >= 4 => (d[0] as usize).min(d.len() - 3).clamp(1, 4),
-            _ => 4,
-        }
+        self.dev().map_or(4, |d| spdif_input_limit(&d))
     }
 
     /// CLOCK.I2S_CLOCK_MODE, waiting for the verdict (moving running clocks
@@ -1097,6 +1199,13 @@ impl DspiCore {
             self.state.i2s_input_rate = index;
         }
         Ok(LegacyStatusFamily::Pin.byte(status, &[]).unwrap_or(0xFF))
+    }
+}
+
+pub(crate) fn spdif_input_limit(dev: &crate::transport::Device) -> usize {
+    match dev.get_len(&vc::INPUT::SPDIF_RX_CONFIG, 0, 7) {
+        Ok(d) if d.len() >= 4 => (d[0] as usize).min(d.len() - 3).clamp(1, 4),
+        _ => 4,
     }
 }
 
@@ -1134,7 +1243,7 @@ mod tests {
         fn claimed_pins(&mut self) -> Option<HashSet<u8>> {
             Some(HashSet::new())
         }
-        fn conflict_text(&mut self, pins: &[u8]) -> Option<String> {
+        fn conflict_text(&mut self, _: PinIoOp, pins: &[u8]) -> Option<String> {
             Some(format!("GPIO {} is held by Output 2", pins[0]))
         }
     }
@@ -1145,6 +1254,8 @@ mod tests {
             output_pins: Some(vec![6, 7, 8, 9]),
             output_pins_r: Some(vec![7, 6, 9, 8]),
             pwm_levels: Some(vec![2, 2, 2, 2]),
+            outputs_on: Some(true),
+            output_count: Some(4),
             bck_pins: Some(vec![14, 16]),
             clock_pin_mode: Some(0),
             clock_mode: Some(0),
@@ -1269,4 +1380,53 @@ mod tests {
             PinIoOp::SlotType(0, OUTPUT_TYPE_PWM),
         ]);
     }
+
+    /// macOS OutputBlockTests: outputs that stop release their pins before
+    /// anything else takes them, a stopped slot's changes are stores, and
+    /// slots start last, as one unit.
+    #[test]
+    fn outputs_stop_first_and_start_last() {
+        let mut cur = board();
+        cur.slot_types = Some(vec![0, 0, 0, 1]);
+        let tgt = PinIoConfig {
+            output_count: Some(2),
+            slot_types: Some(vec![0, 0, 0, 0]),
+            output_pins: Some(vec![6, 8, 3, 9]),
+            ..Default::default()
+        };
+        let mut dev = Fake { log: vec![], free: 0, refuse: Box::new(|_, _| PIN_CONFIG_SUCCESS) };
+        let (problems, _) = run(cur, tgt, &mut dev);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(dev.log, vec![
+            PinIoOp::OutputCount(2),
+            PinIoOp::OutputPin(2, 3),
+            PinIoOp::SlotType(3, OUTPUT_TYPE_SPDIF),
+            PinIoOp::OutputPin(1, 8),
+        ]);
+
+        let mut cur = board();
+        cur.outputs_on = Some(false);
+        cur.output_count = Some(1);
+        let tgt = PinIoConfig {
+            outputs_on: Some(true),
+            output_count: Some(3),
+            slot_types: Some(vec![1, 0, 2, 0]),
+            ..Default::default()
+        };
+        let mut dev = Fake {
+            log: vec![],
+            free: 0,
+            refuse: Box::new(|op, _| if matches!(op, PinIoOp::OutputsEnable(true)) { PIN_CONFIG_PIN_IN_USE } else { PIN_CONFIG_SUCCESS }),
+        };
+        let (problems, _) = run(cur, tgt, &mut dev);
+        assert_eq!(dev.log, vec![
+            PinIoOp::SlotType(0, OUTPUT_TYPE_I2S),
+            PinIoOp::SlotType(2, OUTPUT_TYPE_PWM),
+            PinIoOp::OutputCount(3),
+        ]);
+        assert!(problems.len() == 1 && problems[0].starts_with("Main outputs rejected by the device (pin already in use): GPIO 6"), "{problems:?}");
+    }
 }
+
+#[cfg(test)]
+mod model_tests;

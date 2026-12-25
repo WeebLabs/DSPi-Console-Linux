@@ -5,11 +5,12 @@ import "../../components"
 
 // UART and I2C control interfaces: an external controller drives DSPi over
 // a serial link. Each is edited as a draft and applied; the device checks the
-// pins and saves the result to flash.
+// pins and stores the result by itself.
 SettingsPage {
     id: page
+    wiring: true
     title: "Control Interfaces"
-    subtitle: "Let an external microcontroller control DSPi over UART or I2C. Set up over USB only; the configuration survives a factory reset."
+    subtitle: "Let an external microcontroller control DSPi over UART or I2C. Set up over USB only; the configuration is stored on the board."
 
     readonly property var hw: bridge.hardware
     readonly property var bauds: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000]
@@ -29,16 +30,25 @@ SettingsPage {
         return free.length > 0 ? free[0] : partner
     }
 
-    Component.onCompleted: bridge.refreshCtrlIfaces()
+    Component.onCompleted: { draftSerial = serial; held = heldOf(hw); loadUart(); loadI2c(); bridge.refreshCtrlIfaces() }
 
-    // Drafts, reloaded from the device while not edited
-    property bool uartEdited: false
+    // Drafts, reloaded from the device while not edited: a draft put back by
+    // hand to what the device holds is no change (macOS uartDirty)
+    readonly property bool uartEdited: uartEnabled !== held.uartEnabled || uartTx !== held.uartTx || uartRx !== held.uartRx
+                                       || uartNotify !== held.uartNotify || uartBaud !== held.uartBaud
+    readonly property bool i2cEdited: i2cEnabled !== held.i2cEnabled || i2cSda !== held.i2cSda || i2cScl !== held.i2cScl
+                                      || i2cAddress !== held.i2cAddress
+    // What the device held when the drafts were last compared
+    property var held: ({})
+    function heldOf(h) {
+        return { uartEnabled: h.uartEnabled === true, uartTx: h.uartTx, uartRx: h.uartRx, uartNotify: h.uartNotify === true, uartBaud: h.uartBaud,
+                 i2cEnabled: h.i2cEnabled === true, i2cSda: h.i2cSda, i2cScl: h.i2cScl, i2cAddress: h.i2cAddress }
+    }
     property bool uartEnabled: false
     property int uartTx: 16
     property int uartRx: 17
     property bool uartNotify: false
     property int uartBaud: 115200
-    property bool i2cEdited: false
     property bool i2cEnabled: false
     property int i2cSda: 18
     property int i2cScl: 19
@@ -46,13 +56,44 @@ SettingsPage {
 
     function loadUart() {
         uartEnabled = hw.uartEnabled === true; uartTx = hw.uartTx; uartRx = hw.uartRx
-        uartNotify = hw.uartNotify === true; uartBaud = hw.uartBaud; uartEdited = false
+        uartNotify = hw.uartNotify === true; uartBaud = hw.uartBaud
     }
     function loadI2c() {
         i2cEnabled = hw.i2cEnabled === true; i2cSda = hw.i2cSda; i2cScl = hw.i2cScl
-        i2cAddress = hw.i2cAddress; i2cEdited = false
+        i2cAddress = hw.i2cAddress
     }
-    onHwChanged: { if (!uartEdited) loadUart(); if (!i2cEdited) loadI2c() }
+    // A change from elsewhere replaces a draft only where there were no edits
+    onHwChanged: {
+        var uart = !uartEdited, i2c = !i2cEdited
+        held = heldOf(hw)
+        if (uart) loadUart()
+        if (i2c) loadI2c()
+    }
+
+    // The address is always hexadecimal, with or without "0x"
+    function addressText(a) { return "0x" + ("0" + Math.round(a).toString(16).toUpperCase()).slice(-2) }
+    // -1 if it isn't one; kept within the range the device takes
+    function parseAddress(text) {
+        var m = /^(0x)?([0-9a-f]{1,2})$/i.exec(text.trim())
+        return m ? Math.max(0x08, Math.min(0x77, parseInt(m[2], 16))) : -1
+    }
+
+    // Another board: drafts and results belonged to the previous one, and
+    // Apply must not write them here (macOS)
+    readonly property string serial: bridge.selectedSerial
+    property string draftSerial: ""
+    onSerialChanged: {
+        if (serial === "" || serial === draftSerial) return
+        var first = draftSerial === ""
+        draftSerial = serial
+        if (first) return
+        uartResult = i2cResult = ""
+        uartResultError = i2cResultError = false
+        held = heldOf(hw)
+        loadUart()
+        loadI2c()
+        bridge.refreshCtrlIfaces()
+    }
 
     // Outcome of the last Apply, per interface
     property string uartResult: ""
@@ -83,25 +124,11 @@ SettingsPage {
     }
 
     // Enable row with the live state as a pill
-    component StatePill: Rectangle {
+    component StatePill: RadioPill {
         property bool enabledInFlash: false
         property bool live: false
-        readonly property string label: !enabledInFlash ? "Disabled" : live ? "Active" : "Inactive"
-        readonly property color tint: isMacOS ? (!enabledInFlash ? MacColors.secondaryLabel : live ? MacColors.green : MacColors.orange) : !enabledInFlash ? Qt.rgba(1, 1, 1, 0.4) : live ? "#32d74b" : "#ff9f0a"
-        width: pillText.implicitWidth + 16
-        height: 20
-        radius: 10
-        color: isMacOS ? MacColors.opacity(tint, 0.15) : Qt.rgba(tint.r, tint.g, tint.b, 0.15)
-        border.color: isMacOS ? "transparent" : Qt.rgba(tint.r, tint.g, tint.b, 0.5)
-        Text {
-            id: pillText
-            textFormat: Text.PlainText
-            anchors.centerIn: parent
-            text: parent.label
-            font.pixelSize: 11
-            font.weight: Font.DemiBold
-            color: parent.tint
-        }
+        text: !enabledInFlash ? "Disabled" : live ? "Active" : "Inactive"
+        tint: !enabledInFlash ? "secondary" : live ? "green" : "orange"
     }
 
     // Revert / Apply for a draft
@@ -116,27 +143,14 @@ SettingsPage {
         titleColor: isMacOS ? (resultError && !edited ? MacColors.orange : MacColors.secondaryLabel) : edited ? "white" : resultError ? "#ff9f0a" : Qt.rgba(1, 1, 1, 0.7)
         Row {
             spacing: 8
-            Rectangle {
-                visible: applyRow.edited
-                width: 80; height: 28; radius: 8
-                color: isMacOS ? "transparent" : revertMouse.pressed ? Qt.rgba(1, 1, 1, 0.12) : revertMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
-                border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: "Revert"; font.pixelSize: 13; color: isMacOS ? MacColors.accent : "white" }
-                MouseArea { id: revertMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: applyRow.revert() }
-            }
-            Rectangle {
-                width: 80; height: 28; radius: 8
-                opacity: applyRow.edited ? 1 : 0.4
-                color: isMacOS ? (applyMouse.pressed ? Qt.rgba(1, 1, 1, 0.36) : MacColors.control) : applyMouse.pressed ? "#0060cc" : "#0a7cff"
-                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: "Apply"; font.pixelSize: 13; font.weight: Font.DemiBold; color: isMacOS ? MacColors.label : "white" }
-                MouseArea { id: applyMouse; anchors.fill: parent; enabled: applyRow.edited; cursorShape: Qt.PointingHandCursor; onClicked: applyRow.apply() }
-            }
+            AppButton { visible: applyRow.edited; width: 80; text: "Revert"; onClicked: applyRow.revert() }
+            AppButton { width: 80; text: "Apply"; primary: true; enabled: applyRow.edited; onClicked: applyRow.apply() }
         }
     }
 
-    // Over Wi-Fi the device refuses these (SET_USB_ONLY): changed over USB only
-    readonly property bool uartWiredOnly: bridge.onWifi && wifi.refusedOverWifi(0x0B10, true)
-    readonly property bool i2cWiredOnly: bridge.onWifi && wifi.refusedOverWifi(0x0B11, true)
+    // Over the air the device refuses these (SET_USB_ONLY): changed over USB only
+    readonly property bool uartWiredOnly: bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0B10, true)
+    readonly property bool i2cWiredOnly: bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0B11, true)
     SettingsSection {
         visible: page.hw.ctrlSupported === true && (page.uartWiredOnly || page.i2cWiredOnly)
         WiredOnlyCaption {}
@@ -173,7 +187,7 @@ SettingsPage {
                 }
                 ToggleSwitch {
                     checked: page.uartEnabled
-                    onToggled: { page.uartEnabled = checked; page.uartEdited = true }
+                    onToggled: { page.uartEnabled = checked }
                 }
             }
         }
@@ -188,7 +202,7 @@ SettingsPage {
             role: 0
             mode: 0
             pin: page.uartTx
-            onChosen: { page.uartRx = page.partnerFor("uart", 0, pin, page.uartRx); page.uartTx = pin; page.uartEdited = true }
+            onChosen: { page.uartRx = page.partnerFor("uart", 0, pin, page.uartRx); page.uartTx = pin }
         }
         SettingsPinRow {
             visible: page.uartEnabled
@@ -199,28 +213,28 @@ SettingsPage {
             role: 1
             mode: 0
             pin: page.uartRx
-            onChosen: { page.uartTx = page.partnerFor("uart", 1, pin, page.uartTx); page.uartRx = pin; page.uartEdited = true }
+            onChosen: { page.uartTx = page.partnerFor("uart", 1, pin, page.uartTx); page.uartRx = pin }
         }
         SettingsChoiceRow {
             visible: page.uartEnabled
             title: "Baud Rate"
             detail: "Must match the controller."
-            options: page.bauds.map(function(b) { return { text: b >= 1000 ? (b / 1000) + "k" : String(b), value: b } })
+            options: page.bauds.map(function(b) { return { text: b >= 1000 && b % 1000 === 0 ? (b / 1000) + "k" : String(b), value: b } })
             value: page.uartBaud
-            onChosen: { page.uartBaud = value; page.uartEdited = true }
+            onChosen: { page.uartBaud = value }
         }
         SettingsSwitchRow {
             visible: page.uartEnabled
             title: "Push Notifications"
             detail: "Stream live parameter, preset and format changes to the controller instead of having it poll."
             checked: page.uartNotify
-            onToggled: { page.uartNotify = checked; page.uartEdited = true }
+            onToggled: { page.uartNotify = checked }
         }
         ApplyRow {
             edited: page.uartEdited
             result: page.uartResult
             resultError: page.uartResultError
-            onRevert: page.loadUart()
+            onRevert: { page.uartResult = ""; page.uartResultError = false; page.loadUart() }
             onApply: bridge.setUart(page.uartEnabled, page.uartTx, page.uartRx, page.uartNotify, page.uartBaud)
         }
     }
@@ -246,7 +260,7 @@ SettingsPage {
                 }
                 ToggleSwitch {
                     checked: page.i2cEnabled
-                    onToggled: { page.i2cEnabled = checked; page.i2cEdited = true }
+                    onToggled: { page.i2cEnabled = checked }
                 }
             }
         }
@@ -259,7 +273,7 @@ SettingsPage {
             role: 0
             mode: 0
             pin: page.i2cSda
-            onChosen: { page.i2cScl = page.partnerFor("i2c", 0, pin, page.i2cScl); page.i2cSda = pin; page.i2cEdited = true }
+            onChosen: { page.i2cScl = page.partnerFor("i2c", 0, pin, page.i2cScl); page.i2cSda = pin }
         }
         SettingsPinRow {
             visible: page.i2cEnabled
@@ -270,28 +284,34 @@ SettingsPage {
             role: 1
             mode: 0
             pin: page.i2cScl
-            onChosen: { page.i2cSda = page.partnerFor("i2c", 1, pin, page.i2cSda); page.i2cScl = pin; page.i2cEdited = true }
+            onChosen: { page.i2cSda = page.partnerFor("i2c", 1, pin, page.i2cSda); page.i2cScl = pin }
         }
         SettingsRow {
             visible: page.i2cEnabled
             title: "Target Address"
-            detail: "7-bit address, 0x08 - 0x77."
+            detail: "7-bit hexadecimal address, 0x08 - 0x77."
             ValueField {
+                objectName: "i2cAddress"
                 fieldWidth: 56
                 height: 24
                 decimals: 0
                 minValue: 8
                 maxValue: 119
+                rawText: true
+                formatter: page.addressText
                 value: page.i2cAddress
-                suffix: "0x" + ("0" + page.i2cAddress.toString(16).toUpperCase()).slice(-2)
-                onValueEdited: { page.i2cAddress = Math.round(newValue); page.i2cEdited = true }
+                onValueEdited: { page.i2cAddress = Math.round(newValue) }
+                onTextEntered: {
+                    var a = page.parseAddress(text)
+                    if (a >= 0 && a !== page.i2cAddress) { page.i2cAddress = a }
+                }
             }
         }
         ApplyRow {
             edited: page.i2cEdited
             result: page.i2cResult
             resultError: page.i2cResultError
-            onRevert: page.loadI2c()
+            onRevert: { page.i2cResult = ""; page.i2cResultError = false; page.loadI2c() }
             onApply: bridge.setI2c(page.i2cEnabled, page.i2cSda, page.i2cScl, page.i2cAddress)
         }
     }

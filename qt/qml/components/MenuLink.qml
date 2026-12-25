@@ -1,10 +1,10 @@
 import QtQuick 2.15
 
-// "Presets ⌄" link that opens an ActionMenu under itself
+// "Presets ⌄" link that opens a menu under itself
 Item {
     id: link
     property string text: ""
-    property ActionMenu menu
+    property var menu               // an ActionMenu, or a ChoiceMenu
     width: linkRow.width
     height: linkRow.height
     Row {

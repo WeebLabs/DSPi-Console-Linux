@@ -54,6 +54,13 @@ Column {
                     Item {
                         width: parent.width
                         height: 40
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            radius: 7
+                            color: !isMacOS && subHover.hovered ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
+                        }
+                        HoverHandler { id: subHover }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -126,13 +133,17 @@ Column {
                                 bare: true
                                 icon: "trash"
                                 tip: "Remove this remote button"
-                                enabled: !sub.learning
+                                usable: !sub.learning
                                 onClicked: rb.host.removeIrCommand(sub.k)
                             }
                         }
                     }
                     CsNote {
                         text: sub.learning ? rb.host.learnMessage : ""
+                    }
+                    CsNote {
+                        warning: true
+                        text: !sub.open && sub.c.targets === 0 && rb.cs.storedWithoutChannels(rb.host.liveIr[sub.k]) ? rb.cs.noChannelsStored : ""
                     }
                     Loader {
                         width: parent.width
@@ -142,6 +153,7 @@ Column {
                             cs: rb.cs
                             mode: "ir"
                             rec: sub.c
+                            live: rb.host.liveIr[sub.k] || null
                             onEdited: rb.host.setIrDraft(sub.k, rec)
                         }
                     }

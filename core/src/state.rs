@@ -38,8 +38,6 @@ pub struct DspState {
     pub compat: u8,
 
     // ── Global ──────────────────────────────────────────────────────
-    /// Legacy global preamp (mirrors input 0's preamp on current firmware).
-    pub preamp_db: f32,
     pub bypass: bool,
 
     // ── Per-input preamp ────────────────────────────────────────────
@@ -48,8 +46,10 @@ pub struct DspState {
     // ── Volume ──────────────────────────────────────────────────────
     /// Device master volume: −128 = mute sentinel, −127..0 dB.
     pub master_volume_db: f32,
-    /// 0 = independent of presets, 1 = saved with presets.
-    pub master_volume_mode: u8,
+    /// Master volume at power on (ROUTE.STARTUP_VOLUME): 0 last used, 1 fixed.
+    pub startup_volume_mode: u8,
+    /// The fixed level, dB.
+    pub startup_volume_db: f32,
     pub user_volume_db: f32,
     pub user_mute: bool,
 
@@ -59,6 +59,21 @@ pub struct DspState {
     pub loudness_intensity: f32,
     /// Bit k: loudness processes output k.
     pub loudness_output_mask: u16,
+    /// Compensate the treble too, not only the bass.
+    pub loudness_treble: bool,
+
+    // ── Tone controls ───────────────────────────────────────────────
+    pub tone_enabled: bool,
+    /// `TONE_MODE_*`.
+    pub tone_mode: u8,
+    /// Bit k: tone runs on output k.
+    pub tone_output_mask: u16,
+    pub tone_bass_db: f32,
+    pub tone_treble_db: f32,
+    pub tone_tilt_db: f32,
+
+    // ── Channel links ───────────────────────────────────────────────
+    pub links: [ChannelLink; MAX_CHANNEL_LINKS],
 
     // ── Crossfeed ───────────────────────────────────────────────────
     pub crossfeed_enabled: bool,
@@ -98,8 +113,14 @@ pub struct DspState {
     pub output_pins_r: [u8; MAX_PHYSICAL_OUTPUTS],
     /// PWM quality level of each slot (OUTPUT_PWM_LEVEL_*).
     pub pwm_levels: [u8; MAX_PHYSICAL_OUTPUTS],
-    /// 0 = output config stored independently, 1 = saved with presets.
-    pub output_config_mode: u8,
+    /// Output slots in use, from slot 0 up; the rest keep their settings and hold no pins.
+    pub output_slot_count: u8,
+    /// The main outputs' switch (RP2350).
+    pub outputs_on: bool,
+    /// What runs now. An accepted count or switch change lands a moment later
+    /// (`dspi_await_output_block`); only then are a stopped slot's pins free.
+    pub output_slot_count_live: u8,
+    pub outputs_on_live: bool,
 
     // ── EQ (wire channel index) ─────────────────────────────────────
     pub filters: [[FilterParams; BANDS_PER_CHANNEL]; MAX_CHANNELS],
@@ -174,8 +195,8 @@ pub struct DspState {
     pub spatial: [f32; SPATIAL_PARAM_COUNT],
 
     // ── AC-3 / DTS decode ───────────────────────────────────────────
-    /// Enable, DRC mode, dialnorm mode, each plus one (0 = absent).
-    pub decode_config_p1: [u8; 3],
+    /// Enable, DRC mode, dialnorm mode.
+    pub decode_config: [u8; 3],
     /// INPUT.DECODE_CONFIG answered (macOS `decodeConfigSupported`).
     pub decode_supported: bool,
     /// INPUT.SPDIF_RX_BITSTREAM_STATUS answered; `bitstream` is its last view,
@@ -188,12 +209,25 @@ pub struct DspState {
     /// RADIO page, a plain Pico included). Nothing else on the page is read
     /// without it.
     pub radio_present: bool,
-    /// RADIO.BT_CONFIG answered on a board with a radio: Bluetooth is an
-    /// input source (7) (macOS `bluetoothInputSupported`).
+    /// RADIO.WL_SOURCES has a Bluetooth row on a board with a radio:
+    /// Bluetooth is an input source (7) (macOS `bluetoothInputSupported`).
     pub bluetooth_supported: bool,
+    /// The firmware has a Bluetooth input but not RADIO.WL_SOURCES, from
+    /// before its settings could be changed here.
+    pub bluetooth_needs_update: bool,
     /// The stored Bluetooth sink switch, the Bluetooth source's "block"
     /// (macOS `bluetoothInputEnabled`).
     pub bluetooth_enabled: bool,
+    /// RADIO.WL_SOURCES answered.
+    pub wireless_sources_supported: bool,
+    /// Its rows by `WIRELESS_SOURCE_*`; one that is not built reads zero.
+    pub wireless_sources: [WirelessSource; WIRELESS_SOURCE_COUNT],
+    /// INPUT.SOURCES answered: bit n of the masks is input source n.
+    pub input_sources_supported: bool,
+    /// Sources this board can ever offer.
+    pub input_sources_valid: u16,
+    /// Sources it would accept now.
+    pub input_sources_selectable: u16,
 
     // ── Subharmonic synthesizer ─────────────────────────────────────
     /// By `SUBHARM_PARAM_*` id; flags, mask and mode as whole numbers.
@@ -259,6 +293,8 @@ pub struct DspState {
 
     // ── Presets ─────────────────────────────────────────────────────
     pub preset_occupied: u16,
+    /// What the live preset stores besides the sound, `PRESET_RECALL_*`.
+    pub preset_recall: u8,
     pub preset_names: [[u8; CHANNEL_NAME_LEN]; MAX_PRESETS],
     pub active_preset_slot: u8,
     pub preset_startup_mode: u8,
@@ -284,17 +320,25 @@ impl Default for DspState {
             fw_patch: 0,
             fw_beta: 0,
             compat: COMPAT_UNKNOWN,
-            preamp_db: 0.0,
             bypass: false,
             input_preamp_db: [0.0; MAX_INPUTS],
             master_volume_db: -20.0,
-            master_volume_mode: 0,
+            startup_volume_mode: 0,
+            startup_volume_db: -20.0,
             user_volume_db: 0.0,
             user_mute: false,
             loudness_enabled: false,
             loudness_ref_spl: 83.0,
             loudness_intensity: 100.0,
             loudness_output_mask: 0,
+            loudness_treble: true,
+            tone_enabled: false,
+            tone_mode: 0,
+            tone_output_mask: 0,
+            tone_bass_db: 0.0,
+            tone_treble_db: 0.0,
+            tone_tilt_db: 0.0,
+            links: [ChannelLink::default(); MAX_CHANNEL_LINKS],
             crossfeed_enabled: false,
             crossfeed_preset: 0,
             crossfeed_freq: 700.0,
@@ -317,7 +361,10 @@ impl Default for DspState {
             output_pins: [6, 7, 8, 9],
             output_pins_r: [7, 6, 9, 8],
             pwm_levels: [2; MAX_PHYSICAL_OUTPUTS],
-            output_config_mode: 1,
+            output_slot_count: 2,
+            outputs_on: true,
+            output_slot_count_live: 2,
+            outputs_on_live: true,
             filters: [[FilterParams::default(); BANDS_PER_CHANNEL]; MAX_CHANNELS],
             xover: [[FilterParams::default(); MAX_XOVER_BANDS]; MAX_CHANNELS],
             channel_names: [[0u8; CHANNEL_NAME_LEN]; MAX_CHANNELS],
@@ -355,13 +402,19 @@ impl Default for DspState {
             spatial_mode: 0,
             spatial_pair_mask: 0x01,
             spatial: [0.0; SPATIAL_PARAM_COUNT],
-            decode_config_p1: [0; 3],
+            decode_config: [1; 3],
             decode_supported: false,
             bitstream_supported: false,
             bitstream: SpdifBitstreamStatus::default(),
             radio_present: false,
             bluetooth_supported: false,
+            bluetooth_needs_update: false,
             bluetooth_enabled: false,
+            wireless_sources_supported: false,
+            wireless_sources: [WirelessSource::OFF; WIRELESS_SOURCE_COUNT],
+            input_sources_supported: false,
+            input_sources_valid: 0,
+            input_sources_selectable: 0,
             subharm: SUBHARM_DEFAULTS,
             subharm_solo: false,
             tube: TUBE_DEFAULTS,
@@ -394,6 +447,7 @@ impl Default for DspState {
             latency_option_count: 0,
             latency_options: [LatencyOption { id: 0, flags: 0, latency_us: 0, batch_us: 0, effective_us: 0 }; MAX_LATENCY_OPTIONS],
             preset_occupied: 0,
+            preset_recall: 0,
             preset_names: [[0u8; CHANNEL_NAME_LEN]; MAX_PRESETS],
             active_preset_slot: 0,
             preset_startup_mode: 0,
@@ -436,16 +490,10 @@ impl DspState {
         }
     }
 
-    /// The decode settings (enabled, DRC mode, dialnorm mode) from the
-    /// plus-one bulk section; an absent or out-of-range field takes its
-    /// default (macOS `DecodeConfig.fromBulk`: on, full, apply).
+    /// The decode settings: enabled, DRC mode, dialnorm mode.
     pub fn decode_config(&self) -> (bool, u8, u8) {
-        let [en, drc, dn] = self.decode_config_p1;
-        (
-            if en == 1 || en == 2 { en == 2 } else { true },
-            if (1..=3).contains(&drc) { drc - 1 } else { 1 },
-            if dn == 1 || dn == 2 { dn - 1 } else { 1 },
-        )
+        let [en, drc, dn] = self.decode_config;
+        (en != 0, drc.min(2), dn.min(1))
     }
 
     /// The active input is an S/PDIF receiver whose bitstream is being
@@ -470,8 +518,22 @@ impl DspState {
             3 => "ADAT".into(),
             4..=6 => format!("S/PDIF {}", source - 2),
             7 => "Bluetooth".into(),
+            8 => "AirPlay".into(),
+            9 => "VBAN".into(),
             _ => format!("Source {source}"),
         }
+    }
+
+    /// Slot `slot` runs, or will once an accepted change lands: it holds its
+    /// pins, and rules on output types count it.
+    pub fn output_slot_in_use(&self, slot: usize) -> bool {
+        (self.outputs_on && slot < self.output_slot_count as usize)
+            || (self.outputs_on_live && slot < self.output_slot_count_live as usize)
+    }
+
+    /// An accepted count or switch change has not landed yet.
+    pub fn output_block_pending(&self) -> bool {
+        (self.outputs_on, self.output_slot_count) != (self.outputs_on_live, self.output_slot_count_live)
     }
 
     /// Re-derive the 1.1.6-style input flags the UI shows from the input

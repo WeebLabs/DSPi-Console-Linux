@@ -48,8 +48,8 @@ ApplicationWindow {
     readonly property string monoFont: isMacOS ? "Menlo" : "monospace"
 
     // Graph settings (shared between SettingsWindow and BodePlotItem)
-    property bool graphShowGlow: false
-    property real graphLineWidth: 1.5
+    property bool graphShowGlow: true
+    property real graphLineWidth: 2.0
     property bool graphShowFreqGrid: true
     property bool graphShowFreqLabels: true
     property bool graphShowDbGrid: true
@@ -64,7 +64,8 @@ ApplicationWindow {
     property bool graphLevelReadout: true
     property real graphGridOpacity: 0.5      // grid line strength, 0-2 (macOS default 50%)
     property bool graphPopOutFollows: true    // the pop-out graph shows what the main window shows
-    property real graphHeight: 250          // the response graph, resized by its handle (250-350)
+    readonly property bool graphPoppedOut: graphWindow.visible
+    property real graphHeight: 250          // the response graph, resized by its handle (200-350)
 
     // Graph preferences persist between sessions
     Settings {
@@ -169,12 +170,18 @@ ApplicationWindow {
         var chans = body === "" ? [] : body.split(",").map(Number).filter(function (c) { return avail.indexOf(c) >= 0 })
         return { tap: tap, channels: chans }
     }
+    function rtaSourceTap(src) { return src.indexOf("in:") === 0 ? 0 : 1 }
+    function rtaSourceEmpty(src) { return src === "in:" || src === "out:" }
     function rtaKey(tap, channels) {
         return (tap === 0 ? "in:" : "out:") + channels.slice().sort(function (a, b) { return a - b }).join(",")
     }
     readonly property var rtaSelection: {
         rtaAvailable
-        return rtaParse(onDashboard ? (rtaDashboardSource !== "" ? rtaDashboardSource : rtaDefaultSource()) : rtaPageSource)
+        if (!onDashboard) return rtaParse(rtaPageSource)
+        // Never chosen, or every chosen channel gone (an output since switched
+        // off): the first output. A stored empty choice stays empty
+        var sel = rtaParse(rtaDashboardSource !== "" ? rtaDashboardSource : rtaDefaultSource())
+        return sel.channels.length > 0 || rtaSourceEmpty(rtaDashboardSource) ? sel : rtaParse(rtaDefaultSource())
     }
 
     // While another console drives the analyser the views draw what the
@@ -206,16 +213,18 @@ ApplicationWindow {
         rtaSetSource(rtaKey(sel.tap, chans))
     }
     function rtaClear() { rtaSetSource(rtaKey(rtaSelection.tap, [])) }
-    // Inputs and outputs are never mixed: the device listens at one tap
+    // Inputs and outputs are never mixed: the device listens at one tap. The
+    // side being entered comes back as it was left, or empty if it was never
+    // used. The stored form is remembered, so an output switched off for now
+    // comes back later. Not a hide: the pages' show-spectrum choice stays
+    // (macOS switchRtaSide)
     function rtaSwitchSide(tap) {
-        var sel = rtaSelection
-        if (sel.tap === tap) return
-        var here = rtaKey(sel.tap, sel.channels)
+        if (rtaSelection.tap === tap) return
+        var here = onDashboard ? (rtaDashboardSource !== "" ? rtaDashboardSource : rtaKey(rtaSelection.tap, rtaSelection.channels)) : rtaPageSource
         var back = onDashboard ? rtaDashboardOtherSide : rtaPageOtherSide
-        var next = back !== "" && rtaParse(back).tap === tap ? back
-                 : rtaKey(tap, rtaAvailableAt(tap).slice(0, 1))
-        if (onDashboard) rtaDashboardOtherSide = here; else rtaPageOtherSide = here
-        rtaSetSource(next)
+        var next = back !== "" && rtaSourceTap(back) === tap ? back : rtaKey(tap, [])
+        if (onDashboard) { rtaDashboardOtherSide = here; rtaDashboardSource = next }
+        else { rtaPageOtherSide = here; rtaPageSource = next }
     }
     function rtaSetShowGraph(v) { if (onDashboard) rtaDashboardShowGraph = v; else rtaChannelShowGraph = v }
     function rtaSetShowBars(v) { if (onDashboard) rtaDashboardShowBars = v; else rtaChannelShowBars = v }
@@ -270,6 +279,17 @@ ApplicationWindow {
             if (root.selection === "overview") bridge.applyDefaultVisibility()
             else root.dashboardVisibility = "defaults"
         }
+        // An output switched on or off shows or hides its dashboard curve; the
+        // page of an output that was switched off closes
+        function onOutputEnableChanged(output, enabled) {
+            if (root.selection === "overview") { bridge.setChannelVisible(output + 2, enabled); return }
+            if (Array.isArray(root.dashboardVisibility)) {
+                var v = root.dashboardVisibility.slice()
+                v[output + 2] = enabled
+                root.dashboardVisibility = v
+            }
+            if (!enabled && root.selectedOutput === output) root.selectOverview()
+        }
     }
 
     function selectChannel(ch) {
@@ -279,9 +299,7 @@ ApplicationWindow {
             selection = "channel:" + ch
             selectedChannel = ch
             selectedOutput = -1
-            // Only this channel's curve, and its linked partner's
-            var partner = bridge.linkedPartner(ch)
-            showOnlyCurves(partner >= 0 ? [ch, partner] : [ch])
+            showChannelCurves()
         }
     }
 
@@ -292,7 +310,7 @@ ApplicationWindow {
             selection = "output:" + idx
             selectedOutput = idx
             selectedChannel = -1
-            showOnlyCurves([idx + 2])
+            showChannelCurves()
         }
     }
 
@@ -300,6 +318,15 @@ ApplicationWindow {
 
     // App id of the open channel page, or -1 on the dashboard
     readonly property int openChannelId: selectedOutput >= 0 ? selectedOutput + 2 : selectedChannel
+
+    // The live channels linked with the open one
+    readonly property var openChannelLinks: { channelLinks.revision; return openChannelId >= 0 ? channelLinks.partners(openChannelId) : [] }
+    // A channel page shows its own curve and those of its linked channels
+    function showChannelCurves() { showOnlyCurves([openChannelId].concat(channelLinks.partners(openChannelId))) }
+    Connections {
+        target: channelLinks
+        function onChanged() { if (root.selection !== "overview" && bridge.connected) root.showChannelCurves() }
+    }
 
     // Copy / Paste Parameters for the open channel page (skipped while a
     // text field has focus, so ordinary text copy/paste still works)
@@ -330,37 +357,41 @@ ApplicationWindow {
             Platform.Menu {
                 title: "File"
                 Platform.MenuItem {
-                    text: "Commit Parameters..."
-                    shortcut: StandardKey.Save
-                    onTriggered: {
-                        var status = bridge.saveParams()
-                        if (status !== 0) {
-                            console.warn("Save params failed:", status)
-                        }
-                    }
+                    text: "Restore Device from Backup..."
+                    onTriggered: root.fileAction("importBackup")
                 }
                 Platform.MenuItem {
-                    text: "Revert to Saved..."
-                    onTriggered: {
-                        var status = bridge.loadParams()
-                        if (status !== 0) {
-                            console.warn("Load params failed:", status)
-                        }
-                    }
-                }
-                Platform.MenuSeparator {}
-                Platform.MenuItem {
-                    text: "Factory Reset..."
-                    onTriggered: {
-                        var status = bridge.factoryReset()
-                        if (status !== 0) {
-                            console.warn("Factory reset failed:", status)
-                        }
-                    }
+                    text: "Back Up Device..."
+                    onTriggered: root.fileAction("exportBackup")
                 }
             }
             Platform.Menu {
                 title: "Tools"
+                Platform.MenuItem {
+                    text: "Save Preset"
+                    shortcut: StandardKey.Save
+                    onTriggered: presetActions.save()
+                }
+                Platform.MenuItem {
+                    visible: presetActions.undoTitle !== ""
+                    text: presetActions.undoTitle
+                    onTriggered: presetActions.undo()
+                }
+                Platform.MenuItem {
+                    text: "Revert to Saved..."
+                    onTriggered: presetActions.revert()
+                }
+                Platform.MenuItem {
+                    text: "Reset Sound..."
+                    enabled: appMenu.canReset
+                    onTriggered: presetActions.resetSound()
+                }
+                Platform.MenuItem {
+                    text: "Erase Device..."
+                    enabled: appMenu.canErase
+                    onTriggered: presetActions.erase()
+                }
+                Platform.MenuSeparator {}
                 Platform.MenuItem {
                     text: "Matrix Mixer..."
                     shortcut: "Ctrl+Shift+M"
@@ -370,6 +401,11 @@ ApplicationWindow {
                     text: "Loudness Compensation..."
                     shortcut: "Ctrl+Shift+L"
                     onTriggered: loudnessWindow.visible = true
+                }
+                Platform.MenuItem {
+                    text: "Tone Controls..."
+                    shortcut: "Ctrl+Shift+E"
+                    onTriggered: toneWindow.visible = true
                 }
                 Platform.MenuItem {
                     text: "Headphone Crossfeed..."
@@ -513,6 +549,22 @@ ApplicationWindow {
                 FilterResponseView {
                     id: filterResponse
                     width: parent.width
+                    visible: !root.graphPoppedOut
+                }
+                // Popped out, the graph lives in its own window only; this
+                // button brings it back (macOS)
+                Item {
+                    id: poppedOutBar
+                    visible: root.graphPoppedOut
+                    width: parent.width
+                    height: 28
+                    IconButton {
+                        x: 16
+                        y: 6
+                        name: "collapse"
+                        help: "Close pop-out window"
+                        onClicked: graphWindow.close()
+                    }
                 }
 
                 // Dynamic content
@@ -520,7 +572,7 @@ ApplicationWindow {
                     id: contentLoader
                     width: parent.width
                     // The column already starts below the titlebar
-                    height: parent.height - filterResponse.height - 10
+                    height: parent.height - (root.graphPoppedOut ? poppedOutBar : filterResponse).height - 10
                             - (compatBanner.visible ? compatBanner.height + 10 : 0)
                             - (versionBanner.visible ? versionBanner.height + 10 : 0)
 
@@ -588,7 +640,7 @@ ApplicationWindow {
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 16      // same as the side margins
                 channelId: root.selectedOutput >= 0 ? root.selectedOutput + 2 : root.selectedChannel
-                editor: filterResponse.peqEditor
+                editor: root.graphPoppedOut ? graphWindow.peqEditor : filterResponse.peqEditor
             }
         }
     }
@@ -665,21 +717,36 @@ ApplicationWindow {
         onMenuRequested: appMenu.toggleAt(anchorItem)
     }
 
+    // The open channel's links, over the graph's left edge (macOS has the
+    // control in its graph header; the label, not its hover fill, lines up)
+    ChannelLinkButton {
+        id: linkButton
+        z: 901
+        visible: root.openChannelId >= 0 && !root.showWizard
+        x: root.sidebarWidth + 16 - 7
+        y: Math.round((root.titlebarHeight - height) / 2)
+        channel: root.openChannelId
+    }
+    readonly property real noticeRoom: width - sidebarWidth - (isMacOS ? 16 : 104) - 24 - (linkButton.visible ? linkButton.width + 8 : 0) - reminder.room
+
     // Transient notice at the top right of the content (macOS shows it beside
     // the connection status over the graph): a refused write for 5 s, other
     // outcomes for 8 s. Hover shows the detail; clicks pass to the titlebar.
-    // The Wi-Fi link's standing problems outrank the short notices: being
+    // The wireless link's standing problems outrank the short notices: being
     // shut out (with Take Control), an access problem, a lost link. They stay
     // until the user acts (macOS ConnectionStatusIndicator).
     Item {
         id: wifiLine
         z: 902
         readonly property var st: wifi.status
-        readonly property bool ownWifi: st.link === "wifi"
+        readonly property bool ownWifi: st.link === "wifi" || st.link === "ble"
         readonly property var conflict: st.conflict || null
-        readonly property string text: conflict ? (st.access_message || "")
+        // The boards set up here are out of reach until the keyring opens
+        readonly property bool keyringLocked: st.token_store_locked === true && !bridge.connected && !conflict
+        readonly property string text: conflict ? (conflict.message || "")
+                                     : keyringLocked ? "Your keyring is locked."
                                      : ownWifi && (st.access_message || "") !== "" ? st.access_message
-                                     : ownWifi && st.liveness === "offline" ? (wifi.strings.wifi_lost || "") : ""
+                                     : ownWifi && st.liveness === "offline" ? (st.liveness_message || "") : ""
         readonly property bool active: text !== ""
         readonly property color tint: isMacOS ? MacColors.orange : "#ff9f0a"
         visible: opacity > 0
@@ -698,15 +765,16 @@ ApplicationWindow {
                 spacing: 5
                 Icon {
                     anchors.verticalCenter: parent.verticalCenter
-                    name: wifiLine.conflict ? "person-alert" : "warning"
+                    name: wifiLine.conflict ? "person-alert" : wifiLine.keyringLocked ? "lock" : "warning"
                     size: 12
                     color: wifiLine.tint
                 }
                 Text {
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
-                    readonly property real room: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24
-                                                           - (takeButton.visible ? takeButton.width + 8 : 0) - 17)
+                    readonly property real room: Math.max(80, root.noticeRoom
+                                                           - (takeButton.visible ? takeButton.width + 8 : 0)
+                                                           - (unlockButton.visible ? unlockButton.width + 8 : 0) - 17)
                     width: Math.min(implicitWidth, Math.min(wifiLine.conflict ? 400 : 300, room))
                     text: wifiLine.text
                     font.pixelSize: 11
@@ -729,6 +797,14 @@ ApplicationWindow {
                 ToolTip.delay: 400
                 ToolTip.text: wifiLine.conflict ? (wifiLine.conflict.take_control_help || "") : ""
             }
+            AppButton {
+                id: unlockButton
+                visible: wifiLine.keyringLocked
+                anchors.verticalCenter: parent.verticalCenter
+                height: 22
+                text: "Unlock..."
+                onClicked: wifi.unlockTokens()
+            }
         }
         MouseArea {
             anchors.fill: parent
@@ -739,7 +815,7 @@ ApplicationWindow {
         }
         ToolTip.visible: wifiLineHover.containsMouse && wifiLine.active && !takeHover.hovered
         ToolTip.delay: 400
-        ToolTip.text: wifiLine.text
+        ToolTip.text: wifiLine.keyringLocked ? (st.token_store_message || "") : wifiLine.text
     }
 
     Item {
@@ -748,9 +824,9 @@ ApplicationWindow {
         property string shownText: ""
         property string shownDetail: ""
         readonly property bool active: bridge.noticeText !== "" && !wifiLine.active
-        readonly property real maxWidth: Math.max(80, root.width - root.sidebarWidth - (isMacOS ? 16 : 104) - 24)
-        // A link change is informational (secondary, swap arrows); the rest warn
-        readonly property bool info: bridge.noticeIcon === "swap"
+        readonly property real maxWidth: Math.max(80, root.noticeRoom)
+        // A link change (swap arrows) and what went well (check mark) are neutral; the rest warn
+        readonly property bool info: bridge.noticeIcon === "swap" || bridge.noticeIcon === "check"
         readonly property color tint: info ? (isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)) : isMacOS ? MacColors.orange : "#ff9f0a"
         Connections {
             target: bridge
@@ -775,7 +851,7 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 name: bridge.noticeIcon !== "" ? bridge.noticeIcon : "warning"
                 size: 12
-                color: notice.tint
+                color: bridge.noticeIcon === "check" ? (isMacOS ? MacColors.green : "#32d74b") : notice.tint
             }
             Text {
                 id: noticeLabel
@@ -802,6 +878,19 @@ ApplicationWindow {
         ToolTip.delay: 400
         ToolTip.text: notice.shownDetail !== "" ? notice.shownDetail : notice.shownText
     }
+
+    // What the device has not stored yet, left of whichever notice shows
+    DeviceSaveReminder {
+        id: reminder
+        z: 903
+        readonly property real room: active ? width + 10 : 0
+        allowed: !root.showWizard
+        anchors.right: parent.right
+        anchors.rightMargin: (isMacOS ? 16 : 104) + (wifiLine.active ? wifiLine.width + 10 : notice.active ? notice.width + 10 : -6)
+        y: Math.round((root.titlebarHeight - height) / 2)
+    }
+    // The seconds to a save are only asked for while they are on screen
+    Binding { target: bridge; property: "watchSaving"; value: reminder.detailShown || settingsWindow.showsSaving }
 
     WindowResizeEdges {
         window: root
@@ -832,6 +921,7 @@ ApplicationWindow {
     // Separate windows
     MatrixMixerWindow { id: matrixWindow }
     LoudnessWindow { id: loudnessWindow }
+    ToneWindow { id: toneWindow }
     CrossfeedWindow { id: crossfeedWindow }
     VolumeLevellerWindow { id: levellerWindow }
     PsychoacousticBassWindow { id: psybassWindow }
@@ -848,8 +938,9 @@ ApplicationWindow {
 
     function openToolWindow(name) {
         if (name.indexOf("url:") === 0) { Qt.openUrlExternally(name.substring(4)); return }
+        if (name === "about") { openSettingsPage("about"); return }
         if (name === "gettingStarted") { setupRequested = true; return }
-        var w = { matrix: matrixWindow, loudness: loudnessWindow, crossfeed: crossfeedWindow,
+        var w = { matrix: matrixWindow, loudness: loudnessWindow, tone: toneWindow, crossfeed: crossfeedWindow,
                   leveller: levellerWindow, psybass: psybassWindow, subharm: subharmWindow,
                   tube: tubeWindow, upmix: upmixWindow, spatial: spatialWindow, stats: statsWindow,
                   spectrum: spectrumWindow, graph: graphWindow, siggen: siggenWindow, monitor: monitorWindow,
@@ -867,9 +958,7 @@ ApplicationWindow {
     AppMenu {
         id: appMenu
         parent: Overlay.overlay
-        onCommitRequested: commitDialog.open()
-        onRevertRequested: revertDialog.open()
-        onFactoryResetRequested: factoryResetDialog.open()
+        actions: presetActions
         onOpenWindow: root.openToolWindow(name)
         onFileAction: root.fileAction(name)
         onAutoeqUpdateRequested: autoeqUpdate.open()
@@ -926,6 +1015,7 @@ ApplicationWindow {
                                                                : configFiles.exportFilters(file)
             if (!r.ok) root.showFileResult("Export Failed", [r.error], false)
             else if (root.pendingFileAction === "exportConfig") root.showFileResult("Configuration Exported", [r.message], true)
+            else root.showFileResult("Filters Exported", ["Filters exported successfully"], true)
         }
     }
 
@@ -949,8 +1039,8 @@ ApplicationWindow {
                 fileChoice.title = "Import Device Configuration"
                 fileChoice.message = lines.join("\n\n")
                 fileChoice.checks = [
-                    { key: "volumes", text: "Volume levels", detail: "Master and listening volume", checked: false },
-                    { key: "hardware", text: "Hardware I/O", detail: "GPIO pins, clocks, ADAT, inputs, output limiters", checked: false }
+                    { key: "volumes", text: "Volume levels", detail: "Listening volume", checked: false },
+                    { key: "hardware", text: "Hardware I/O", detail: "GPIO pins, clocks, ADAT, inputs, output limiters, AC-3/DTS decoding, LG Sound Sync", checked: false }
                 ]
                 fileChoice.buttons = [{ key: "cancel", text: "Cancel" }, { key: "import", text: "Import", role: "primary" }]
                 fileChoice.open()
@@ -974,7 +1064,7 @@ ApplicationWindow {
         }
     }
 
-    // ── Device backup and restore (File > Import / Export > Device Backup) ──
+    // ── Device backup and restore (File menu) ──
     DeviceBackupFlow { id: backupFlow; folder: root.documentsFolder }
 
     // ── A DSPi this user can't open (no udev rule, e.g. the bare AppImage) ──
@@ -1024,12 +1114,26 @@ ApplicationWindow {
         icon: "input"
         onChosen: {
             if (key !== "import") return
-            var r = mode === "config"
-                ? configFiles.importConfiguration(configFile, checkedKeys.indexOf("volumes") >= 0, checkedKeys.indexOf("hardware") >= 0)
-                : configFiles.importFilters(checkedKeys)
-            if (!r.ok) root.showFileResult("Import Failed", [r.error], false)
-            else root.showFileResult(r.clean === false ? "Import Finished" : "Import Complete", r.lines, r.clean !== false)
+            var done = function (r) {
+                importProgress.close()
+                if (!r.ok) root.showFileResult("Import Failed", [r.error], false)
+                else root.showFileResult(r.clean === false ? "Import Finished" : "Import Complete", r.lines, r.clean !== false)
+            }
+            if (mode === "config") {
+                importProgress.open()
+                configFiles.importConfiguration(configFile, checkedKeys.indexOf("volumes") >= 0, checkedKeys.indexOf("hardware") >= 0, done)
+            } else configFiles.importFilters(checkedKeys, done)
         }
+    }
+    // A few hundred requests: over a hub or the air this takes a while (macOS
+    // ConfigurationProgressSheet)
+    AppDialog {
+        id: importProgress
+        icon: "input"
+        title: "Import Device Configuration"
+        message: "Writing settings to the device..."
+        progress: bridge.operation === "importConfig" ? bridge.operationProgress : 0
+        holdOpen: true
     }
 
     AppDialog {
@@ -1037,76 +1141,31 @@ ApplicationWindow {
         buttons: [{ key: "ok", text: "OK", role: "primary" }]
     }
 
-    // ── Unsaved changes ──
-    // Before anything that would lose them (preset switch, Copy to, closing
-    // the window): Save stores them in the active preset, Discard carries on
-    // without, Cancel stops. action(choice) runs with "none", "save" (already
-    // saved; a failed save is reported and stops) or "discard".
-    function withUnsaved(action, onSaveFailed) {
-        if (!bridge.connected || !bridge.presetDirty) { action("none"); return }
-        var lines = bridge.presetChanges()
-        var shown = lines.slice(0, 15).map(function (l) { return { text: l } })
-        if (lines.length > 15) {
-            var more = lines.length - 15
-            shown.push({ text: "…and " + more + " more change" + (more === 1 ? "" : "s") })
-        }
-        unsavedDialog.details = shown
-        unsavedDialog.pending = action
-        unsavedDialog.onSaveFailed = onSaveFailed || null
-        unsavedDialog.open()
-    }
-    function saveActivePreset() {
-        var slot = bridge.activePresetSlot
-        if (bridge.presetName(slot) === "") bridge.setPresetName(slot, "Preset " + (slot + 1))
-        return bridge.savePreset(slot)
-    }
-    // The sidebar's Save: straight to the active preset, reporting only a failure
-    function quickSavePreset() {
-        var status = saveActivePreset()
-        if (status !== 0) showFileResult("Error", ["Failed to save preset (" + presetFailureText(status) + ")"], false)
-    }
-    function switchPreset(slot) {
-        withUnsaved(function (choice) {
-            var status = bridge.loadPreset(slot)
-            if (status !== 0)
-                showFileResult("Load Failed", [status === 3 ? "Preset data is corrupted." : "Failed to load preset (error " + status + ")."], false)
-        })
-    }
-    // Switching devices: staged Settings edits belong to this device, and the
-    // preset may have unsaved changes (as on macOS)
+    // ── Presets and unsaved changes ──
+    PresetActions { id: presetActions }
+    function switchPreset(slot) { presetActions.load(slot) }
+    // Switching devices: the preset may have unsaved changes (as on macOS)
     // routeId: "local" or a hub id (DSPi Link); "" picks the board's default
     // route. The same board over another route keeps its state on the board,
-    // so it switches without the prompts; picking the board in use again
+    // so it switches without the prompt; picking the board in use again
     // while it is not connected is a retry (macOS switchToDevice).
     function switchDevice(serial, routeId) {
         routeId = routeId || ""
         var sameBoard = serial === bridge.selectedSerial
-        var currentRoute = bridge.isRemote ? (dspiLink.selection.hub_id || "") : bridge.onWifi ? "wifi" : "local"
+        var currentRoute = bridge.isRemote ? (dspiLink.selection.hub_id || "") : bridge.onWireless ? "wifi" : "local"
         if (sameBoard && routeId !== "" && routeId !== currentRoute) { openRoute(serial, routeId); return }
         if (sameBoard && bridge.connected) return
         if (sameBoard) { openRoute(serial, routeId); return }
-        if (bridge.connected && settingsWindow.hasPendingChanges) {
-            settingsDiscard.serial = serial
-            settingsDiscard.routeId = routeId
-            settingsDiscard.open()
-            return
-        }
-        withUnsaved(function (choice) { root.openRoute(serial, routeId) })
+        presetActions.withUnsaved({ aborting: "The device was not switched.", proceed: function () { root.openRoute(serial, routeId) } })
     }
-    // Take Control of a Wi-Fi device another Console holds: the board is
-    // read again from the device afterwards, so the staged Settings edits and
-    // an unsaved preset are asked about first (Windows bug 8). Never automatic.
+    // Take Control of a wireless device another Console holds: the board is
+    // read again from the device afterwards, so an unsaved preset is asked
+    // about first (Windows bug 8). Never automatic.
     function takeWifiControl(serial) {
         if (serial === "") return
-        var go = function () { wifi.takeControl(serial) }
-        if (bridge.connected && settingsWindow.hasPendingChanges) {
-            settingsDiscard.serial = serial
-            settingsDiscard.routeId = "wifi"
-            settingsDiscard.then = go
-            settingsDiscard.open()
-            return
-        }
-        withUnsaved(function (choice) { go() })
+        presetActions.withUnsaved({ aborting: "", proceed: function () {
+            if (!wifi.takeControl(serial)) bridge.showNotice(wifi.status.error || "Could not reach the device over Wi-Fi.")
+        } })
     }
     // Through DSPi Link when it is up (it also knows the boards on other
     // hubs), else straight to the USB board
@@ -1116,56 +1175,6 @@ ApplicationWindow {
         else
             bridge.selectDevice(serial)
     }
-    // Text for a failed preset operation: the device lock gets the shared
-    // wording, anything else its status code (macOS presetFailureText)
-    function presetFailureText(status) {
-        return status === 0xFE ? dspiLink.lockRefusal() : "error " + status
-    }
-    AppDialog {
-        id: settingsDiscard
-        property string serial: ""
-        property string routeId: ""
-        // What follows instead of opening the route (Take Control)
-        property var then: null
-        icon: "warning"
-        iconTint: "#ff9f0a"
-        title: "Unsaved Settings Changes"
-        message: "Settings has pending changes for the current device that have not been saved. Switching devices will discard them."
-        buttons: [{ key: "cancel", text: "Cancel" }, { key: "switch", text: "Discard and Switch", role: "destructive" }]
-        onChosen: {
-            var go = then
-            then = null
-            if (key !== "switch") return
-            settingsWindow.discardPending()
-            var s = serial, r = routeId
-            root.withUnsaved(function (choice) { if (go) go(); else root.openRoute(s, r) })
-        }
-    }
-    AppDialog {
-        id: unsavedDialog
-        property var pending: null
-        property var onSaveFailed: null
-        icon: "warning"
-        iconTint: "#ff9f0a"
-        title: "Unsaved Changes"
-        message: "The current preset has unsaved changes. Save before continuing?"
-        buttons: [{ key: "cancel", text: "Cancel" }, { key: "discard", text: "Discard" }, { key: "save", text: "Save", role: "primary" }]
-        onChosen: {
-            var action = pending
-            pending = null
-            if (!action || key === "cancel") { root.quitting = false; updater.quitCancelled(); return }
-            if (key === "save") {
-                var status = root.saveActivePreset()
-                if (status !== 0) {
-                    if (onSaveFailed) onSaveFailed(status)
-                    else root.showFileResult("Save Failed", ["Failed to save preset (" + root.presetFailureText(status) + ")."], false)
-                    return
-                }
-            }
-            action(key)
-        }
-    }
-
     // Closing the main window quits: ask about unsaved changes first. With
     // the tray icon on it hides to the tray instead and nothing is lost, so
     // no prompt (macOS windowShouldClose). quitApp() quits for real (the
@@ -1178,26 +1187,48 @@ ApplicationWindow {
         // half of its slots written (Windows CanQuit)
         if (deviceBackup.busy) { updater.quitCancelled(); return }
         quitting = true
-        // The unsaved-changes prompt needs the window on screen
-        if (!root.visible && bridge.connected && bridge.presetDirty) backgroundMode.restore()
+        // The questions need the window on screen
+        if (!root.visible && bridge.connected && (bridge.presetDirty || settingsWait())) backgroundMode.restore()
         root.close()
     }
     Connections { target: backgroundMode; function onQuitRequested() { root.quitApp() } }
     onClosing: {
         if (deviceBackup.busy) { close.accepted = false; if (quitting) { quitting = false; updater.quitCancelled() } return }
-        if (!quitting && backgroundMode.showInTray && backgroundMode.trayAvailable) {
+        // Logging out closes the window for good: refusing would cancel the logout
+        if (!quitting && !backgroundMode.sessionEnding() && backgroundMode.showInTray && backgroundMode.trayAvailable) {
             close.accepted = false
             backgroundMode.minimise()
             return
         }
         // Closing the main window quits, tool windows and all (as on macOS)
-        if (closeConfirmed || !bridge.connected || !bridge.presetDirty) { Qt.quit(); return }
+        if (closeConfirmed || !bridge.connected || !(bridge.presetDirty || root.settingsWait())) { Qt.quit(); return }
         close.accepted = false
-        withUnsaved(function (choice) { root.closeConfirmed = true; root.close() },
-                    function (status) {
-                        quitAnyway.message = "Failed to save preset (" + root.presetFailureText(status) + "). Quit anyway?"
-                        quitAnyway.open()
-                    })
+        presetActions.withUnsaved({
+            // Saving a preset stores waiting device settings too
+            proceed: function (choice) { if (choice !== "save" && root.settingsWait()) waitingDialog.open(); else root.quitNow() },
+            cancelled: root.quitCancelled,
+            failed: function (status) {
+                quitAnyway.message = "The preset could not be saved (" + presetActions.failureText(status) + "). Quit anyway?"
+                quitAnyway.open()
+            }
+        })
+    }
+    function quitNow() { closeConfirmed = true; close() }
+    function quitCancelled() { quitting = false; updater.quitCancelled() }
+    // Settings that wait for the audio to stop (SAVE_STATUS_AT_SILENCE) are
+    // stored without this app, so this only offers not to wait
+    function settingsWait() { return bridge.connected && bridge.saving.status === 3 }
+    AppDialog {
+        id: waitingDialog
+        icon: "clock"
+        title: "Some settings are not saved yet"
+        message: "The device saves them by itself when the audio stops, as long as it stays switched on.\n\nSave Now mutes the audio for a moment."
+        buttons: [{ key: "quit", text: "Quit", role: "primary" }, { key: "save", text: "Save Now and Quit" }, { key: "cancel", text: "Cancel" }]
+        onChosen: {
+            if (key !== "quit" && key !== "save") { root.quitCancelled(); return }
+            if (key === "save") deviceSaving.saveNow()
+            root.quitNow()
+        }
     }
     AppDialog {
         id: quitAnyway
@@ -1205,7 +1236,7 @@ ApplicationWindow {
         iconTint: "#ff9f0a"
         title: "Save Failed"
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "quit", text: "Quit", role: "destructive" }]
-        onChosen: if (key === "quit") { root.closeConfirmed = true; root.close() } else { root.quitting = false; updater.quitCancelled() }
+        onChosen: if (key === "quit") root.quitNow(); else root.quitCancelled()
     }
 
     // ── AutoEQ database ──
@@ -1249,49 +1280,6 @@ ApplicationWindow {
         onAccepted: { var r = autoeq.importFile(file); root.showFileResult(r.ok ? "AutoEQ Database" : "Import Failed", [r.message], r.ok) }
     }
 
-    // ── Commit, Revert and Factory Reset (macOS wording) ──
-    AppDialog {
-        id: commitDialog
-        icon: "save"
-        title: "Save Preset"
-        message: "Save current parameters to preset slot " + (bridge.activePresetSlot + 1) + "?"
-        buttons: [{ key: "cancel", text: "Cancel" }, { key: "save", text: "Save", role: "primary" }]
-        onChosen: {
-            if (key !== "save") return
-            var status = root.saveActivePreset()
-            root.showFileResult(status === 0 ? "Success" : "Error",
-                                [status === 0 ? "Preset saved successfully" : "Failed to save preset (" + root.presetFailureText(status) + ")"], status === 0)
-        }
-    }
-    AppDialog {
-        id: revertDialog
-        icon: "revert"
-        title: "Revert to Saved"
-        message: "Revert to last saved parameters?\n\nCurrent unsaved changes will be lost."
-        buttons: [{ key: "cancel", text: "Cancel" }, { key: "revert", text: "Revert", role: "primary" }]
-        onChosen: {
-            if (key !== "revert") return
-            var status = bridge.loadParams()
-            if (status === 0) root.showFileResult("Success", ["Parameters reverted successfully"], true)
-            else if (status === 2) root.showFileResult("No Saved Parameters", ["No saved parameters found.\n\nThe device is using factory defaults."], true)
-            else root.showFileResult("Error", [status === 3 ? "Saved data is corrupted" : "Failed to load parameters"], false)
-        }
-    }
-    AppDialog {
-        id: factoryResetDialog
-        icon: "warning"
-        iconTint: "#ff6961"
-        title: "Factory Reset"
-        message: "Do you wish to clear all active parameters?\n\nThis will not overwrite your saved parameters unless you run Commit Parameters."
-        buttons: [{ key: "cancel", text: "Cancel" }, { key: "reset", text: "Reset", role: "destructive" }]
-        onChosen: {
-            if (key !== "reset") return
-            var status = bridge.factoryReset()
-            root.showFileResult(status === 0 ? "Success" : "Error",
-                                [status === 0 ? "Factory reset complete" : "Failed to reset parameters"], status === 0)
-        }
-    }
-
     // Shortcuts (Linux has no native menu bar to carry them); like the
     // menu, off while the Getting Started wizard has the window. Those that
     // open a window work from any window, as menu shortcuts do on macOS (so
@@ -1301,9 +1289,10 @@ ApplicationWindow {
     // (Windows DeviceFlowGate), and the app can't be quit
     Shortcut { sequences: [StandardKey.Quit]; context: Qt.ApplicationShortcut; enabled: !deviceBackup.busy; onActivated: root.quitApp() }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Alt+M"; enabled: backgroundMode.trayAvailable && !deviceBackup.running; onActivated: backgroundMode.minimise() }
-    Shortcut { sequence: "Ctrl+S"; enabled: !root.showWizard && bridge.connected && !deviceBackup.running; onActivated: commitDialog.open() }
+    Shortcut { sequence: "Ctrl+S"; enabled: !root.showWizard && bridge.connected && !deviceBackup.running; onActivated: presetActions.save() }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+M"; enabled: !root.showWizard && !deviceBackup.running; onActivated: matrixWindow.visible = !matrixWindow.visible }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+L"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("loudness") }
+    Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+E"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("tone") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+X"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("crossfeed") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+V"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("leveller") }
     Shortcut { context: Qt.ApplicationShortcut; sequence: "Ctrl+Shift+P"; enabled: !root.showWizard && !deviceBackup.running; onActivated: root.openToolWindow("psybass") }

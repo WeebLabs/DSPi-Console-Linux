@@ -2,7 +2,7 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 
 // A right-click / action menu in the shared menu style (MenuStyle).
-// items: [{ key, text, icon?, shortcut?, enabled?, danger? } | { separator: true }]
+// items: [{ key, text, icon?, shortcut?, enabled?, danger?, help? (tooltip) } | { separator: true }]
 // Emits triggered(key). openAt(item, x, y) opens at a point in `item`
 // (e.g. the click position), kept inside the window.
 Popup {
@@ -186,8 +186,12 @@ Popup {
                 color: isMacOS ? (row.hot ? "white" : MenuStyle.dimText) : row.hot ? Qt.rgba(1, 1, 1, 0.8) : MenuStyle.dimText
             }
             MouseArea {
+                id: rowArea
                 anchors.fill: parent
                 hoverEnabled: true
+                ToolTip.text: entry.help || ""
+                ToolTip.visible: containsMouse && !!entry.help
+                ToolTip.delay: 500
                 cursorShape: row.usable ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onEntered: menu.current = entryIndex
                 onExited: if (menu.current === entryIndex) menu.current = -1

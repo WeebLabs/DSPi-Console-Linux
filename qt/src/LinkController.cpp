@@ -192,17 +192,14 @@ void LinkController::readNotice()
 {
     const QVariantMap n = readJson([this](char *b, uint32_t len) { return dspi_link_notice_json(m_core, b, len); }).toMap();
     const QVariantMap lock = n.value("lock").toMap();
-    if (lock != m_lockNotice) {
-        m_lockNotice = lock;
-        emit noticeChanged();
-    }
     // A refusal with a status this build does not name shows where the
     // device's own refusals show
     const QVariantMap refusal = n.value("refusal").toMap();
     const QString text = refusal.value("text").toString();
-    if (!text.isEmpty() && text != m_refusalShown)
+    const quint64 seq = refusal.value("seq").toULongLong();
+    if (!text.isEmpty() && seq != m_refusalShown)
         m_bridge->showNotice(text, refusal.value("detail").toString(), 5);
-    m_refusalShown = text;
+    m_refusalShown = seq;
     if (!lock.isEmpty()) m_bridge->showLockNotice(lock.value("text").toString());
 }
 
@@ -282,13 +279,6 @@ void LinkController::revokeClient(qint64 cid)
     readClients();
 }
 
-void LinkController::renameClient(qint64 cid, const QString &name)
-{
-    if (!m_hubUp || name.trimmed().isEmpty()) return;
-    dspi_link_client_rename(m_core, cid, name.trimmed().toUtf8().constData());
-    readClients();
-}
-
 void LinkController::setKeepAwake(bool on)
 {
     if (!m_hubUp) return;
@@ -313,11 +303,6 @@ void LinkController::setLookForHubs(bool on)
     readHubs();
 }
 
-void LinkController::refreshHubs()
-{
-    if (m_clientUp) dspi_link_refresh_hubs(m_core);
-}
-
 int LinkController::addHubAddress(const QString &address)
 {
     if (!m_clientUp) return DSPI_LINK_ADDRESS_INVALID;
@@ -336,13 +321,6 @@ void LinkController::removeHubAddress(const QString &address)
 bool LinkController::isValidHubAddress(const QString &text) const
 {
     return dspi_link_is_valid_hub_address(text.trimmed().toUtf8().constData());
-}
-
-void LinkController::forgetHub(const QString &hubId)
-{
-    if (!m_clientUp) return;
-    dspi_link_forget_hub(m_core, hubId.toUtf8().constData());
-    readHubs();
 }
 
 bool LinkController::selectRoute(const QString &serial, const QString &routeId)
@@ -372,11 +350,6 @@ void LinkController::takeRtaControl()
 {
     // Local or remote: a console sharing its USB board follows its clients too
     dspi_link_rta_take_control(m_core);
-}
-
-bool LinkController::canUpdateFirmware() const
-{
-    return !m_clientUp || dspi_link_can_update_firmware(m_core);
 }
 
 QString LinkController::lockRefusal() const

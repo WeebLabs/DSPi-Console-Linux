@@ -45,10 +45,12 @@ pub mod function {
     pub const CONTROL_SURFACE: u8 = 12;
     /// Index = output slot; role 0 left, 1 right (one PWM slice).
     pub const PWM_OUT: u8 = 13;
+    /// The Pico W's radio chip: fixed pins, no command.
+    pub const RADIO: u8 = 14;
 
     /// Every function this console names, in id order.
-    pub const ALL: [u8; 12] = [OUTPUT, I2S_CLOCK, MCK, ADAT_TX, ADAT_RX, SPDIF_RX, I2S_RX, DAC_MUTE,
-                               UART_CTRL, I2C_CTRL, CONTROL_SURFACE, PWM_OUT];
+    pub const ALL: [u8; 13] = [OUTPUT, I2S_CLOCK, MCK, ADAT_TX, ADAT_RX, SPDIF_RX, I2S_RX, DAC_MUTE,
+                               UART_CTRL, I2C_CTRL, CONTROL_SURFACE, PWM_OUT, RADIO];
 }
 
 /// The Overview groups claims by this (macOS `PinFunction.role`).
@@ -96,7 +98,7 @@ pub const CS_REPLY_SIZE: usize = 80;
 const MAX_REPLY: u16 = 80;
 const PIN_STATE_SIZE: u16 = 24;
 /// `VC_REPLY_MAX`; the claim list is shorter whenever there are fewer claims.
-const CLAIMS_REQUEST: u16 = 256;
+pub(crate) const CLAIMS_REQUEST: u16 = 256;
 
 fn u16_at(d: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([d[o], d[o + 1]])
@@ -461,14 +463,14 @@ impl PinMapSnapshot {
 
 /// The per-connection store. The front end counts watchers (pin views on
 /// screen) and asks for refreshes; it schedules the retries this answers.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PinMapStore {
     pub snapshot: PinMapSnapshot,
     watchers: u32,
     cs_watchers: BTreeMap<u8, u32>,
     /// S/PDIF inputs this build has (INPUT.SPDIF_RX_CONFIG byte 0), read once
     /// per connection.
-    spdif_limit: Option<u8>,
+    pub(crate) spdif_limit: Option<u8>,
 }
 
 /// `dspi_pin_map_refresh` result bits.
@@ -521,25 +523,6 @@ impl PinMapStore {
 }
 
 impl DspiCore {
-    /// What the store sweeps for this board (macOS `pinMapShape`).
-    fn pin_map_shape(&mut self) -> PinMapShape {
-        let limit = match self.pin_map.spdif_limit {
-            Some(n) => n,
-            None => {
-                let n = self.spdif_input_limit() as u8;
-                self.pin_map.spdif_limit = Some(n);
-                n
-            }
-        };
-        let s = &self.state;
-        PinMapShape {
-            pin_outputs: s.num_pin_outputs.min(crate::types::MAX_PHYSICAL_OUTPUTS as u8),
-            spdif_inputs: limit.max(1),
-            i2s_pairs: if s.platform_id == 1 { 4 } else { 1 },
-            cs_types: (1..self.cs.types.len()).filter(|&t| self.cs.types[t].1 > 0).map(|t| t as u8).collect(),
-        }
-    }
-
     /// The S/PDIF inputs this build has, as last read (4 before the first read).
     pub fn pin_spdif_limit(&self) -> u8 {
         self.pin_map.spdif_limit.unwrap_or(4)
@@ -549,17 +532,39 @@ impl DspiCore {
     /// `run`). `force` re-reads even when the pin generation looks
     /// unchanged. Returns `PINMAP_*` bits.
     pub fn refresh_pin_map(&mut self, force: bool) -> u32 {
-        let Ok(dev) = self.dev() else { return 0 };
-        let connection = dev.generation();
-        let shape = self.pin_map_shape();
-        let sweep = self.pin_map.watchers > 0;
-        let cs_slots: Vec<u8> = self.pin_map.cs_watchers.keys().copied().collect();
-        let previous = self.pin_map.snapshot.clone();
-        let outcome = run_refresh(&dev, force, sweep, &cs_slots, &shape, previous);
-        if dev.generation() != connection {
+        let Some(read) = self.pin_map_read(force) else { return 0 };
+        let done = read.run();
+        self.adopt_pin_map(done)
+    }
+
+    /// The parts of a refresh, for a worker: `run` reads without the core,
+    /// `adopt_pin_map` puts the answer in.
+    pub(crate) fn pin_map_read(&self, force: bool) -> Option<PinMapRead> {
+        let dev = self.dev().ok()?;
+        Some(PinMapRead {
+            connection: dev.generation(),
+            dev,
+            force,
+            sweep: self.pin_map.watchers > 0,
+            cs_slots: self.pin_map.cs_watchers.keys().copied().collect(),
+            // macOS `pinMapShape`; the S/PDIF inputs are asked for once
+            spdif_limit: self.pin_map.spdif_limit,
+            shape: PinMapShape {
+                pin_outputs: self.state.num_pin_outputs.min(crate::types::MAX_PHYSICAL_OUTPUTS as u8),
+                spdif_inputs: 0,
+                i2s_pairs: if self.state.platform_id == 1 { 4 } else { 1 },
+                cs_types: (1..self.cs.types.len()).filter(|&t| self.cs.types[t].1 > 0).map(|t| t as u8).collect(),
+            },
+            previous: self.pin_map.snapshot.clone(),
+        })
+    }
+
+    pub(crate) fn adopt_pin_map(&mut self, done: PinMapDone) -> u32 {
+        if self.dev().map(|d| d.generation()).ok() != Some(done.connection) {
             return 0;
         }
-        match outcome {
+        self.pin_map.spdif_limit = Some(done.spdif_limit);
+        match done.outcome {
             Outcome::Updated(snap, busy) => {
                 let mut r = 0;
                 if snap != self.pin_map.snapshot {
@@ -574,6 +579,32 @@ impl DspiCore {
             Outcome::Deferred => PINMAP_RETRY_LATER,
             Outcome::Gone | Outcome::Unchanged => 0,
         }
+    }
+}
+
+pub(crate) struct PinMapRead {
+    dev: crate::transport::Device,
+    connection: u64,
+    force: bool,
+    sweep: bool,
+    cs_slots: Vec<u8>,
+    spdif_limit: Option<u8>,
+    shape: PinMapShape,
+    previous: PinMapSnapshot,
+}
+
+pub(crate) struct PinMapDone {
+    connection: u64,
+    spdif_limit: u8,
+    outcome: Outcome,
+}
+
+impl PinMapRead {
+    pub(crate) fn run(mut self) -> PinMapDone {
+        let spdif_limit = self.spdif_limit.unwrap_or_else(|| crate::pinio::spdif_input_limit(&self.dev) as u8);
+        self.shape.spdif_inputs = spdif_limit.max(1);
+        let outcome = run_refresh(&self.dev, self.force, self.sweep, &self.cs_slots, &self.shape, self.previous);
+        PinMapDone { connection: self.connection, spdif_limit, outcome }
     }
 }
 
@@ -775,6 +806,7 @@ impl Namer {
             UART_CTRL => "UART Control".into(),
             I2C_CTRL => "I2C Control".into(),
             CONTROL_SURFACE => format!("Control Surface {i}"),
+            RADIO => "Wireless Radio".into(),
             f => format!("Function {f}"),
         }
     }
@@ -870,6 +902,7 @@ pub fn function_title(f: u8) -> &'static str {
         UART_CTRL => "UART control",
         I2C_CTRL => "I2C control",
         CONTROL_SURFACE => "control surfaces",
+        RADIO => "the wireless radio",
         _ => "pins",
     }
 }
@@ -1129,7 +1162,8 @@ mod tests {
         assert_eq!(n(3, 1, 1), "I2S Slave LRCLK");
         assert_eq!(n(7, 1, 0), "S/PDIF 2 RX");
         assert_eq!(n(12, 3, 0), "Control Surface 4");
-        assert_eq!(n(14, 0, 0), "Function 14");
+        assert_eq!(n(14, 0, 0), "Wireless Radio");
+        assert_eq!(n(15, 0, 0), "Function 15");
         let one = Namer { spdif_inputs: 1, i2s_pairs: 1 };
         assert_eq!(one.owner_name(&PinClaim { function: 8, ..Default::default() }), "I2S RX");
     }
@@ -1258,6 +1292,55 @@ mod tests {
         assert_eq!(busy.refresh_pin_map(true) & PINMAP_RETRY_SOON, PINMAP_RETRY_SOON);
         let (mut locked, _t) = mock(|_| Err(VcStatus::Timeout));
         assert_eq!(locked.refresh_pin_map(true), PINMAP_RETRY_LATER);
+    }
+
+    /// macOS `testLockedKeepsOldDataAndStopsEarly`, `testAbsentAndDenied`,
+    /// `testConnectionChangeDropsTheResult`.
+    #[test]
+    fn a_lock_keeps_the_old_answers_and_another_boards_are_dropped() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+        let refuse = Arc::new(AtomicU8::new(0));
+        let r2 = refuse.clone();
+        let board = move |r: &CmdRequest| {
+            match r2.load(Ordering::SeqCst) {
+                1 => return Err(VcStatus::Locked),
+                2 => return Err(VcStatus::Denied),
+                _ => {}
+            }
+            if r.id() == vc::SYS::PIN_STATE.id {
+                return Ok(state_reply(5, 0, 0xFF));
+            }
+            if r.id() == vc::SYS::PIN_CLAIMS.id {
+                return Ok(claims_reply(5, &[claim(6, 1, 0, true, 0)]));
+            }
+            Ok(avail_reply(0, 1, 5, &[(0xF0, 0xB0)], 1, 1))
+        };
+        let (mut c, t) = mock(board.clone());
+        c.pin_map.watch(true);
+        c.refresh_pin_map(true);
+        // The pin a function holds itself can always be picked again
+        let row = |c: &DspiCore| c.pin_choices("output:1", None, function::OUTPUT, 1, 0, None, Some(6), false).into_iter().find(|r| r.pin == 6);
+        assert!(row(&c).unwrap().enabled);
+
+        let (old, asked) = (c.pin_map().clone(), t.requests().len());
+        refuse.store(1, Ordering::SeqCst);
+        assert_eq!(c.refresh_pin_map(true), PINMAP_RETRY_LATER);
+        assert!(*c.pin_map() == old);
+        assert_eq!(t.requests().len(), asked + 1, "stopped at the first refusal");
+
+        refuse.store(2, Ordering::SeqCst);
+        c.refresh_pin_map(true);
+        assert_eq!(c.pin_map().support, PinSupport::Denied);
+        assert_eq!(c.pin_map_unavailable_reason(), Some("Pin changes need an admin session on this DSPi Link hub"));
+
+        // An answer read before another board was opened goes nowhere
+        refuse.store(0, Ordering::SeqCst);
+        let done = c.pin_map_read(true).unwrap().run();
+        c.forget_device();
+        c.device_manager.attach_for_test(crate::transport::mock::MockTransport::new(|_| Err(VcStatus::VcUnknown)));
+        assert_eq!(c.adopt_pin_map(done), 0);
+        assert_eq!(c.pin_map().support, PinSupport::Unknown);
     }
 
     /// A Control Surfaces pin answer taken during a revert carries the CS

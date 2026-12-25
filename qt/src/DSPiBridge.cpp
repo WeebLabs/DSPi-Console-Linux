@@ -1,4 +1,6 @@
 #include "DSPiBridge.h"
+#include "DeviceOperations.h"
+#include "HostAudioFormat.h"
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QJsonDocument>
@@ -10,6 +12,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
+#include <QJSEngine>
 #include <QTemporaryFile>
 #include <QThreadPool>
 #include <cstring>
@@ -41,18 +44,72 @@ static const char *kOutputColors[MAX_OUTPUTS] = {
 
 bool DSPiBridge::s_usbDisabled = false;
 
+// A text from the core: `call` fills the buffer and returns the size it needs,
+// so one that was too small is grown and filled again
+template <typename F>
+static QByteArray coreText(F call, int room = 4096) {
+    QByteArray buf(room, '\0');
+    for (int attempt = 0; attempt < 3; attempt++) {
+        const uint32_t needed = call(buf.data(), uint32_t(buf.size()));
+        if (needed == 0) break;
+        if (needed <= uint32_t(buf.size())) return buf.left(int(needed) - 1);
+        buf = QByteArray(int(needed) + 256, '\0');
+    }
+    return {};
+}
+
 DSPiBridge::DSPiBridge(QObject *parent)
     : QObject(parent)
 {
     m_core = dspi_core_new();
+    dspi_reload_by_job(m_core);
+    m_operations = new DeviceOperations(this);
+    connect(m_operations, &DeviceOperations::currentChanged, this, &DSPiBridge::operationChanged);
+    connect(m_operations, &DeviceOperations::progressChanged, this, &DSPiBridge::operationProgressChanged);
     // Every state change may make the preset dirty or clean again
     connect(this, &DSPiBridge::stateChanged, this, &DSPiBridge::updatePresetDirty);
+    connect(this, &DSPiBridge::stateChanged, this, [this]() { noteEnabledOutputs(true); });
 
     // Only the first input pair is visible on the graph by default
     for (int i = 0; i < kAppChannelCount; i++)
         m_channelVisible[i] = (i < 2);
 
     memset(&m_status, 0, sizeof(m_status));
+
+    m_heldTimer = new QTimer(this);
+    m_heldTimer->setSingleShot(true);
+    m_heldTimer->setInterval(200);
+    connect(m_heldTimer, &QTimer::timeout, this, &DSPiBridge::scheduleNotifications);
+
+    m_saveTimer = new QTimer(this);
+    m_saveTimer->setInterval(500);
+    connect(m_saveTimer, &QTimer::timeout, this, [this]() {
+        if (stateHeld() || !usable()) return;
+        if (dspi_saving_poll(m_core)) savingUpdated();
+        else updateSavePoll();
+    });
+
+    m_outputBlockTimer = new QTimer(this);
+    m_outputBlockTimer->setInterval(50);
+    connect(m_outputBlockTimer, &QTimer::timeout, this, [this]() {
+        if (stateHeld()) return;
+        const bool landed = !usable() || dspi_fetch_output_block(m_core);
+        if (!landed && ++m_outputBlockPolls < 60) return;
+        if (!landed) dspi_give_up_output_block(m_core);
+        m_outputBlockTimer->stop();
+        emit stateChanged();
+        refreshPinMap(true);
+        emit outputBlockSettled(landed);
+    });
+
+    connect(this, &DSPiBridge::stateChanged, this, [this]() {
+        QStringList names;
+        for (int ch = 0; ch < kAppChannelCount; ch++) names << channelName(ch);
+        if (names == m_namesShown) return;
+        m_namesShown = names;
+        m_namesRevision++;
+        emit namesChanged();
+    });
 
     // Status timer (60ms)
     m_statusTimer = new QTimer(this);
@@ -86,7 +143,7 @@ DSPiBridge::DSPiBridge(QObject *parent)
     m_latencyTimer->setInterval(100);
     connect(m_latencyTimer, &QTimer::timeout, this, [this]() {
         if (!usable() || m_selectedSerial != m_latencySerial) { m_latencyTimer->stop(); return; }
-        if (deviceFlowRunning()) return;
+        if (stateHeld()) return;
         if (slowLink()) {
             // Over a hub or Wi-Fi: on a worker, a tick skipped while one is out
             if (m_latencyRead.busy(m_loadGeneration)) return;
@@ -133,6 +190,7 @@ DSPiBridge::~DSPiBridge()
     // Surfaces): every one ends before the core goes. Each is bounded by its
     // link's timeout; main() has already waited for them.
     QThreadPool::globalInstance()->waitForDone();
+    if (m_loadJob) dspi_job_free(m_loadJob);
     if (m_core) dspi_core_free(m_core);
 }
 
@@ -211,54 +269,56 @@ void DSPiBridge::hotplugCallback(uint8_t event, const char *serial, void *userDa
     QString ser = QString::fromUtf8(serial);
     if (event == 0) {
         QMetaObject::invokeMethod(self, [self, ser]() {
-            self->scanDevices();
+            const QVariantMap st = self->wifiStatus();
+            const QString awaited = st.value("awaited").toString();
+            // The board waited for: read again, as it restarted
+            const bool returning = ser == awaited && !self->m_isRemote;
+            // Any other takes over a wireless device nobody picked, or one
+            // that is out of reach
+            const bool takesOver = self->onWireless() && ser != self->m_selectedSerial && !st.value("moving").toBool()
+                                   && (st.value("auto").toBool() || !st.value("available").toBool());
+            self->updateAvailable();
             emit self->deviceArrived(ser);
-            // The core reconnects a returning device by itself, but its state
-            // has to be read again, so (re)select whenever nothing is selected.
+            // Opened and read here, whenever nothing is selected.
             // A board reached through a hub stays in use (the core reopened
-            // a returning USB board for sharing only).
-            // Back during a failover to Wi-Fi: the Wi-Fi side reopens it on
-            // USB (dspi_link_usb_changed) with its state kept
-            const bool returning = self->m_failoverPending && ser == self->m_selectedSerial;
-            if (!returning && !self->m_isRemote && !self->m_onWifi
-                && (self->m_selectedSerial.isEmpty() || !self->deviceOpen()))
+            // a returning USB board for sharing only). The device in use over
+            // the air, back on USB: the core reopens it there
+            // (dspi_link_usb_changed) with its state kept
+            if (returning || takesOver)
+                self->selectDevice(ser);
+            else if (awaited.isEmpty() && !self->m_isRemote && !self->onWireless() && st.value("connecting").isNull()
+                     && !self->m_loading && (self->m_selectedSerial.isEmpty() || !self->deviceOpen()))
                 self->selectDevice(ser);
             emit self->usbChanged();
-            if (returning) {
-                if (self->deviceOpen()) {
-                    self->m_failoverPending = false;
-                    emit self->statusChanged();
-                } else {
-                    self->selectDevice(ser);
-                }
-            }
         }, Qt::QueuedConnection);
     } else {
         QMetaObject::invokeMethod(self, [self, ser]() {
-            const bool ours = self->m_selectedSerial == ser && !self->m_isRemote && !self->m_onWifi;
+            const bool ours = self->m_selectedSerial == ser && !self->m_isRemote && !self->onWireless();
             if (ours) dspi_disconnect(self->m_core);
-            self->scanDevices();
+            self->updateAvailable();
             emit self->deviceDeparted(ser);
-            // The Wi-Fi side hears of it here (dspi_link_usb_changed) and
-            // may take over the board within 2 s: its state is kept then
+            // The core says here whether the board is expected back
+            // (dspi_link_usb_changed)
             emit self->usbChanged();
-            if (ours) {
-                const QVariantMap st = self->wifiStatus();
-                if (st.value("failing_over").toString() == ser) {
-                    self->m_failoverPending = true;
-                    emit self->statusChanged();
-                } else {
-                    self->dropSelection();
-                }
-            }
+            if (!ours) return;
+            self->m_awaited = self->wifiStatus().value("awaited").toString();
+            if (self->m_awaited == ser)
+                emit self->statusChanged();
+            else
+                self->dropSelection();
         }, Qt::QueuedConnection);
     }
 }
 
-// The board in use is gone for good: nothing selected
+// The board in use is gone for good: another USB board, or nothing selected
 void DSPiBridge::dropSelection()
 {
-    m_failoverPending = false;
+    m_awaited.clear();
+    m_connectionError.clear();
+    if (!m_availableSerials.isEmpty()) {
+        selectDevice(m_availableSerials.first());
+        return;
+    }
     m_selectedSerial.clear();
     m_linkKey.clear();
     loadPinMap();
@@ -269,35 +329,37 @@ void DSPiBridge::dropSelection()
 
 QVariantMap DSPiBridge::wifiStatus() const
 {
-    QByteArray buf(4096, '\0');
-    const uint32_t need = dspi_wifi_status_json(m_core, buf.data(), uint32_t(buf.size()));
-    if (need == 0 || need > uint32_t(buf.size())) return QVariantMap();
-    return QJsonDocument::fromJson(QByteArray(buf.constData(), int(need) - 1)).toVariant().toMap();
+    const QByteArray json = coreText([this](char *b, uint32_t n) { return dspi_wifi_status_json(m_core, b, n); });
+    return QJsonDocument::fromJson(json).toVariant().toMap();
 }
 
 void DSPiBridge::setWifiStatus(const QVariantMap &status)
 {
-    const bool wifi = status.value("link").toString() == QLatin1String("wifi");
-    if (wifi != m_onWifi) {
+    const QString link = status.value("link").toString();
+    const bool wifi = link == QLatin1String("wifi"), bluetooth = link == QLatin1String("ble");
+    if (wifi != m_onWifi || bluetooth != m_onBluetooth) {
         m_onWifi = wifi;
+        m_onBluetooth = bluetooth;
         m_statusInFlight = false;
         emit linkSelectionChanged();
     }
-    if (!m_failoverPending) return;
-    if (wifi) {
-        // Took over: the core kept the state and re-reads it (RESYNC)
-        m_failoverPending = false;
-        emit statusChanged();
-    } else if (status.value("failing_over").isNull() && !m_availableSerials.contains(m_selectedSerial)) {
-        // No Wi-Fi route after all (or the retries ran out)
-        dropSelection();
-    }
+    const QString awaited = status.value("awaited").toString();
+    if (m_awaited.isEmpty() || awaited == m_awaited) return;
+    const QString gone = std::exchange(m_awaited, QString());
+    // Not back in time, and nothing else was picked
+    if (gone == m_selectedSerial && !onWireless() && !m_isRemote && !m_loading && !deviceOpen()) dropSelection();
+}
+
+QString DSPiBridge::deviceLink() const
+{
+    if (m_isRemote) return m_hubLink.isEmpty() ? QStringLiteral("usb") : m_hubLink;
+    return m_onWifi ? QStringLiteral("wifi") : m_onBluetooth ? QStringLiteral("ble") : QStringLiteral("usb");
 }
 
 void DSPiBridge::refreshBluetoothConfig()
 {
     if (!usable()) return;
-    dspi_fetch_bluetooth_config(m_core);
+    dspi_fetch_wireless_sources(m_core);
     emit stateChanged();
 }
 
@@ -331,16 +393,13 @@ void DSPiBridge::processRefusals()
     if (lastMessage.isEmpty()) return;
     // The newest refusal shows for 5 s in the status area (macOS
     // DeviceRefusalNotice.post); its hover text names the command
-    setNotice(lastMessage, lastDetail, 5000, 1);
+    showNotice(lastMessage, lastDetail, 5, 1);
     if (m_resyncPending) return;
     m_resyncPending = true;
     QTimer::singleShot(150, this, [this]() {
         m_resyncPending = false;
-        if (!usable() || !dspi_refresh_params(m_core)) return;
-        dspi_fetch_names(m_core);
-        markAllDirty();
-        emit stateChanged();
-        emit magnitudesChanged();
+        if (usable() && !m_operations->waiting("resync"))
+            m_operations->run({ { "op", "resync" } }, [this](const QJsonObject &result) { reloaded(result); });
     });
 }
 
@@ -361,6 +420,12 @@ void DSPiBridge::showNotice(const QString &text, const QString &detail, int seco
 {
     if (!m_noticeIcon.isEmpty()) { m_noticeIcon.clear(); emit noticeChanged(); }
     setNotice(text, detail, qMax(1, seconds) * 1000, qBound(1, lines, 2));
+}
+
+void DSPiBridge::showSuccess(const QString &text, int seconds)
+{
+    if (m_noticeIcon != QLatin1String("check")) { m_noticeIcon = QStringLiteral("check"); emit noticeChanged(); }
+    setNotice(text, QString(), qMax(1, seconds) * 1000, 1);
 }
 
 void DSPiBridge::showLinkNotice(const QString &text)
@@ -424,6 +489,8 @@ QString DSPiBridge::builtInSourceTitle(int source) const
     case 3: return "ADAT";
     case 4: case 5: case 6: return QString("S/PDIF %1").arg(source - 2);
     case 7: return "Bluetooth";
+    case 8: return "AirPlay";
+    case 9: return "VBAN";
     default: return QString("Source %1").arg(source);
     }
 }
@@ -443,6 +510,10 @@ QVariantList DSPiBridge::allInputSources() const
 {
     auto *s = state();
     QVariantList list;
+    // Firmware with INPUT.SOURCES says itself which it has; else as below
+    auto exists = [s](int id, bool fallback) {
+        return s->input_sources_supported ? ((s->input_sources_valid >> id) & 1) != 0 : fallback;
+    };
     auto add = [&](int id, const QString &detail, const QString &icon) {
         QVariantMap m;
         m["id"] = id;
@@ -456,19 +527,20 @@ QVariantList DSPiBridge::allInputSources() const
     // Every S/PDIF input the build has (macOS: multiSpdifSupported ?
     // spdifInputCount : 1), named whether or not it is in the block now;
     // until the pin map has read the build's limit, the inputs in the block.
-    // I2S is listed unconditionally: every V38 build answers I2S_RX_PIN
+    // I2S is listed unconditionally: every V42 build answers I2S_RX_PIN
     const int limit = m_pinMap.value(QStringLiteral("spdifLimit")).toInt();
     const int spdif = qBound(1, limit > 0 ? limit : int(s->spdif_rx_count), 4);
-    for (int k = 0; k < spdif; k++) {
+    for (int k = 0; k < 4; k++) {
+        if (!exists(k == 0 ? 1 : 3 + k, k < spdif)) continue;
         const int pin = s->spdif_rx_pins[k];
         add(k == 0 ? 1 : 3 + k, pin != 0xFF ? QString("Receiver on GPIO %1").arg(pin) : QStringLiteral("S/PDIF receiver"), "input");
     }
-    add(2, "External I2S device", "waveform");
-    if (s->platform_id == 1)
+    if (exists(2, true)) add(2, "External I2S device", "waveform");
+    if (exists(3, s->platform_id == 1))
         add(3, s->adat_input_pin == 0xFF ? QStringLiteral("Lightpipe, no pin assigned")
                                          : QString("Lightpipe on GPIO %1").arg(s->adat_input_pin), "fibre");
     // A board with the Bluetooth input (macOS allInputSources)
-    if (s->bluetooth_supported) add(7, "From paired devices", "bluetooth");
+    if (exists(7, s->bluetooth_supported)) add(7, "From paired devices", "bluetooth");
     return list;
 }
 
@@ -486,6 +558,7 @@ void DSPiBridge::setDeviceName(const QString &name)
 {
     if (!deviceNameSupported()) return;
     const QByteArray utf8 = sanitizeName(name).trimmed().toLatin1();
+    emit aboutToEdit(HISTORY_DEVICE);
     dspi_set_device_name(m_core, utf8.constData());
     rememberDeviceName();
     emit stateChanged();
@@ -495,6 +568,7 @@ void DSPiBridge::setSourceName(int source, const QString &name)
 {
     if (!sourceNamesSupported() || source < 0 || source >= SOURCE_NAME_SLOTS) return;
     const QByteArray utf8 = sanitizeName(name).trimmed().toLatin1();
+    emit aboutToEdit(HISTORY_DEVICE);
     dspi_set_source_name(m_core, uint8_t(source), utf8.constData());
     emit stateChanged();
 }
@@ -513,7 +587,8 @@ QVariantMap DSPiBridge::latency() const
     m["batchFrames"] = int(s->latency.batch_frames);
     m["pending"] = s->latency.pending;
     bool pwm = false;
-    for (int i = 0; i < qMin<int>(s->num_pin_outputs, MAX_PHYSICAL_OUTPUTS); i++)
+    // Only the slots that run hold the latency back
+    for (int i = 0; s->outputs_on && i < qMin<int>(s->output_slot_count, MAX_PHYSICAL_OUTPUTS); i++)
         pwm |= s->output_types[i] == OUTPUT_TYPE_PWM;
     m["anySlotPwm"] = pwm;
     QVariantList options;
@@ -540,6 +615,7 @@ void DSPiBridge::setOutputLatency(int id)
     if (!usable() || id < 1 || id > 255) return;
     // A refusal (an option below 3 ms while a slot is PWM) shows as the
     // notice; the poll then finds nothing pending and re-reads the table
+    emit aboutToEdit(HISTORY_DEVICE);
     dspi_set_output_latency(m_core, uint8_t(id));
     m_latencySerial = m_selectedSerial;
     m_latencyPolls = 0;
@@ -558,8 +634,8 @@ void DSPiBridge::scheduleNotifications()
 void DSPiBridge::processNotifications()
 {
     // The core wakes us once per batch: what waits here is drained when the
-    // gate opens (endLoading, setDeviceFlowRunning)
-    if (deviceFlowRunning()) { m_notifyDeferred = true; return; }
+    // gate opens (endLoading, setDeviceFlowRunning, operationEnded)
+    if (stateHeld()) { m_notifyDeferred = true; return; }
     m_notifyDeferred = false;
     m_lastNotify.restart();
     NotifyResult r = {};
@@ -573,6 +649,8 @@ void DSPiBridge::processNotifications()
         dspi_process_notifications(m_core, &r);
     }
     emit notificationsArrived();
+    if ((r.flags & NOTIFY_RELOAD) && !m_operations->waiting("reload"))
+        m_operations->run({ { "op", "reload" } }, [this](const QJsonObject &result) { reloaded(result); });
     if (r.flags & NOTIFY_SIGGEN) emit siggenNotified();
     // The S/PDIF format or decode state moved: the event carries four bytes,
     // the burst and stream fields are one read away (a probing receiver's
@@ -581,18 +659,22 @@ void DSPiBridge::processNotifications()
         bitstreamFetched();
         QTimer::singleShot(50, this, [this]() { refreshBitstreamStatus(); });
     }
-    if (r.flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING))
-        emit radioNotified(int(r.flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING)));
-    if (r.flags & (NOTIFY_CS_AUX | NOTIFY_IR_LEARN))
-        emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN);
+    const auto radio = r.flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING | NOTIFY_BT_AAC | NOTIFY_INPUT_SOURCES);
+    if (radio) emit radioNotified(int(radio));
+    // Partner values of a link wait for the local edit they follow
+    if (r.flags & NOTIFY_HELD) m_heldTimer->start();
+    if (r.flags & NOTIFY_OUTPUT_BLOCK) awaitOutputBlock();
+    if (r.flags & NOTIFY_SAVING) savingUpdated();
+    if (r.flags & (NOTIFY_CS_AUX | NOTIFY_IR_LEARN | NOTIFY_CS_AUTOMATION))
+        emit csNotified(r.flags & NOTIFY_CS_AUX, r.flags & NOTIFY_IR_LEARN, r.flags & NOTIFY_CS_AUTOMATION);
     // A board or source name was stored (by anyone): its labels follow
     if (r.flags & NOTIFY_NAMES) rememberDeviceName();
     // The pin map: a whole-state invalidation re-reads it whatever the
     // generation says (and a preset load or bulk apply may have replaced
     // pins); otherwise only when the generation moved (macOS)
     if (r.flags & NOTIFY_PIN_RESYNC) {
+        m_pinReport |= bool(r.flags & NOTIFY_PIN_RESTORED);
         refreshPinMap(true);
-        if (r.flags & NOTIFY_PIN_RESTORED) reportPinSubstitutions();
     } else if ((r.flags & NOTIFY_PIN_MAP) && m_pinMap.value("generation").toUInt() != r.pin_generation) {
         refreshPinMap(false);
     }
@@ -621,40 +703,28 @@ void DSPiBridge::pollStatus()
     bool anyLimiter = false;
     for (int o = 0; o < state()->num_output_channels; o++)
         anyLimiter |= state()->limiter_enabled[o];
-    const bool limiterTick = anyLimiter && (++m_pollTick % 4) == 0;
+    const bool limiterTick = anyLimiter && m_limiterWatchers > 0 && (++m_pollTick % 4) == 0;
     if (!anyLimiter) memset(m_limiterGR, 0, sizeof(m_limiterGR));
 
-    if (m_isRemote || m_onWifi) {
-        // Over a hub or Wi-Fi a read can take a while: never on the UI
-        // thread, one at a time, and dropped if the board changed meanwhile
-        // (macOS 0adb7f1)
-        if (m_statusInFlight) return;
-        m_statusInFlight = true;
-        FfiCore *core = m_core;
-        const quint64 generation = m_loadGeneration;
-        QThreadPool::globalInstance()->start([this, core, generation, limiterTick]() {
-            SystemStatus st {};
-            const bool ok = dspi_fetch_status(core, &st);
-            if (ok && st.clip_flags) dspi_clear_clips(core);
-            float gr[MAX_OUTPUTS] = {};
-            const bool grOk = ok && limiterTick && dspi_fetch_limiter_meter(core, gr);
-            std::array<float, MAX_OUTPUTS> grCopy;
-            std::copy(gr, gr + MAX_OUTPUTS, grCopy.begin());
-            QMetaObject::invokeMethod(this, [this, ok, st, grOk, grCopy, generation, limiterTick]() {
-                if (generation != m_loadGeneration) return;
-                m_statusInFlight = false;
-                if (ok && usable()) applyStatus(st, grOk, grCopy.data(), limiterTick);
-            }, Qt::QueuedConnection);
-        });
-        return;
-    }
-
-    SystemStatus newStatus;
-    if (!dspi_fetch_status(m_core, &newStatus)) return;
-    if (newStatus.clip_flags) dspi_clear_clips(m_core);
-    float gr[MAX_OUTPUTS];
-    const bool grOk = limiterTick && dspi_fetch_limiter_meter(m_core, gr);
-    applyStatus(newStatus, grOk, gr, limiterTick);
+    // Never on the UI thread, also over USB: the board answers nothing while
+    // it applies a control or writes flash. One at a time, and dropped if the
+    // board changed meanwhile (macOS polls on its own queue)
+    if (m_statusInFlight) return;
+    m_statusInFlight = true;
+    FfiCore *core = m_core;
+    const quint64 generation = m_loadGeneration;
+    QThreadPool::globalInstance()->start([this, core, generation, limiterTick]() {
+        SystemStatus st {};
+        const bool ok = dspi_fetch_status(core, &st);
+        if (ok && st.clip_flags) dspi_clear_clips(core);
+        std::array<float, MAX_OUTPUTS> gr {};
+        const bool grOk = ok && limiterTick && dspi_fetch_limiter_meter(core, gr.data());
+        QMetaObject::invokeMethod(this, [this, ok, st, grOk, gr, generation, limiterTick]() {
+            if (generation != m_loadGeneration) return;
+            m_statusInFlight = false;
+            if (ok && usable()) applyStatus(st, grOk, gr.data(), limiterTick);
+        }, Qt::QueuedConnection);
+    });
 }
 
 // One meter reading: clips latched, limiter gain reduction, the decode
@@ -683,14 +753,21 @@ void DSPiBridge::applyStatus(SystemStatus newStatus, bool limiterRead, const flo
             memcpy(m_limiterGR, gr, sizeof(m_limiterGR));
             changed = true;
         }
-        if (changed) emit statusChanged();
+        m_decodeTick = (m_decodeTick + 1) & 0x0F;
+        if (m_decodeTick == 0 || m_hostSerial != m_selectedSerial) readHostInputs();
+        const bool relayout = liveInputCount() != m_liveInputs;
+        if (changed || relayout) emit statusChanged();
+        // Inputs that just became active would otherwise stay off the graph
+        if (relayout) {
+            m_liveInputs = liveInputCount();
+            emit defaultVisibilityReset();
+        }
 
         // Decode state: SPDIF_FORMAT events drive it, but a lost event would
         // leave the 2/6 input layout stuck, so re-read whenever the live input
         // count disagrees; while decoding also at the slow cadence, as the
         // firmware pushes nothing when a stream's layout or dialnorm changes
         // (macOS `pollStatus`)
-        m_decodeTick = (m_decodeTick + 1) & 0x0F;
         const auto *s = state();
         bool spdif = s->input_source == 1 || (s->input_source >= 4 && s->input_source <= 6);
         if (s->decode_supported && spdif) {
@@ -704,7 +781,9 @@ void DSPiBridge::applyStatus(SystemStatus newStatus, bool limiterRead, const flo
 
 void DSPiBridge::pollHotplug()
 {
-    if (s_usbDisabled || deviceFlowRunning()) return;
+    // The scan reads every board's serial number: not while one is writing its
+    // flash, unless that takes so long that it may have been unplugged
+    if (s_usbDisabled || deviceFlowRunning() || (m_operations->running() && !m_operations->slow())) return;
     dspi_poll_hotplug(m_core);
     // Retry the scan while disconnected: covers an initial scan that ran
     // before USB enumeration finished.
@@ -715,7 +794,8 @@ void DSPiBridge::pollHotplug()
 
 // ── Property getters ──
 
-bool DSPiBridge::deviceOpen() const { return dspi_is_connected(m_core); }
+// Not before it is read: there is nothing to show of it yet
+bool DSPiBridge::deviceOpen() const { return !m_loading && dspi_is_connected(m_core); }
 
 bool DSPiBridge::connected() const {
     // As macOS: a legacy (1.1.6) board publishes only its protocol state,
@@ -733,7 +813,6 @@ QString DSPiBridge::platformName() const {
     return state()->platform_id == 1 ? "RP2350" : "RP2040";
 }
 
-int DSPiBridge::numChannels() const { return state()->num_channels; }
 int DSPiBridge::numInputChannels() const { return state()->num_input_channels; }
 int DSPiBridge::numOutputChannels() const { return state()->num_output_channels; }
 
@@ -771,14 +850,12 @@ float DSPiBridge::preampDB() const { return state()->input_preamp_db[0]; }
 bool DSPiBridge::bypass() const { return state()->bypass; }
 
 float DSPiBridge::masterVolumeDB() const { return state()->master_volume_db; }
-int DSPiBridge::masterVolumeMode() const { return state()->master_volume_mode; }
 float DSPiBridge::userVolumeDB() const { return state()->user_volume_db; }
-bool DSPiBridge::userMute() const { return state()->user_mute; }
-
 bool DSPiBridge::loudnessEnabled() const { return state()->loudness_enabled; }
 float DSPiBridge::loudnessRefSPL() const { return state()->loudness_ref_spl; }
 float DSPiBridge::loudnessIntensity() const { return state()->loudness_intensity; }
 int DSPiBridge::loudnessOutputMask() const { return state()->loudness_output_mask; }
+bool DSPiBridge::loudnessTreble() const { return state()->loudness_treble; }
 
 bool DSPiBridge::crossfeedEnabled() const { return state()->crossfeed_enabled; }
 int DSPiBridge::crossfeedPreset() const { return state()->crossfeed_preset; }
@@ -790,26 +867,11 @@ int DSPiBridge::crossfeedOutputPairMask() const { return state()->crossfeed_outp
 int DSPiBridge::cpu0() const { return m_status.cpu0; }
 int DSPiBridge::cpu1() const { return m_status.cpu1; }
 
-int DSPiBridge::clipFlags() const {
-    // Re-key the wire-indexed clip bits by app id for the QML.
-    int flags = 0;
-    for (int w = 0; w < state()->num_channels; w++) {
-        int id = appId(w);
-        if (id >= 0 && ((m_status.clip_flags >> w) & 1u))
-            flags |= (1 << id);
-    }
-    return flags;
-}
-
-int DSPiBridge::activeInputChannels() const { return m_status.active_input_channels; }
 
 int DSPiBridge::activePresetSlot() const { return state()->active_preset_slot; }
 int DSPiBridge::presetOccupied() const { return state()->preset_occupied; }
 int DSPiBridge::presetStartupMode() const { return state()->preset_startup_mode; }
 int DSPiBridge::presetDefaultSlot() const { return state()->preset_default_slot; }
-int DSPiBridge::outputConfigMode() const { return state()->output_config_mode; }
-
-int DSPiBridge::core1Mode() const { return state()->core1_mode; }
 
 // ── Channel identity ──
 
@@ -904,11 +966,6 @@ float DSPiBridge::inputPreampDB(int input) const {
     return state()->input_preamp_db[input];
 }
 
-float DSPiBridge::channelDelayMS(int ch) const {
-    int w = wire(ch);
-    return w >= 0 ? state()->channel_delays[w] : 0.0f;
-}
-
 bool DSPiBridge::outputEnabled(int idx) const {
     if (idx < 0 || idx >= MAX_OUTPUTS) return false;
     return state()->output_enabled[idx];
@@ -944,11 +1001,6 @@ bool DSPiBridge::matrixInvert(int input, int output) const {
     return state()->matrix_invert[input][output];
 }
 
-int DSPiBridge::outputPin(int physOut) const {
-    if (physOut < 0 || physOut >= MAX_PHYSICAL_OUTPUTS) return -1;
-    return state()->output_pins[physOut];
-}
-
 int DSPiBridge::numPinOutputs() const { return state()->num_pin_outputs; }
 
 QString DSPiBridge::presetName(int slot) const {
@@ -965,6 +1017,12 @@ bool DSPiBridge::isPresetOccupied(int slot) const {
 
 void DSPiBridge::computeCurve(int appCh)
 {
+    if (channelEqBypassed(appCh)) {
+        std::fill_n(m_magnitudeCache[appCh], MAGNITUDE_POINTS, 0.0);
+        m_magnitudeDirty[appCh] = false;
+        m_magnitudeValid[appCh] = true;
+        return;
+    }
     // PEQ bands plus, for an output, its crossover bands.
     FilterParams bands[BANDS_PER_CHANNEL + MAX_XOVER_BANDS];
     int n = 0;
@@ -980,16 +1038,25 @@ void DSPiBridge::computeCurve(int appCh)
     m_magnitudeValid[appCh] = true;
 }
 
-QVariantList DSPiBridge::magnitudeCurve(int ch) {
-    QVariantList result;
-    if (ch < 0 || ch >= kAppChannelCount) return result;
-    if (m_magnitudeDirty[ch] || !m_magnitudeValid[ch]) computeCurve(ch);
-    result.reserve(MAGNITUDE_POINTS);
-    for (int i = 0; i < MAGNITUDE_POINTS; i++) result.append(m_magnitudeCache[ch][i]);
-    return result;
+bool DSPiBridge::channelEqBypassed(int ch) const {
+    int w = wire(ch);
+    return w >= 0 && dspi_channel_eq_bypassed(m_core, uint8_t(w));
+}
+
+// Bypass can change here, in a preset or from another client: the cached
+// curves of the inputs it covers are recomputed when it did
+void DSPiBridge::syncBypassCurves() {
+    if (m_curvesBypassed == state()->bypass) return;
+    m_curvesBypassed = state()->bypass;
+    markDirty(0);
+    markDirty(1);
 }
 
 void DSPiBridge::getPhaseCurve(int ch, bool unwrap, double *out) {
+    if (channelEqBypassed(ch)) {
+        std::fill_n(out, MAGNITUDE_POINTS, 0.0);
+        return;
+    }
     FilterParams bands[BANDS_PER_CHANNEL + MAX_XOVER_BANDS];
     int n = 0;
     int w = wire(ch);
@@ -1025,18 +1092,21 @@ float DSPiBridge::channelGainOffset(int ch) const {
 
 void DSPiBridge::sendBandLive(int ch, int band, const FilterParams &p) {
     if (band < 0 || band >= BANDS_PER_CHANNEL) return;
+    noteLinkDrag(true);
     applyFilter(ch, band, p);
 }
 
 void DSPiBridge::commitBands(int ch, const QVector<int> &bands, const QVector<FilterParams> &params) {
     for (int i = 0; i < bands.size() && i < params.size(); i++)
         if (bands[i] >= 0 && bands[i] < BANDS_PER_CHANNEL) applyFilter(ch, bands[i], params[i]);
+    noteLinkDrag(false);
     emit stateChanged();
     emit magnitudesChanged();
 }
 
 void DSPiBridge::getMagnitudeCurve(int ch, double *out) {
     if (ch < 0 || ch >= kAppChannelCount) return;
+    syncBypassCurves();
     if (m_magnitudeDirty[ch] || !m_magnitudeValid[ch]) computeCurve(ch);
     memcpy(out, m_magnitudeCache[ch], sizeof(double) * MAGNITUDE_POINTS);
 }
@@ -1065,26 +1135,13 @@ void DSPiBridge::setChannelVisible(int ch, bool visible) {
 
 // ── Setters ──
 
-void DSPiBridge::setPreamp(float db) {
-    dspi_set_preamp(m_core, db);
-    emit stateChanged();
-}
-
-void DSPiBridge::sendPreampToDevice(float db) {
-    dspi_set_preamp(m_core, db);
-    // No stateChanged: used during a drag to avoid a feedback loop
-}
-
 // sendOnly: a live update during a drag. The device and the core's state
 // change, but stateChanged isn't emitted (it re-evaluates the whole UI);
 // the release commits with a normal call.
-void DSPiBridge::setInputPreamp(int input, float db, bool sendOnly) {
+void DSPiBridge::setInputPreamp(int input, float db, bool sendOnly, bool alone) {
     if (input < 0 || input >= state()->num_input_channels) return;
-    dspi_set_input_preamp(m_core, input, db);
-    // A linked pair gets one per-input write each (never the legacy
-    // all-inputs preamp, which would clobber the other pairs).
-    int partner = inputOf(linkedPartner(inputAppId(input)));
-    if (partner >= 0) dspi_set_input_preamp(m_core, partner, db);
+    if (!alone || !dspi_set_channel_gain_alone(m_core, uint8_t(input), db)) dspi_set_input_preamp(m_core, input, db);
+    noteLinkDrag(sendOnly);
     if (sendOnly) emit previewChanged();   // the curves shift mid-drag
     else emit stateChanged();
 }
@@ -1099,33 +1156,34 @@ void DSPiBridge::setMasterVolume(float db, bool sendOnly) {
     if (!sendOnly) emit stateChanged();
 }
 
-void DSPiBridge::setMasterVolumeMode(int mode) {
-    dspi_set_master_volume_mode(m_core, mode);
-    emit stateChanged();
-}
-
-int DSPiBridge::saveMasterVolume() {
-    return dspi_save_master_volume(m_core);
-}
-
 void DSPiBridge::setUserVolume(float db, bool sendOnly) {
     dspi_set_user_volume(m_core, db);
     if (!sendOnly) emit stateChanged();
 }
 
-void DSPiBridge::setUserMute(bool muted) {
-    dspi_set_user_mute(m_core, muted);
-    emit stateChanged();
+// Write one PEQ band. The device gives it to the channels linked with ch,
+// and the core to their state.
+void DSPiBridge::applyFilter(int ch, int band, const FilterParams &p) {
+    int w = wire(ch);
+    if (w < 0) return;
+    dspi_set_filter(m_core, w, band, p);
+    markLinkedDirty(ch);
 }
 
-// Write one PEQ band to ch, and to its partner while the pair is linked.
-void DSPiBridge::applyFilter(int ch, int band, const FilterParams &p) {
-    for (int target : {ch, linkedPartner(ch)}) {
-        int w = wire(target);
-        if (w < 0) continue;
-        dspi_set_filter(m_core, w, band, p);
-        markDirty(target);
-    }
+// The curves of ch and of every channel linked with it are out of date
+void DSPiBridge::markLinkedDirty(int ch) {
+    markDirty(ch);
+    const uint16_t partners = dspi_channel_link_partners(m_core, uint8_t(wire(ch)));
+    for (int w = 0; w < MAX_CHANNELS; w++)
+        if ((partners >> w) & 1u) markDirty(appId(w));
+}
+
+// Live values of a drag, then its commit: in between, what the device
+// announces for linked channels is held back (macOS noteLinkDrag)
+void DSPiBridge::noteLinkDrag(bool active) {
+    if (!active && !m_linkDrag) return;
+    m_linkDrag = active;
+    dspi_note_link_drag(m_core, active);
 }
 
 void DSPiBridge::setFilter(int ch, int band, int type, float freq, float gain, float q) {
@@ -1148,6 +1206,16 @@ void DSPiBridge::setFilter(int ch, int band, int type, float freq, float gain, f
     emit magnitudesChanged();
 }
 
+void DSPiBridge::retypeBand(int ch, int band, int type) {
+    int w = wire(ch);
+    if (w < 0 || band < 0 || band >= BANDS_PER_CHANNEL) return;
+    const FilterParams &p = state()->filters[w][band];
+    if (p.filter_type == type) return;
+    applyFilter(ch, band, dspi_retype_band(p, uint8_t(type)));
+    emit stateChanged();
+    emit magnitudesChanged();
+}
+
 void DSPiBridge::setLinkwitzTransform(int ch, int band, float f0, float q0, float fp, float qp) {
     int w = wire(ch);
     if (w < 0 || band < 0 || band >= BANDS_PER_CHANNEL) return;
@@ -1165,12 +1233,8 @@ void DSPiBridge::setLinkwitzTransform(int ch, int band, float f0, float q0, floa
 void DSPiBridge::setBandBypass(int ch, int band, bool bypass) {
     int w = wire(ch);
     if (w < 0 || band < 0 || band >= BANDS_PER_CHANNEL) return;
-    for (int target : {ch, linkedPartner(ch)}) {
-        int tw = wire(target);
-        if (tw < 0) continue;
-        dspi_set_band_bypass(m_core, tw, band, bypass);
-        markDirty(target);
-    }
+    dspi_set_band_bypass(m_core, w, band, bypass);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
 }
@@ -1182,7 +1246,7 @@ void DSPiBridge::setCrossover(int ch, int band, int type, float freq) {
     p.filter_type = static_cast<uint8_t>(type);
     p.freq = freq;
     dspi_set_crossover(m_core, w, band, p);
-    markDirty(ch);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
 }
@@ -1190,16 +1254,9 @@ void DSPiBridge::setCrossover(int ch, int band, int type, float freq) {
 void DSPiBridge::setCrossoverBypass(int ch, int band, bool bypass) {
     if (outputOf(ch) < 0 || band < 0 || band >= MAX_XOVER_BANDS) return;
     dspi_set_band_bypass(m_core, wire(ch), XOVER_BAND_BASE + band, bypass);
-    markDirty(ch);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
-}
-
-void DSPiBridge::setChannelDelay(int ch, float ms) {
-    int w = wire(ch);
-    if (w < 0) return;
-    dspi_set_delay(m_core, w, ms);
-    emit stateChanged();
 }
 
 void DSPiBridge::setLoudness(bool en) {
@@ -1215,6 +1272,11 @@ void DSPiBridge::setLoudnessRef(float spl, bool sendOnly) {
 void DSPiBridge::setLoudnessIntensity(float pct, bool sendOnly) {
     dspi_set_loudness_intensity(m_core, pct);
     if (!sendOnly) emit stateChanged();
+}
+
+void DSPiBridge::setLoudnessTreble(bool en) {
+    dspi_set_loudness_treble(m_core, en);
+    emit stateChanged();
 }
 
 void DSPiBridge::setLoudnessOutputMask(int mask) {
@@ -1265,14 +1327,20 @@ bool DSPiBridge::setOutputEnable(int output, bool enabled) {
     return result == (enabled ? 1 : 0);
 }
 
-void DSPiBridge::setOutputGain(int output, float db) {
-    dspi_set_output_gain(m_core, output, db);
+void DSPiBridge::writeOutputGain(int output, float db, bool alone) {
+    if (!alone || !dspi_set_channel_gain_alone(m_core, uint8_t(wire(output + 2)), db)) dspi_set_output_gain(m_core, output, db);
+}
+
+void DSPiBridge::setOutputGain(int output, float db, bool alone) {
+    writeOutputGain(output, db, alone);
+    noteLinkDrag(false);
     emit stateChanged();
     emit magnitudesChanged();
 }
 
-void DSPiBridge::sendOutputGainToDevice(int output, float db) {
-    dspi_set_output_gain(m_core, output, db);
+void DSPiBridge::sendOutputGainToDevice(int output, float db, bool alone) {
+    noteLinkDrag(true);
+    writeOutputGain(output, db, alone);
     emit previewChanged();
 }
 
@@ -1281,32 +1349,24 @@ void DSPiBridge::setOutputMute(int output, bool muted) {
     emit stateChanged();
 }
 
-void DSPiBridge::setOutputDelay(int output, float ms) {
-    dspi_set_output_delay(m_core, output, ms);
+void DSPiBridge::writeOutputDelay(int output, float ms, bool alone) {
+    if (!alone || !dspi_set_output_delay_alone(m_core, uint8_t(output), ms)) dspi_set_output_delay(m_core, output, ms);
+}
+
+void DSPiBridge::setOutputDelay(int output, float ms, bool alone) {
+    writeOutputDelay(output, ms, alone);
+    noteLinkDrag(false);
     emit stateChanged();
 }
 
-void DSPiBridge::sendOutputDelayToDevice(int output, float ms) {
-    dspi_set_output_delay(m_core, output, ms);
+void DSPiBridge::sendOutputDelayToDevice(int output, float ms, bool alone) {
+    noteLinkDrag(true);
+    writeOutputDelay(output, ms, alone);
 }
 
 int DSPiBridge::setOutputPin(int output, int pin) {
+    emit aboutToEdit(HISTORY_WIRING);
     return hardwareEdited(dspi_set_output_pin(m_core, output, pin));
-}
-
-void DSPiBridge::setOutputConfigMode(int mode) {
-    dspi_set_output_config_mode(m_core, mode);
-    if (mode != 0) m_hardwareUnsaved = false;   // saved with the preset instead
-    emit stateChanged();
-}
-
-int DSPiBridge::saveOutputConfig() {
-    int status = dspi_save_output_config(m_core);
-    if (status == PRESET_OK && m_hardwareUnsaved) {
-        m_hardwareUnsaved = false;
-        emit stateChanged();
-    }
-    return status;
 }
 
 void DSPiBridge::setChannelName(int ch, const QString &name) {
@@ -1317,36 +1377,58 @@ void DSPiBridge::setChannelName(int ch, const QString &name) {
     emit stateChanged();
 }
 
-int DSPiBridge::savePreset(int slot) {
-    int status = dspi_save_preset(m_core, slot);
-    if (status == PRESET_OK && slot == state()->active_preset_slot) dspi_capture_baseline(m_core);
-    emit stateChanged();
-    return status;
+QString DSPiBridge::operation() const { return m_operations->current(); }
+double DSPiBridge::operationProgress() const { return m_operations->progress(); }
+bool DSPiBridge::readsWait() const { return slowLink() || m_operations->running(); }
+bool DSPiBridge::stateHeld() const { return deviceFlowRunning() || m_operations->running(); }
+
+void DSPiBridge::answer(const QJSValue &callback, const QJSValueList &args) {
+    if (!callback.isCallable()) return;
+    QJSValue cb = callback;
+    const QJSValue r = cb.call(args);
+    if (r.isError()) qWarning() << "DSPi: callback failed:" << r.toString();
 }
 
-int DSPiBridge::loadPreset(int slot) {
-    int status = dspi_load_preset(m_core, slot);
-    if (status == PRESET_OK) {
-        dspi_capture_baseline(m_core);
-        markAllDirty();
+QJSValue DSPiBridge::scriptValue(const QVariantMap &map) {
+    return m_engine ? m_engine->toScriptValue(map) : QJSValue();
+}
+
+void DSPiBridge::operationEnded() {
+    savingUpdated();
+    // What the device announced meanwhile
+    if (m_notifyDeferred) processNotifications();
+}
+
+void DSPiBridge::reloaded(const QJsonObject &result) {
+    if (result.value("ok").toBool()) refreshAll();
+}
+
+// The sound may be another one after any of these: a deleted active slot
+// applies the defaults, a copy loads its source again
+void DSPiBridge::runPresetOperation(const QJsonObject &op, const QJSValue &done) {
+    m_operations->run(op, [this, done](const QJsonObject &r) {
+        refreshAll();
+        answer(done, { r.value("status").toInt(0xFF) });
+    });
+}
+
+void DSPiBridge::savePreset(int slot, const QJSValue &done) {
+    m_operations->run({ { "op", "savePreset" }, { "slot", slot } }, [this, done](const QJsonObject &r) {
         emit stateChanged();
-        emit magnitudesChanged();
-    }
-    return status;
+        answer(done, { r.value("status").toInt(0xFF) });
+    });
 }
 
-int DSPiBridge::deletePreset(int slot) {
-    int status = dspi_delete_preset(m_core, slot);
-    markAllDirty();
-    emit stateChanged();
-    emit magnitudesChanged();
-    return status;
+void DSPiBridge::loadPreset(int slot, const QJSValue &done) {
+    runPresetOperation({ { "op", "loadPreset" }, { "slot", slot } }, done);
 }
 
-int DSPiBridge::copyPreset(int fromSlot, int toSlot) {
-    int status = dspi_copy_preset(m_core, fromSlot, toSlot);
-    emit stateChanged();
-    return status;
+void DSPiBridge::deletePreset(int slot, const QJSValue &done) {
+    runPresetOperation({ { "op", "deletePreset" }, { "slot", slot } }, done);
+}
+
+void DSPiBridge::copyPreset(int fromSlot, int toSlot, const QJSValue &done) {
+    runPresetOperation({ { "op", "copyPreset" }, { "slot", fromSlot }, { "to", toSlot } }, done);
 }
 
 void DSPiBridge::setPresetName(int slot, const QString &name) {
@@ -1356,51 +1438,22 @@ void DSPiBridge::setPresetName(int slot, const QString &name) {
 }
 
 void DSPiBridge::setPresetStartup(int mode, int slot) {
+    emit aboutToEdit(HISTORY_DEVICE);
     dspi_set_preset_startup(m_core, mode, slot);
     emit stateChanged();
 }
 
-int DSPiBridge::saveParams() {
-    int status = dspi_save_params(m_core);
-    if (status == FLASH_OK) {
-        dspi_capture_baseline(m_core);
-        emit stateChanged();
-    }
-    return status;
+void DSPiBridge::loadParams(const QJSValue &done) {
+    runPresetOperation({ { "op", "loadParams" } }, done);
 }
 
-int DSPiBridge::loadParams() {
-    int status = dspi_load_params(m_core);
-    if (status == FLASH_OK) {
-        dspi_capture_baseline(m_core);
-        markAllDirty();
-        emit stateChanged();
-        emit magnitudesChanged();
-    }
-    return status;
+// The sound's defaults, not saved: the stored preset stays the baseline
+void DSPiBridge::resetSound(const QJSValue &done) {
+    runPresetOperation({ { "op", "resetSound" } }, done);
 }
 
-int DSPiBridge::factoryReset() {
-    int status = dspi_factory_reset(m_core);
-    if (status == FLASH_OK) {
-        // The reset state is the new starting point for change tracking
-        dspi_capture_baseline(m_core);
-        markAllDirty();
-        emit stateChanged();
-        emit magnitudesChanged();
-    }
-    return status;
-}
-
-void DSPiBridge::enterBootloader() {
-    dspi_enter_bootloader(m_core);
-}
-
-void DSPiBridge::clearClips() {
-    dspi_clear_clips(m_core);
-    memset(m_lastClipMs, 0, sizeof(m_lastClipMs));
-    m_status.clip_flags = 0;
-    emit statusChanged();
+bool DSPiBridge::enterBootloader() {
+    return dspi_enter_bootloader(m_core);
 }
 
 // ── Unsaved changes ──
@@ -1413,25 +1466,21 @@ void DSPiBridge::updatePresetDirty() {
 }
 
 QStringList DSPiBridge::presetChanges() const {
-    QByteArray buf(16 * 1024, '\0');
-    uint32_t needed = dspi_preset_changes(m_core, buf.data(), uint32_t(buf.size()));
-    if (needed > uint32_t(buf.size())) {
-        buf.resize(int(needed));
-        needed = dspi_preset_changes(m_core, buf.data(), uint32_t(buf.size()));
-    }
-    buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
+    const QByteArray buf = coreText([this](char *b, uint32_t n) { return dspi_preset_changes(m_core, b, n); });
     QStringList out;
     for (const QJsonValue &v : QJsonDocument::fromJson(buf).array()) out << v.toString();
     return out;
 }
 
-int DSPiBridge::checkCore1Conflict(int output) {
-    return dspi_check_core1_conflict(m_core, output);
-}
-
 // ── Device management ──
 
 void DSPiBridge::scanDevices() {
+    if (s_usbDisabled) return;
+    updateAvailable();
+    pickUsbBoard();
+}
+
+void DSPiBridge::updateAvailable() {
     if (s_usbDisabled) return;
     DeviceInfo devices[8];
     uint32_t count = dspi_scan_devices(m_core, devices, 8);
@@ -1447,8 +1496,23 @@ void DSPiBridge::scanDevices() {
     }
 
     updateInaccessible();
-    if (!m_isRemote && !deviceOpen() && !m_availableSerials.isEmpty())
-        selectDevice(m_availableSerials.first());
+}
+
+// Nothing in use: a USB board, unless another device is on its way or one is
+// expected back
+void DSPiBridge::pickUsbBoard() {
+    if (m_isRemote || m_loading || m_availableSerials.isEmpty() || deviceOpen()) return;
+    const QVariantMap st = wifiStatus();
+    const QString awaited = st.value("awaited").toString();
+    if (!awaited.isEmpty()) {
+        if (m_availableSerials.contains(awaited)) selectDevice(awaited);
+        return;
+    }
+    // A lost wireless link is given up by the core first. At launch the
+    // wireless side is not up yet, and says nothing
+    if (!st.value("connecting").isNull() || (!st.isEmpty() && st.value("link").toString() != QLatin1String("usb"))) return;
+    const QString serial = m_availableSerials.first();
+    openBoard(serial, serial == m_unopened);
 }
 
 void DSPiBridge::updateInaccessible() {
@@ -1499,25 +1563,33 @@ void DSPiBridge::installUdevRule() {
     proc->start("pkexec", { "/bin/sh", "-c", script, "sh", tmp->fileName() });
 }
 
-void DSPiBridge::selectDevice(const QString &serial) {
+void DSPiBridge::selectDevice(const QString &serial) { openBoard(serial, false); }
+
+// Opening a board and reading it take a tenth of a second, and seconds while
+// it boots: on a worker, as macOS does. The last board's values go at once.
+// `quiet`: another try of the poll's, whose failure is already shown.
+void DSPiBridge::openBoard(const QString &serial, bool quiet)
+{
     if (s_usbDisabled) return;
-    QByteArray utf8 = serial.toUtf8();
-    if (!dspi_select_device(m_core, utf8.constData())) {
-        m_connectionError = QString("Could not open DSPi %1. Check that its udev rule is installed and that no other "
-                                    "program is using it. Right-click the device name to retry.").arg(serial.right(8));
-        emit statusChanged();
-        emit usbChanged();
-        return;
-    }
-    // A USB board: whatever the hub route was, it is gone
-    const bool wasRemote = m_isRemote;
-    m_isRemote = false;
+    const QByteArray op = QJsonDocument(QJsonObject { { "op", "connect" }, { "serial", serial } }).toJson(QJsonDocument::Compact);
+    FfiJob *job = dspi_job_start(m_core, op.constData());
+    if (!job) return;
+    // A USB board: whatever the hub or wireless route was, it is gone
+    const bool moved = m_isRemote || onWireless();
+    m_awaited.clear();
+    m_isRemote = m_onWifi = m_onBluetooth = false;
+    m_hubLink.clear();
     m_remoteHubName.clear();
     m_routeLabel = QStringLiteral("via USB (Direct)");
     m_linkKey = QStringLiteral("local:") + serial;
-    loadSelectedDevice(serial);
-    if (wasRemote) emit linkSelectionChanged();
+    const QString error = quiet ? m_connectionError : QString();
+    beginLoad(serial, true);
+    m_quietRetry = quiet;
+    m_connectionError = error;
+    if (!quiet) showNothingYet();
+    if (moved) emit linkSelectionChanged();
     emit usbChanged();
+    runLoad(job, true, false);
 }
 
 void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &routeLabel, bool reattached)
@@ -1526,13 +1598,20 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     const QString serial = sel.value("serial").toString();
     const QString key = serial.isEmpty() ? QString()
                       : (remote ? sel.value("hub_id").toString() : QStringLiteral("local")) + ':' + serial;
-    // A Wi-Fi route has no session of its own: it is connected once the
+    // A wireless route has no session of its own: it is connected once the
     // core's slot holds it
-    const bool wifiRoute = sel.value("link").toString() == QLatin1String("wifi");
-    const bool connected = wifiRoute ? dspi_is_connected(m_core) : sel.value("connected").toBool();
+    const bool airRoute = !remote && !sel.value("link").toString().isEmpty();
+    const QString hubLink = remote ? sel.value("link").toString() : QString();
+    const bool connected = airRoute ? dspi_is_connected(m_core) : sel.value("connected").toBool();
+    // A USB board picked in the list is opened here
+    const QString wanted = QString::fromUtf8(coreText([this](char *b, uint32_t n) { return dspi_wanted_device(m_core, b, n); }, 128));
+    if (!wanted.isEmpty()) { selectDevice(wanted); return; }
+    // The list may not know yet of the board being opened
+    if (key.isEmpty() && m_loading && !m_isRemote && !onWireless()) return;
     const bool changed = remote != m_isRemote || m_remoteHubName != sel.value("hub_name").toString()
-                         || m_routeLabel != routeLabel;
+                         || m_routeLabel != routeLabel || m_hubLink != hubLink;
     m_isRemote = remote;
+    m_hubLink = hubLink;
     m_remoteHubName = remote ? sel.value("hub_name").toString() : QString();
     m_routeLabel = routeLabel;
     if (changed) emit linkSelectionChanged();
@@ -1544,6 +1623,7 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
             m_selectedSerial.clear();
             m_loadOk = false;
             m_loadGeneration++;
+            m_operations->drop();
             loadPinMap();
             markAllDirty();
             emit stateChanged();
@@ -1557,17 +1637,16 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     // remote board the core attached again (the same route picked again)
     // starts from an empty state, so it is read again too.
     // The core emptied its state (another board or route was picked, not a
-    // failover between USB and Wi-Fi, which keeps it): read it again
+    // move between links, which keeps it): read it again
     const bool stateReset = dspi_state_epoch(m_core) != m_stateEpoch;
-    if (key == m_linkKey && (!stateReset || !connected) && (m_loadOk || !connected) && !(reattached && remote)) {
-        if (connected) m_failoverPending = false;
+    if (key == m_linkKey && (!stateReset || !connected) && (m_loadOk || m_loading || !connected) && !(reattached && remote)) {
         emit statusChanged();
         return;
     }
-    m_failoverPending = false;
+    m_awaited.clear();
     m_linkKey = key;
     m_connectionError.clear();
-    loadSelectedDevice(serial, !remote || connected, remote || wifiRoute);
+    loadSelectedDevice(serial, !remote || connected, remote || airRoute);
     if (remote && !connected) {
         // Connecting (or the hub is away): the state arrives with the
         // session, through the next DEVICES event
@@ -1576,41 +1655,100 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
 }
 
 void DSPiBridge::loadSelectedDevice(const QString &serial, bool read, bool overNetwork) {
+    beginLoad(serial, read);
+    if (!read) { finishLoad(serial, false, false); return; }
+    showNothingYet();
+    runLoad(dspi_job_start(m_core, "{\"op\":\"fetch\"}"), false, overNetwork || slowLink());
+}
+
+// `worker`: `runLoad` follows
+void DSPiBridge::beginLoad(const QString &serial, bool worker)
+{
     m_connectionError.clear();
+    m_unopened.clear();
     m_loadGeneration++;
     m_statusInFlight = false;
+    m_operations->drop();
     endLoading();
 
     m_selectedSerial = serial;
-    m_hardwareUnsaved = false;
     memset(&m_status, 0, sizeof(m_status));
     memset(m_limiterGR, 0, sizeof(m_limiterGR));
     memset(m_lastClipMs, 0, sizeof(m_lastClipMs));
-    loadLinks();
-    if (read && (overNetwork || m_isRemote || m_onWifi)) {
-        // Over a hub or Wi-Fi the whole state is a few dozen round trips:
-        // read on a worker, each read a second at most as on the UI thread,
-        // and the periodic reads wait meanwhile rather than queue on the
-        // core (macOS 0adb7f1). A newer load drops this one's result.
-        m_loadOk = false;
-        m_loading = true;
-        FfiCore *core = m_core;
-        const quint64 generation = m_loadGeneration;
-        QThreadPool::globalInstance()->start([this, core, generation, serial]() {
-            dspi_set_thread_reads_capped(true);
-            const bool ok = dspi_fetch_all(core);
-            dspi_set_thread_reads_capped(false);
-            QMetaObject::invokeMethod(this, [this, ok, generation, serial]() {
-                if (generation != m_loadGeneration) return;
-                m_loading = false;
-                finishLoad(serial, ok, true);
-                // What arrived meanwhile is handled now
-                if (m_notifyDeferred) scheduleNotifications();
-            }, Qt::QueuedConnection);
-        });
+    m_heldTimer->stop();
+    m_outputBlockTimer->stop();
+    m_linkDrag = false;
+    m_loadOk = false;
+    m_loading = worker;
+    m_quietRetry = false;
+    m_stateEpoch = dspi_state_epoch(m_core);
+}
+
+// Between two boards: nothing of the last one stays on screen
+void DSPiBridge::showNothingYet()
+{
+    loadPinMap();
+    markAllDirty();
+    emit savingChanged();
+    emit stateChanged();
+    emit statusChanged();
+    emit magnitudesChanged();
+    emit devicesChanged();
+}
+
+// The periodic reads and the notifications wait meanwhile rather than queue
+// on the device (macOS 0adb7f1). A newer load drops this one's result.
+// `opening`: a `connect` job, else a `fetch`.
+void DSPiBridge::runLoad(FfiJob *job, bool opening, bool overNetwork)
+{
+    m_loadJob = job;
+    const quint64 generation = m_loadGeneration;
+    QThreadPool::globalInstance()->start([this, job, opening, generation, overNetwork]() {
+        // Over a hub or Wi-Fi each read waits a second at most, as on the UI thread
+        dspi_set_thread_reads_capped(overNetwork);
+        dspi_job_run(job);
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, job, opening, generation]() { loaded(job, opening, generation); }, Qt::QueuedConnection);
+    });
+}
+
+void DSPiBridge::loaded(FfiJob *job, bool opening, quint64 generation)
+{
+    const bool latest = generation == m_loadGeneration;
+    if (m_loadJob == job) m_loadJob = nullptr;
+    if (!latest) {
+        // A USB board that opened while a remote one was picked is shared now
+        if (opening) dspi_job_finish(m_core, job);
+        // Freeing it may close a connection, which waits for its reader
+        QThreadPool::globalInstance()->start([job]() { dspi_job_free(job); });
+        if (opening) emit usbChanged();
         return;
     }
-    finishLoad(serial, read && dspi_fetch_all(m_core), read);
+    const QJsonObject r = DeviceOperations::finish(m_core, job);
+    const QString serial = m_selectedSerial;
+    const bool quiet = m_quietRetry;
+    m_loading = m_quietRetry = false;
+    if (opening && r.contains("gone")) {
+        // A remote board took over; the list says which in a moment
+        emit statusChanged();
+    } else if (opening && !r.value("open").toBool(true)) {
+        // Not opened, or gone again
+        m_stateEpoch = dspi_state_epoch(m_core);
+        m_unopened = serial;
+        const QString error = r.value("left").toBool() ? QStringLiteral("The DSPi was disconnected.")
+            : QString("Could not open DSPi %1. Check that its udev rule is installed and that no other "
+                      "program is using it. Right-click the device name to retry.").arg(serial.right(8));
+        if (!quiet || error != m_connectionError) {
+            m_connectionError = error;
+            emit statusChanged();
+        }
+    } else {
+        finishLoad(serial, r.value("ok").toBool() && !r.contains("gone") && !r.contains("relinked"), true);
+    }
+    if (!m_isRemote && !onWireless()) emit usbChanged();
+    // What arrived meanwhile is handled now
+    if (m_notifyDeferred) scheduleNotifications();
+    m_operations->resume();
 }
 
 void DSPiBridge::finishLoad(const QString &serial, bool ok, bool attempted) {
@@ -1623,25 +1761,28 @@ void DSPiBridge::finishLoad(const QString &serial, bool ok, bool attempted) {
     }
     else if (state()->compat != COMPAT_OK)
         qWarning() << "DSPi:" << compatMessage();
-    else
+    else {
         dspi_capture_baseline(m_core);
+        adoptStoredLinks();
+    }
     rememberDeviceName();
+    emit savingChanged();
+    updateSavePoll();
     // Generation, GPIO set and owners; the per-function sweep waits for a pin
     // view to open. Boot validates the stored pins and may have replaced some.
     m_pinRetrySoon = m_pinRetryLater = 0;
     if (usable()) {
+        loadPinMap();                 // the last board's goes at once
+        m_pinReport = true;
         refreshPinMap(true);
-        reportPinSubstitutions();
     }
     if (usable()) dspi_rta_start(m_core);     // probes for the spectrum analyser
     markAllDirty();
 
-    // Show the first input pair and every enabled output on the graph
+    // Show the live inputs and every enabled output on the graph
     m_layoutDecoding = false;
-    for (int ch = 0; ch < kAppChannelCount; ch++) {
-        int out = outputOf(ch);
-        m_channelVisible[ch] = (ch < 2) || (out >= 0 && state()->output_enabled[out]);
-    }
+    noteEnabledOutputs(false);
+    applyDefaultVisibility();
 
     emit stateChanged();
     emit statusChanged();
@@ -1655,6 +1796,7 @@ void DSPiBridge::disconnectDevice() {
     m_linkKey.clear();
     m_loadOk = false;
     m_loadGeneration++;
+    m_operations->drop();
     endLoading();
     if (m_isRemote) { m_isRemote = false; m_remoteHubName.clear(); emit linkSelectionChanged(); }
     emit usbChanged();
@@ -1667,7 +1809,7 @@ void DSPiBridge::disconnectDevice() {
 void DSPiBridge::rescan() {
     if (s_usbDisabled) return;
     const QString previous = m_selectedSerial;
-    if (deviceOpen()) disconnectDevice();
+    if (deviceOpen() || m_loading) disconnectDevice();
     DeviceInfo devices[8];
     const uint32_t count = dspi_scan_devices(m_core, devices, 8);
     QStringList serials;
@@ -1688,84 +1830,99 @@ void DSPiBridge::reconnect() {
     }
 }
 
-// ── Input pair links ──
+// ── Channel links ──
 
+// The input strips to show, by the source in use (macOS
+// effectiveInputChannels). The device's own count falls back to stereo
+// whenever the USB stream is closed, so it is only the last resort.
 int DSPiBridge::liveInputCount() const {
-    return qMin<int>(state()->num_input_channels, qMax<int>(2, m_status.active_input_channels));
-}
-
-int DSPiBridge::pairIndex(int ch) const {
-    int in = inputOf(ch);
-    return in >= 0 ? in / 2 : -1;
-}
-
-int DSPiBridge::pairPartner(int ch) const {
-    int in = inputOf(ch);
-    return in >= 0 ? inputAppId(in ^ 1) : -1;
-}
-
-bool DSPiBridge::pairAvailable(int ch) const {
-    int in = inputOf(ch);
-    return in >= 0 && (in | 1) < liveInputCount();
-}
-
-bool DSPiBridge::isInputLinked(int ch) const {
-    int p = pairIndex(ch);
-    return p >= 0 && pairAvailable(ch) && ((m_links >> p) & 1);
-}
-
-int DSPiBridge::linkedPartner(int ch) const {
-    return isInputLinked(ch) ? pairPartner(ch) : -1;
-}
-
-bool DSPiBridge::inputPairMatches(int ch) const {
-    int a = wire(ch), b = wire(pairPartner(ch));
-    if (a < 0 || b < 0) return true;
-    auto *s = state();
-    if (s->input_preamp_db[inputOf(ch)] != s->input_preamp_db[inputOf(pairPartner(ch))]) return false;
-    for (int band = 0; band < BANDS_PER_CHANNEL; band++) {
-        const FilterParams &x = s->filters[a][band], &y = s->filters[b][band];
-        if (x.filter_type == FILTER_FLAT && y.filter_type == FILTER_FLAT) continue;
-        if (x.filter_type != y.filter_type || x.bypass != y.bypass || x.freq != y.freq
-            || x.q != y.q || x.gain != y.gain
-            || (x.filter_type == FILTER_LINKWITZ_TRANSFORM && x.qp != y.qp))
-            return false;
+    int n = 2;                                             // Bluetooth, AirPlay, VBAN
+    switch (state()->input_source) {
+    case 0: n = m_hostInputs > 0 ? m_hostInputs : m_status.active_input_channels; break;
+    case 1: case 4: case 5: case 6: n = decodeActive() ? 6 : 2; break;
+    case 2: n = state()->i2s_input_channels; break;
+    case 3: n = 8; break;
     }
-    return true;
+    return qMin<int>(state()->num_input_channels, qMax(2, n));
 }
 
-void DSPiBridge::copyInputSettings(int from, int to) {
-    int wf = wire(from), wt = wire(to);
-    if (wf < 0 || wt < 0) return;
-    for (int band = 0; band < BANDS_PER_CHANNEL; band++)
-        dspi_set_filter(m_core, wt, band, state()->filters[wf][band]);
-    dspi_set_input_preamp(m_core, inputOf(to), state()->input_preamp_db[inputOf(from)]);
-    markDirty(to);
+void DSPiBridge::readHostInputs() {
+    const QString serial = m_isRemote || onWireless() ? QString() : m_selectedSerial;
+    if (serial != m_hostSerial) {
+        m_hostSerial = serial;
+        m_hostStream.clear();
+        m_hostInputs = serial.isEmpty() ? 0 : QSettings().value("hostInputs/" + serial).toInt();
+    }
+    if (serial.isEmpty() || state()->num_input_channels <= 2) return;
+    QFile f(m_hostStream);
+    if (m_hostStream.isEmpty() || !f.open(QIODevice::ReadOnly)) {
+        m_hostStream = HostAudioFormat::streamFile(serial);
+        f.setFileName(m_hostStream);
+        if (m_hostStream.isEmpty() || !f.open(QIODevice::ReadOnly)) return;
+    }
+    const int n = HostAudioFormat::playing(QString::fromUtf8(f.readAll()));
+    if (n == 0 || n == m_hostInputs) return;
+    m_hostInputs = n;
+    QSettings().setValue("hostInputs/" + serial, n);
 }
 
-void DSPiBridge::setInputLinked(int ch, bool linked, int keepCh) {
-    int p = pairIndex(ch);
-    if (p < 0) return;
-    if (linked && keepCh >= 0 && (keepCh == ch || keepCh == pairPartner(ch)))
-        copyInputSettings(keepCh, keepCh == ch ? pairPartner(ch) : ch);
-    if (linked) m_links |= (1 << p);
-    else m_links &= ~(1 << p);
-    saveLinks();
-    emit stateChanged();
-    emit magnitudesChanged();
+// Consoles before firmware 1.1.7-beta4 kept the pair links on the computer.
+// The device keeps them now: it takes them over once.
+void DSPiBridge::adoptStoredLinks() {
+    QSettings settings;
+    const QString key = "inputLinks/" + m_selectedSerial;
+    if (m_selectedSerial.isEmpty() || !settings.contains(key)) return;
+    if (dspi_adopt_input_pair_links(m_core, uint8_t(settings.value(key).toUInt()))) settings.remove(key);
 }
 
-void DSPiBridge::restoreInputLinks(uint8_t links) {
-    if (links == m_links) return;
-    m_links = links;
-    saveLinks();
-    emit stateChanged();
+// ── Saving ──
+
+QVariantMap DSPiBridge::saving() const {
+    SavingState s = {};
+    if (usable()) dspi_saving_get(m_core, &s);
+    auto text = [this](uint32_t (*read)(const FfiCore *, char *, uint32_t)) {
+        return QString::fromUtf8(coreText([this, read](char *b, uint32_t n) { return read(m_core, b, n); }, 512));
+    };
+    return { { "supported", s.supported }, { "status", int(s.status) }, { "seconds", int(s.seconds) },
+             { "lastResult", int(s.last_result) }, { "policyMode", int(s.policy_mode) },
+             { "policySeconds", int(s.policy_seconds) }, { "undoKind", int(s.undo_kind) },
+             { "undoSlot", int(s.undo_slot) }, { "ledMode", int(s.led_mode) },
+             { "changesPredate", s.changes_predate }, { "temporaryByAutomation", s.temporary_by_automation },
+             { "automaticText", s.supported ? text(dspi_saving_automatic_text) : QString() },
+             { "temporaryText", s.supported ? text(dspi_saving_temporary_text) : QString() },
+             { "temporary", bool(s.flags & SAVE_TEMPORARY) }, { "temporaryLimiters", int(s.temporary_limiters) },
+             { "temporaryOther", int(s.temporary_other) },
+             { "presetWiring", bool(s.flags & SAVE_PRESET_WIRING) } };
 }
 
-void DSPiBridge::markHardwareUnsaved() {
-    if (m_hardwareUnsaved) return;
-    m_hardwareUnsaved = true;
-    emit stateChanged();
+void DSPiBridge::savingUpdated() {
+    emit savingChanged();
+    updatePresetDirty();
+    updateSavePoll();
+}
+
+void DSPiBridge::setWatchSaving(bool on) {
+    if (on == m_watchSaving) return;
+    m_watchSaving = on;
+    emit watchSavingChanged();
+    updateSavePoll();
+}
+
+// The seconds to a save are only read while something shows them, and only
+// while there are any
+void DSPiBridge::updateSavePoll() {
+    const bool on = m_watchSaving && usable() && dspi_saving_counts_down(m_core);
+    if (on == m_saveTimer->isActive()) return;
+    if (on) m_saveTimer->start(); else m_saveTimer->stop();
+}
+
+// ── Output block ──
+
+// A new slot count or switch is accepted first and made a moment later: ask
+// until the device runs it (macOS: 50 ms, 3 s at most)
+void DSPiBridge::awaitOutputBlock() {
+    m_outputBlockPolls = 0;
+    m_outputBlockTimer->start();
 }
 
 void DSPiBridge::setDeviceFlowRunning(bool on)
@@ -1778,32 +1935,23 @@ void DSPiBridge::setDeviceFlowRunning(bool on)
         m_staleNotifications = true;
         processNotifications();
     }
+    if (!on) m_operations->resume();
 }
 
-// A remote load ends (finished, superseded or the device left): notifications
+// A load ends early (superseded, or the device left): notifications
 // held back meanwhile are handled, or none would come until the next batch
 void DSPiBridge::endLoading()
 {
     if (!m_loading) return;
     m_loading = false;
     if (m_notifyDeferred) scheduleNotifications();
+    m_operations->resume();
 }
 
 void DSPiBridge::refreshAll() {
     markAllDirty();
     emit stateChanged();
     emit magnitudesChanged();
-}
-
-void DSPiBridge::loadLinks() {
-    QSettings settings;
-    m_links = static_cast<uint8_t>(settings.value("inputLinks/" + m_selectedSerial, 0x00).toUInt());
-}
-
-void DSPiBridge::saveLinks() {
-    if (m_selectedSerial.isEmpty()) return;
-    QSettings settings;
-    settings.setValue("inputLinks/" + m_selectedSerial, m_links);
 }
 
 // ── Whole-list band operations ──
@@ -1828,7 +1976,7 @@ void DSPiBridge::clearAllBands(int ch, bool crossover) {
     off.q = 0.707f;
     off.qp = 0.707f;
     for (int band = 0; band < MAX_XOVER_BANDS; band++) dspi_set_crossover(m_core, wire(ch), band, off);
-    markDirty(ch);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
 }
@@ -1854,13 +2002,10 @@ void DSPiBridge::setAllBandsBypass(int ch, bool bypass, bool crossover) {
         if (crossover) {
             dspi_set_band_bypass(m_core, w, XOVER_BAND_BASE + band, bypass);
         } else {
-            for (int target : {ch, linkedPartner(ch)}) {
-                int tw = wire(target);
-                if (tw >= 0) { dspi_set_band_bypass(m_core, tw, band, bypass); markDirty(target); }
-            }
+            dspi_set_band_bypass(m_core, w, band, bypass);
         }
     }
-    markDirty(ch);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
 }
@@ -1962,7 +2107,7 @@ void DSPiBridge::pasteChannel(int ch) {
         dspi_set_output_delay(m_core, out, m_clip.delay);
         dspi_set_output_mute(m_core, out, m_clip.mute);
     }
-    markDirty(ch);
+    markLinkedDirty(ch);
     emit stateChanged();
     emit magnitudesChanged();
 }
@@ -1975,8 +2120,12 @@ QVariantList DSPiBridge::inputSources() const {
     // Firmware InputSource: 0 USB, 1 S/PDIF 1, 2 I2S, 3 ADAT, 4-6 S/PDIF 2-4.
     // As macOS inputSourceOptions: every source the board has, in menu order,
     // that the device would accept now (its input block is on, S/PDIF within
-    // the count, ADAT with a pin); the live source stays listed.
+    // the count, ADAT with a pin); the live source stays listed. Firmware
+    // with INPUT.SOURCES says itself which exist and which it accepts.
     auto *s = state();
+    auto exists = [s](int id, bool fallback) {
+        return s->input_sources_supported ? ((s->input_sources_valid >> id) & 1) != 0 : fallback;
+    };
     // Named with the user's source names where set (macOS inputSourceTitle)
     QVariantList list;
     auto add = [&](int id) {
@@ -1987,8 +2136,10 @@ QVariantList DSPiBridge::inputSources() const {
     add(1);
     for (int k = 1; k < 4; k++) add(3 + k);
     add(2);
-    if (s->platform_id == 1) add(3);
-    if (s->bluetooth_supported) add(7);
+    if (exists(3, s->platform_id == 1)) add(3);
+    if (exists(7, s->bluetooth_supported)) add(7);
+    if (exists(8, false)) add(8);
+    if (exists(9, false)) add(9);
     return list;
 }
 
@@ -1996,10 +2147,10 @@ bool DSPiBridge::levellerEnabled() const { return state()->leveller_enabled; }
 bool DSPiBridge::psybassEnabled() const { return state()->psybass_enabled; }
 
 void DSPiBridge::setInputSource(int source) {
-    // Bluetooth is a checked write (macOS): refused while its input is off,
-    // which the core then reads again
-    if (!dspi_set_input_source(m_core, source) && source == 7 && usable() && !state()->bluetooth_enabled)
-        showNotice(QStringLiteral("Bluetooth input is off. Turn it on in Settings > Inputs."), QString(), 8, 2);
+    // The radio's inputs are a checked write (macOS): refused while the input
+    // is off, which the core then reads again
+    if (!dspi_set_input_source(m_core, source) && source >= 7 && usable() && !dspi_input_source_selectable(m_core, source))
+        showNotice(QStringLiteral("%1 input is off. Turn it on in Settings > Inputs.").arg(builtInSourceTitle(source)), QString(), 8, 2);
     emit stateChanged();
 }
 
@@ -2051,7 +2202,6 @@ void DSPiBridge::setLevellerAmount(float pct, bool sendOnly) { LIVE(dspi_set_lev
 void DSPiBridge::setLevellerMaxGain(float db, bool sendOnly) { LIVE(dspi_set_leveller_max_gain(m_core, db)); }
 void DSPiBridge::setLevellerGate(float db, bool sendOnly) { LIVE(dspi_set_leveller_gate(m_core, db)); }
 void DSPiBridge::setPsybassParam(int param, float value, bool sendOnly) { LIVE(dspi_set_psybass_param(m_core, param, value)); }
-void DSPiBridge::setUpmixParam(int id, float value, bool sendOnly) { LIVE(dspi_set_upmix_param(m_core, id, value)); }
 void DSPiBridge::setUpmixProfileParam(int profile, int id, float value, bool sendOnly) {
     if (!upmixSupported()) return;
     LIVE(dspi_set_upmix_profile_param(m_core, profile, id, value));
@@ -2113,7 +2263,7 @@ static QVariantMap upmixStatusMap(const UpmixStatus &st) {
 // a time (macOS reads it on its poll queue): a slow link never holds the UI
 QVariantMap DSPiBridge::fetchUpmixStatus() {
     if (!upmixSupported()) return QVariantMap();
-    if (slowLink()) {
+    if (readsWait()) {
         if (!m_upmixRead.busy(m_loadGeneration)) {
             m_upmixRead = { true, m_loadGeneration };
             FfiCore *core = m_core;
@@ -2272,13 +2422,13 @@ QVariantMap DSPiBridge::decode() const {
     // RP2040 detects and mutes; only RP2350 decodes
     bool capable = supported && s->platform_id == 1;
     m["capable"] = capable;
-    // Plus-one bulk fields; absent ones take the defaults (on, full, apply)
-    auto field = [&](int k, int lo, int hi, int def) {
-        int v = s->decode_config_p1[k];
-        return v >= lo && v <= hi ? v - 1 : def;
+    // A value out of range takes the default (on, full, apply)
+    auto field = [&](int k, int hi, int def) {
+        int v = s->decode_config[k];
+        return v <= hi ? v : def;
     };
-    bool enabled = field(0, 1, 2, 1) == 1;
-    int drc = field(1, 1, 3, DECODE_DRC_FULL), dialnorm = field(2, 1, 2, DECODE_DIALNORM_APPLY);
+    bool enabled = field(0, 1, 1) == 1;
+    int drc = field(1, 2, DECODE_DRC_FULL), dialnorm = field(2, 1, DECODE_DIALNORM_APPLY);
     m["enabled"] = enabled;
     m["drc"] = drc;
     m["dialnorm"] = dialnorm;
@@ -2325,20 +2475,26 @@ QVariantMap DSPiBridge::decode() const {
 
 void DSPiBridge::setDecodeConfig(bool enabled, int drc, int dialnorm) {
     if (!usable() || !state()->decode_supported) return;
+    emit aboutToEdit(HISTORY_WIRING);
     if (!dspi_set_decode_config(m_core, enabled, quint8(qBound(0, drc, 2)), quint8(qBound(0, dialnorm, 1)))) {
         emit stateChanged();
         return;
     }
-    // Like the limiter it follows output_config_mode: in independent mode the
-    // edit is kept by Save Output Config (macOS `beginOutputEdit`)
-    if (state()->output_config_mode == 0) m_hardwareUnsaved = true;
     emit stateChanged();
 }
 
 void DSPiBridge::refreshBitstreamStatus() {
-    if (!usable()) return;
-    dspi_fetch_bitstream_status(m_core, nullptr);
-    bitstreamFetched();
+    FfiCore *core = m_core;
+    readOnWorker("bitstream", [core]() -> QVariant {
+        SpdifBitstreamStatus st = {};
+        return dspi_fetch_bitstream_status(core, &st) ? QByteArray(reinterpret_cast<const char *>(&st), sizeof st) : QByteArray();
+    }, [this](const QVariant &v) {
+        const QByteArray bytes = v.toByteArray();
+        SpdifBitstreamStatus st;
+        if (bytes.size() == int(sizeof st)) memcpy(&st, bytes.constData(), sizeof st);
+        dspi_adopt_bitstream_status(m_core, bytes.isEmpty() ? nullptr : &st);
+        bitstreamFetched();
+    });
 }
 
 // The burst counters move with every read while a stream plays; the app
@@ -2367,8 +2523,10 @@ void DSPiBridge::bitstreamFetched() {
 
 void DSPiBridge::applyDefaultVisibility()
 {
-    // A decoded stream fills six inputs; other sources show their first pair
-    const int inputs = qMin(int(state()->num_input_channels), decodeActive() ? 6 : 2);
+    // Every live input: the host's USB format, I2S or ADAT channels, or the
+    // six a decoded stream fills
+    m_liveInputs = liveInputCount();
+    const int inputs = qMin(int(state()->num_input_channels), qMax(m_liveInputs, decodeActive() ? 6 : 2));
     bool changed = false;
     for (int ch = 0; ch < kAppChannelCount; ch++) {
         const int in = inputOf(ch), out = outputOf(ch);
@@ -2379,17 +2537,34 @@ void DSPiBridge::applyDefaultVisibility()
     if (changed) emit magnitudesChanged();
 }
 
-QVariant DSPiBridge::fetchSubharmHeadroom() {
-    float db = 0;
-    if (!usable() || !dspi_fetch_subharm_headroom(m_core, &db)) return QVariant();
-    return db;
+// Outputs switched on or off since the last look, by anyone: their dashboard
+// curves and open pages follow (outputEnableChanged)
+void DSPiBridge::noteEnabledOutputs(bool announce)
+{
+    if (!usable()) return;
+    uint32_t now = 0;
+    for (int o = 0; o < state()->num_output_channels && o < MAX_OUTPUTS; o++)
+        if (state()->output_enabled[o]) now |= 1u << o;
+    const uint32_t moved = now ^ m_enabledOutputs;
+    m_enabledOutputs = now;
+    if (!announce) return;
+    for (int o = 0; o < MAX_OUTPUTS; o++)
+        if ((moved >> o) & 1u) emit outputEnableChanged(o, (now >> o) & 1u);
+}
+
+void DSPiBridge::fetchSubharmHeadroom(const QJSValue &done) {
+    FfiCore *core = m_core;
+    readOnWorker("subharmHeadroom", [core]() -> QVariant {
+        float db = 0;
+        return dspi_fetch_subharm_headroom(core, &db) ? db : 0.0f;
+    }, [this, done](const QVariant &v) { answer(done, { v.toDouble() }); });
 }
 
 // The synth window's meter (its 100 ms timer): as fetchUpmixStatus
 QVariantList DSPiBridge::fetchSubharmMeter() {
     if (!usable()) return QVariantList();
     const int n = state()->num_output_channels;
-    if (slowLink()) {
+    if (readsWait()) {
         if (!m_subharmRead.busy(m_loadGeneration)) {
             m_subharmRead = { true, m_loadGeneration };
             FfiCore *core = m_core;
@@ -2443,9 +2618,6 @@ void DSPiBridge::resetChannelNames() {
 // ── Hardware IO ──
 
 int DSPiBridge::hardwareEdited(int status) {
-    // In independent mode a hardware edit is RAM-only until Save Output Config
-    if (status == PIN_CONFIG_SUCCESS && state()->output_config_mode == 0)
-        m_hardwareUnsaved = true;
     emit stateChanged();
     // Whatever the outcome the pins may have moved (or the refusal changed
     // nothing, and the re-read costs one GET)
@@ -2453,18 +2625,31 @@ int DSPiBridge::hardwareEdited(int status) {
     return status;
 }
 
+bool DSPiBridge::outputSlotStopped(int slot) const {
+    return slot > 0 && !(state()->outputs_on_live && slot < state()->output_slot_count_live);
+}
+
+// Several settings were written behind the setters here (undo, a preset's own
+// wiring): show them, and follow those the device makes a moment later
+void DSPiBridge::settingsWritten() {
+    if (state()->latency.pending || state()->latency.requested_id != state()->latency.effective_id) {
+        m_latencySerial = m_selectedSerial;
+        m_latencyPolls = 0;
+        m_latencyTimer->start();
+    }
+    if (state()->outputs_on != state()->outputs_on_live || state()->output_slot_count != state()->output_slot_count_live)
+        awaitOutputBlock();
+    rememberDeviceName();
+    emit stateChanged();
+    refreshPinMap(true);
+}
+
 // ── Pin map ──
 
 void DSPiBridge::loadPinMap() {
     QVariantMap m;
     if (deviceOpen()) {
-        QByteArray buf(16 * 1024, '\0');
-        uint32_t needed = dspi_pin_map_json(m_core, buf.data(), uint32_t(buf.size()));
-        if (needed > uint32_t(buf.size())) {
-            buf.resize(int(needed));
-            needed = dspi_pin_map_json(m_core, buf.data(), uint32_t(buf.size()));
-        }
-        buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
+        const QByteArray buf = coreText([this](char *b, uint32_t n) { return dspi_pin_map_json(m_core, b, n); }, 16 * 1024);
         m = QJsonDocument::fromJson(buf).object().toVariantMap();
     }
     if (m == m_pinMap) return;
@@ -2477,8 +2662,32 @@ void DSPiBridge::refreshPinMap(bool force) {
         loadPinMap();
         return;
     }
-    const uint32_t r = dspi_pin_map_refresh(m_core, force);
+    // On a worker: a sweep for an open pin page is a request per function,
+    // and the device answers late while it stores something
+    if (m_pinRead.busy(m_loadGeneration)) { m_pinAgain = qMax(m_pinAgain, force ? 2 : 1); return; }
+    m_pinRead = { true, m_loadGeneration };
+    m_pinAgain = 0;
+    FfiCore *core = m_core;
+    const quint64 generation = m_loadGeneration;
+    QThreadPool::globalInstance()->start([this, core, generation, force]() {
+        dspi_set_thread_reads_capped(true);
+        const uint32_t result = dspi_pin_map_refresh(core, force);
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, generation, result]() {
+            if (generation != m_loadGeneration) return;
+            m_pinRead.inFlight = false;
+            pinMapRead(result);
+            if (m_pinAgain) refreshPinMap(m_pinAgain == 2);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void DSPiBridge::pinMapRead(uint32_t r) {
     if (r & PINMAP_CHANGED) loadPinMap();
+    if (m_pinReport && !(r & PINMAP_RETRY_LATER)) {
+        m_pinReport = false;
+        reportPinSubstitutions();
+    }
     // A BUSY answer (a Control Surfaces revert holds two sets of bindings)
     // retries shortly; a lock or timeout later, keeping the old data (macOS)
     if (r & PINMAP_RETRY_SOON) {
@@ -2523,14 +2732,12 @@ void DSPiBridge::reportPinSubstitutions() {
 
 QVariantList DSPiBridge::pinChoices(const QString &key, int function, int index, int role, int group, int current,
                                     int mode, bool shareable) const {
-    QByteArray buf(8192, '\0');
     const QByteArray k = key.toUtf8();
-    uint32_t needed = dspi_pin_choices(m_core, k.constData(), int8_t(qBound(-1, mode, 1)), uint8_t(function),
-                                       uint8_t(index), uint8_t(role), int8_t(qBound(-1, group, 1)),
-                                       uint8_t(qBound(0, current, 255)), shareable, buf.data(), uint32_t(buf.size()));
-    if (needed > uint32_t(buf.size())) return {};
-    buf.truncate(int(qMax<uint32_t>(1, needed) - 1));
-    return QJsonDocument::fromJson(buf).array().toVariantList();
+    const QByteArray rows = coreText([&](char *b, uint32_t n) {
+        return dspi_pin_choices(m_core, k.constData(), int8_t(qBound(-1, mode, 1)), uint8_t(function), uint8_t(index),
+                                uint8_t(role), int8_t(qBound(-1, group, 1)), uint8_t(qBound(0, current, 255)), shareable, b, n);
+    }, 8192);
+    return QJsonDocument::fromJson(rows).array().toVariantList();
 }
 
 QString DSPiBridge::pinOwner(int pin, int function, int index) const {
@@ -2565,30 +2772,22 @@ QString DSPiBridge::pinConflict(int function, int index, const QVariantList &pin
                              buf, sizeof buf) ? QString::fromUtf8(buf) : QString();
 }
 
-QVariantMap DSPiBridge::moveOutputPins(const QVariantList &pins, bool resetRight) {
-    if (!usable()) return { { "problems", QStringList { "Device not connected" } }, { "notes", QStringList() } };
-    QVector<uint8_t> list;
-    for (const QVariant &v : pins) list.append(uint8_t(qBound(0, v.toInt(), 255)));
-    auto *s = state();
-    QByteArray before(reinterpret_cast<const char *>(s->output_pins), MAX_PHYSICAL_OUTPUTS);
-    before.append(reinterpret_cast<const char *>(s->output_pins_r), MAX_PHYSICAL_OUTPUTS);
-    before.append(reinterpret_cast<const char *>(s->output_types), MAX_PHYSICAL_OUTPUTS);
-    QByteArray buf(4096, '\0');
-    uint32_t needed = dspi_move_output_pins(m_core, list.constData(), uint32_t(list.size()), resetRight,
-                                            buf.data(), uint32_t(buf.size()));
-    buf.truncate(int(qBound<uint32_t>(1, needed, uint32_t(buf.size())) - 1));
-    QByteArray after(reinterpret_cast<const char *>(s->output_pins), MAX_PHYSICAL_OUTPUTS);
-    after.append(reinterpret_cast<const char *>(s->output_pins_r), MAX_PHYSICAL_OUTPUTS);
-    after.append(reinterpret_cast<const char *>(s->output_types), MAX_PHYSICAL_OUTPUTS);
-    // Unsaved only if something actually moved
-    hardwareEdited(before != after ? PIN_CONFIG_SUCCESS : PIN_CONFIG_INVALID_PIN);
-    return QJsonDocument::fromJson(buf).object().toVariantMap();
+void DSPiBridge::moveOutputPins(const QVariantList &pins, bool resetRight, const QJSValue &done) {
+    QJsonArray list;
+    for (const QVariant &v : pins) list.append(qBound(0, v.toInt(), 255));
+    m_operations->run({ { "op", "moveOutputPins" }, { "pins", list }, { "resetRight", resetRight } }, [this, done](const QJsonObject &r) {
+        // Unsaved only if something actually moved
+        hardwareEdited(r.value("moved").toBool() ? PIN_CONFIG_SUCCESS : PIN_CONFIG_INVALID_PIN);
+        QVariantMap out = r.toVariantMap();
+        if (!r.contains("problems")) out = { { "problems", QStringList { "Device not connected" } }, { "notes", QStringList() } };
+        answer(done, { scriptValue(out) });
+    }, [this]() { emit aboutToEdit(HISTORY_WIRING); });
 }
 
-int DSPiBridge::setOutputPinR(int slot, int pin) { return hardwareEdited(dspi_set_output_pin_r(m_core, slot, pin)); }
-int DSPiBridge::setSpdifRxCount(int count) { return hardwareEdited(dspi_set_spdif_rx_count(m_core, count)); }
+int DSPiBridge::setSpdifRxCount(int count) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_spdif_rx_count(m_core, count)); }
 
 void DSPiBridge::setPwmLevel(int slot, int level) {
+    emit aboutToEdit(HISTORY_WIRING);
     hardwareEdited(dspi_set_pwm_level(m_core, slot, level) ? PIN_CONFIG_SUCCESS : 0xFF);
 }
 
@@ -2602,6 +2801,23 @@ QVariantMap DSPiBridge::hardware() const {
     m["outputTypes"] = list(s->output_types, s->num_pin_outputs);
     m["outputPinsR"] = list(s->output_pins_r, s->num_pin_outputs);
     m["pwmLevels"] = list(s->pwm_levels, s->num_pin_outputs);
+    // The main outputs: what was asked for, and what runs. An output in use
+    // holds its pins; the rest only store their settings.
+    QVariantList inUse, running;
+    for (int i = 0; i < s->num_pin_outputs; i++) {
+        const bool wanted = s->outputs_on && i < s->output_slot_count, live = s->outputs_on_live && i < s->output_slot_count_live;
+        inUse.append(wanted || live);
+        running.append(live);
+    }
+    m["outputsInUse"] = inUse;
+    m["outputsRunning"] = running;
+    m["hasOutputSwitch"] = usable() && dspi_has_output_switch(m_core);
+    m["outputsOn"] = s->outputs_on;
+    m["outputCount"] = int(s->output_slot_count);
+    m["outputsSwitching"] = s->outputs_on != s->outputs_on_live;
+    m["outputCountChanging"] = s->output_slot_count != s->output_slot_count_live;
+    m["startupVolumeMode"] = int(s->startup_volume_mode);
+    m["startupVolume"] = s->startup_volume_db;
     m["bckPin"] = int(s->i2s_bck_pin);
     m["bckPinSlave"] = int(s->i2s_bck_pin_slave);
     m["clockPinMode"] = int(s->i2s_clock_pin_mode);
@@ -2648,45 +2864,52 @@ QVariantMap DSPiBridge::hardware() const {
     return m;
 }
 
-int DSPiBridge::setOutputType(int slot, int kind) { return hardwareEdited(dspi_set_output_type(m_core, slot, kind)); }
-int DSPiBridge::setI2sBckPin(int role, int pin) { return hardwareEdited(dspi_set_i2s_bck_pin(m_core, role, pin)); }
-int DSPiBridge::setI2sClockPinMode(int mode) { return hardwareEdited(dspi_set_i2s_clock_pin_mode(m_core, mode)); }
-int DSPiBridge::setMckEnabled(bool enabled) { return hardwareEdited(dspi_set_mck_enabled(m_core, enabled)); }
-int DSPiBridge::setMckPin(int pin) { return hardwareEdited(dspi_set_mck_pin(m_core, pin)); }
-int DSPiBridge::setMckMultiplier(int mult) { return hardwareEdited(dspi_set_mck_multiplier(m_core, mult)); }
-int DSPiBridge::setAdatOutEnabled(bool enabled) { return hardwareEdited(dspi_set_adat_out_enabled(m_core, enabled)); }
-int DSPiBridge::setAdatOutPin(int pin) { return hardwareEdited(dspi_set_adat_out_pin(m_core, pin)); }
-int DSPiBridge::setSpdifRxPin(int index, int pin) { return hardwareEdited(dspi_set_spdif_rx_pin(m_core, index, pin)); }
-int DSPiBridge::setSpdifInputEnabled(int index, bool enabled) { return hardwareEdited(dspi_set_spdif_input_enabled(m_core, index, enabled)); }
-int DSPiBridge::setI2sRxPin(int pair, int pin) { return hardwareEdited(dspi_set_i2s_rx_pin(m_core, pair, pin)); }
-int DSPiBridge::setI2sInputChannels(int channels) { return hardwareEdited(dspi_set_i2s_input_channels(m_core, channels)); }
-int DSPiBridge::setAdatInputEnabled(bool enabled) { return hardwareEdited(dspi_set_adat_input_enabled(m_core, enabled)); }
-int DSPiBridge::setSpdifRxEnabled(bool enabled) { return hardwareEdited(dspi_set_spdif_rx_enable(m_core, enabled)); }
-int DSPiBridge::setI2sInputEnabled(bool enabled) { return hardwareEdited(dspi_set_i2s_input_enable(m_core, enabled)); }
-int DSPiBridge::setAdatInputPin(int pin) { return hardwareEdited(dspi_set_adat_input_pin(m_core, pin)); }
-int DSPiBridge::setAdatInputClockMode(int mode) { return hardwareEdited(dspi_set_adat_input_clock_mode(m_core, mode)); }
+int DSPiBridge::setOutputType(int slot, int kind) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_output_type(m_core, slot, kind)); }
+int DSPiBridge::setI2sBckPin(int role, int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_i2s_bck_pin(m_core, role, pin)); }
+int DSPiBridge::setI2sClockPinMode(int mode) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_i2s_clock_pin_mode(m_core, mode)); }
+int DSPiBridge::setMckEnabled(bool enabled) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_mck_enabled(m_core, enabled)); }
+int DSPiBridge::setMckPin(int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_mck_pin(m_core, pin)); }
+int DSPiBridge::setMckMultiplier(int mult) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_mck_multiplier(m_core, mult)); }
+int DSPiBridge::setAdatOutEnabled(bool enabled) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_adat_out_enabled(m_core, enabled)); }
+int DSPiBridge::setAdatOutPin(int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_adat_out_pin(m_core, pin)); }
+int DSPiBridge::setSpdifRxPin(int index, int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_spdif_rx_pin(m_core, index, pin)); }
+int DSPiBridge::setI2sRxPin(int pair, int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_i2s_rx_pin(m_core, pair, pin)); }
+int DSPiBridge::setI2sInputChannels(int channels) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_i2s_input_channels(m_core, channels)); }
+int DSPiBridge::setAdatInputEnabled(bool enabled) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_adat_input_enabled(m_core, enabled)); }
+int DSPiBridge::setSpdifRxEnabled(bool enabled) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_spdif_rx_enable(m_core, enabled)); }
+int DSPiBridge::setI2sInputEnabled(bool enabled) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_i2s_input_enable(m_core, enabled)); }
+int DSPiBridge::setAdatInputPin(int pin) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_adat_input_pin(m_core, pin)); }
+int DSPiBridge::setAdatInputClockMode(int mode) { emit aboutToEdit(HISTORY_WIRING); return hardwareEdited(dspi_set_adat_input_clock_mode(m_core, mode)); }
 
 void DSPiBridge::setInputRate(int index) {
+    emit aboutToEdit(HISTORY_WIRING);
     if (dspi_set_input_rate(m_core, index)) hardwareEdited(PIN_CONFIG_SUCCESS);
 }
 
 void DSPiBridge::setI2sClockMode(int mode) {
+    emit aboutToEdit(HISTORY_WIRING);
     if (dspi_set_i2s_clock_mode(m_core, mode)) hardwareEdited(PIN_CONFIG_SUCCESS);
 }
 
 void DSPiBridge::setLgSoundSync(bool enabled) {
+    emit aboutToEdit(HISTORY_DEVICE);
     dspi_set_lg_sound_sync(m_core, enabled);
     emit stateChanged();
 }
 
 void DSPiBridge::setDacMute(bool enabled, bool activeLow, int pin, int holdMs, int releaseMs) {
+    emit aboutToEdit(HISTORY_DEVICE);
     if (!dspi_set_dac_mute(m_core, enabled, activeLow, pin, holdMs, releaseMs)) {
         refreshPinMap(false);
         emit dacMuteApplied(false);
         return;
     }
-    // The device validates and applies it in its main loop; read back what it kept
+    emit stateChanged();
+    // The device validates and applies it in its main loop; read back what it
+    // kept, once the last of several quick edits is in
+    const int edit = ++m_dacMuteEdit;
     QTimer::singleShot(150, this, [=]() {
+        if (edit != m_dacMuteEdit) return;
         dspi_fetch_dac_mute(m_core);
         auto *s = state();
         bool kept = s->dac_mute_enabled == enabled && (!enabled || (s->dac_mute_pin == pin
@@ -2737,40 +2960,61 @@ void DSPiBridge::refreshCtrlIfaces() {
     emit stateChanged();
 }
 
-QVariantMap DSPiBridge::fetchInputLock(int which) {
-    QVariantMap m;
-    InputLockStatus st = {};
-    if (!usable() || !dspi_fetch_input_lock(m_core, which, &st)) return m;
-    m["state"] = int(st.state);
-    m["clockMode"] = int(st.clock_mode);
-    m["detectedRate"] = int(st.detected_rate);
-    m["measuredHz"] = int(st.measured_hz);
-    m["rateOk"] = st.rate_ok;
-    return m;
+void DSPiBridge::readOnWorker(const QString &kind, std::function<QVariant()> fetch, std::function<void(const QVariant &)> then) {
+    if (!usable()) return;
+    WorkerRead &r = m_workerReads[kind];
+    if (r.read.busy(m_loadGeneration)) { r.again = true; return; }
+    r = { { true, m_loadGeneration }, false };
+    const quint64 generation = m_loadGeneration;
+    QThreadPool::globalInstance()->start([this, kind, generation, fetch, then]() {
+        dspi_set_thread_reads_capped(true);
+        const QVariant value = fetch();
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, kind, generation, fetch, then, value]() {
+            if (generation != m_loadGeneration) return;
+            WorkerRead &r = m_workerReads[kind];
+            r.read.inFlight = false;
+            if (r.again) readOnWorker(kind, fetch, then);
+            then(value);
+        }, Qt::QueuedConnection);
+    });
 }
 
-QVariantMap DSPiBridge::fetchAdatOutStatus() {
-    QVariantMap m;
-    AdatOutStatus st = {};
-    if (!usable() || !dspi_fetch_adat_out_status(m_core, &st)) return m;
-    m["enabled"] = st.enabled;
-    m["active"] = st.active;
-    m["pin"] = int(st.pin);
-    m["rateOk"] = st.rate_ok;
-    m["resyncCount"] = int(st.resync_count);
-    m["slipCount"] = int(st.slip_count);
-    return m;
+void DSPiBridge::fetchInputLock(int which, const QJSValue &done) {
+    FfiCore *core = m_core;
+    readOnWorker(which == 0 ? "i2sLock" : "adatLock", [core, which]() -> QVariant {
+        InputLockStatus st = {};
+        if (!dspi_fetch_input_lock(core, uint8_t(which), &st)) return QVariantMap();
+        return QVariantMap { { "state", int(st.state) }, { "clockMode", int(st.clock_mode) }, { "detectedRate", int(st.detected_rate) },
+                             { "measuredHz", int(st.measured_hz) }, { "rateOk", st.rate_ok } };
+    }, [this, done](const QVariant &v) { answer(done, { scriptValue(v.toMap()) }); });
 }
 
-QVariantMap DSPiBridge::fetchLgStatus() {
-    QVariantMap m;
-    LgStatus st = {};
-    if (!usable() || !dspi_fetch_lg_status(m_core, &st)) return m;
-    m["enabled"] = st.enabled;
-    m["present"] = st.present;
-    m["volume"] = int(st.volume);
-    m["muted"] = st.muted;
-    return m;
+void DSPiBridge::fetchAdatOutStatus(const QJSValue &done) {
+    FfiCore *core = m_core;
+    readOnWorker("adatOut", [core]() -> QVariant {
+        AdatOutStatus st = {};
+        if (!dspi_fetch_adat_out_status(core, &st)) return QVariantMap();
+        return QVariantMap { { "enabled", st.enabled }, { "active", st.active }, { "pin", int(st.pin) }, { "rateOk", st.rate_ok },
+                             { "resyncCount", int(st.resync_count) }, { "slipCount", int(st.slip_count) } };
+    }, [this, done](const QVariant &v) { answer(done, { scriptValue(v.toMap()) }); });
 }
 
-int DSPiBridge::fetchInputRate() { return usable() ? int(dspi_fetch_input_rate(m_core)) : 0; }
+void DSPiBridge::refreshRunningRate() {
+    if (!usable() || m_rateRead.busy(m_loadGeneration)) return;
+    m_rateRead = { true, m_loadGeneration };
+    FfiCore *core = m_core;
+    const quint64 generation = m_loadGeneration;
+    QThreadPool::globalInstance()->start([this, core, generation]() {
+        dspi_set_thread_reads_capped(true);
+        const int hz = int(dspi_fetch_input_rate(core));
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, generation, hz]() {
+            if (generation != m_loadGeneration) return;
+            m_rateRead.inFlight = false;
+            if (hz == m_runningRate) return;
+            m_runningRate = hz;
+            emit runningRateChanged();
+        }, Qt::QueuedConnection);
+    });
+}

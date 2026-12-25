@@ -3,6 +3,7 @@ import QtQuick.Controls 2.15
 import QtQuick.Window 2.15
 import Qt.labs.settings 1.0
 import "components"
+import "settings/cs" as Cs
 
 // Tube Modeller: valve-style harmonic colour, supply sag and a tube amplifier's
 // output stage. Basic and Advanced views, after the macOS Console.
@@ -68,21 +69,31 @@ AppWindow {
         "Sag depth x1.0, 8 ms attack, 200 ms release.",
         "Sag depth x1.3, 10 ms attack, 300 ms release."]
 
+    // Custom, then the tubes by family
+    readonly property var tubeOptions: {
+        var o = [{ value: 0, text: tubeNames[0] }]
+        for (var g = 0; g < groups.length; g++) {
+            o.push({ header: groups[g].title })
+            for (var i = 0; i < groups[g].types.length; i++) o.push({ value: groups[g].types[i], text: tubeNames[groups[g].types[i]] })
+        }
+        return o
+    }
     function shortName(t) { return tubeNames[t].split(" / ")[0] }
     function isPushPull(t) { return t >= 11 && t <= 15 }
     function caption(t) {
-        if (t === 0) return "Character set by hand in Advanced."
+        if (t === 0) return prefs.advanced ? "Character controls as set, no tube row applied."
+                                           : "Character set by hand. Pick a tube to load one, or fine-tune it in Advanced."
         var s = tubeStyles[t] + "."
-        return isPushPull(t) && !outputStage ? s + " Meant for use with the output stage, in Advanced." : s
+        return isPushPull(t) && !outputStage ? s + (prefs.advanced ? " Meant for use with the output stage on." : " Meant for use with the output stage, in Advanced.") : s
     }
 
     // type, drive, rectifier, damping, resonance (output stage on, mix 100, trim 0)
     readonly property var presets: [
-        { name: "Clean default",          v: [1, -12, 1, 2, 95] },
-        { name: "Warm hi-fi",             v: [5, -3, 1, 10, 95] },
-        { name: "Single-ended sweetness", v: [16, 3, 1, 2, 95] },
-        { name: "Guitar-amp style",       v: [1, 15, 2, 2, 100] },
-        { name: "Push-pull power",        v: [12, 0, 1, 6, 95] }]
+        { name: "Clean default",          detail: "12AX7, level-neutral, output stage on",  v: [1, -12, 1, 2, 95] },
+        { name: "Warm hi-fi",             detail: "12AU7 line stage, tightly damped",       v: [5, -3, 1, 10, 95] },
+        { name: "Single-ended sweetness", detail: "300B, loose damping",                    v: [16, 3, 1, 2, 95] },
+        { name: "Guitar-amp style",       detail: "12AX7 pushed, 5U4, loose damping",       v: [1, 15, 2, 2, 100] },
+        { name: "Push-pull power",        detail: "EL34 with the output stage on",          v: [12, 0, 1, 6, 95] }]
     function applyPreset(p) {
         bridge.setTubeParam(pType, p.v[0])
         bridge.setTubeParam(pDrive, p.v[1])
@@ -94,6 +105,7 @@ AppWindow {
         bridge.setTubeParam(pTrim, 0)
     }
     function outputNames() {
+        bridge.namesRevision
         var n = []
         for (var o = 0; o < numOut; o++) n.push(bridge.channelName(o + 2))
         return n
@@ -101,6 +113,7 @@ AppWindow {
 
     // Filament glow follows the loudest output the tube runs on (status packets)
     property real bloom: 0
+    onMaskChanged: if (mask === 0) bloom = 0
     Connections {
         target: bridge
         enabled: win.visible && win.active && win.mask !== 0 && !prefs.advanced
@@ -513,14 +526,15 @@ AppWindow {
                     width: parent.width
                     height: 28
                     Text { textFormat: Text.PlainText; text: "Tube"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9); anchors.verticalCenter: parent.verticalCenter }
-                    StyledComboBox {
+                    HoverHandler { id: tubeRowHover }
+                    Cs.CsPicker {
+                        id: tubePicker
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 190
-                        model: win.tubeNames
-                        currentIndex: win.tubeType
-                        onActivated: bridge.setTubeParam(win.pType, index)
-                        ToolTip.visible: hovered && !popup.visible
+                        options: win.tubeOptions
+                        value: win.tubeType
+                        onChosen: bridge.setTubeParam(win.pType, value)
+                        ToolTip.visible: tubeRowHover.hovered && !menuOpen
                         ToolTip.delay: 500
                         ToolTip.text: "Loads the bias, asymmetry, knee hardness and sag of a real tube. Drive, mix, the rectifier and the output stage are left alone. Editing any of the four character controls switches this to Custom."
                     }
@@ -615,12 +629,15 @@ AppWindow {
                 Column {
                     width: parent.width
                     spacing: 6
+                    HoverHandler { id: rectHover }
+                    ToolTip.visible: rectHover.hovered
+                    ToolTip.delay: 500
+                    ToolTip.text: "The power-supply rectifier sets how deep and how slow the sag is. Solid state switches sag off entirely; the valve rectifiers get progressively softer and slower from GZ34 to 5Y3."
                     Text { textFormat: Text.PlainText; text: "Rectifier"; font.pixelSize: 13; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9) }
                     SegmentedControl {
                         width: parent.width
                         model: win.rectifiers
                         currentIndex: win.rectifier
-                        tips: ["The power-supply rectifier sets how deep and how slow the sag is. Solid state switches sag off entirely; the valve rectifiers get progressively softer and slower from GZ34 to 5Y3."]
                         onActivated: bridge.setTubeParam(win.pRect, index)
                     }
                     Text {
@@ -689,11 +706,12 @@ AppWindow {
         }
     }
 
-    ActionMenu {
+    ChoiceMenu {
         id: presetMenu
         parent: Overlay.overlay
-        items: win.presets.map(function(p, i) { return { key: String(i), text: p.name } })
-        onTriggered: win.applyPreset(win.presets[Number(key)])
+        alignRight: true
+        options: win.presets.map(function(p, i) { return { value: i, text: p.name, detail: p.detail } })
+        onChosen: win.applyPreset(win.presets[value])
     }
 
     ActionMenu {

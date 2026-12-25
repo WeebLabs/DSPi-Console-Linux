@@ -15,6 +15,7 @@ optdepends=('kwayland-integration: blurred sidebar on KDE Plasma (Wayland)'
             'xdg-desktop-portal: native file dialogs'
             'udisks2: firmware updates'
             'avahi: DSPi Link hubs advertised and found through the system mDNS responder'
+            'bluez: control over Bluetooth'
             'gnome-shell-extension-appindicator: system tray icon on GNOME')
 install=dspi-console.install
 source=("$pkgname::git+$url.git#commit=$_commit")

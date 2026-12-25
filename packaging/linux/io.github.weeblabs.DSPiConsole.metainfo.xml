@@ -13,7 +13,7 @@
       Parametric EQ edited on the response graph, crossovers, routing, delay, a spectrum
       analyser, loudness, crossfeed, a tube modeller, a subharmonic synthesizer, a stereo
       upmixer and spatializer, a limiter on every output, control surfaces and firmware
-      updates, all applied live over USB or Wi-Fi.
+      updates, all applied live over USB, Wi-Fi or Bluetooth.
     </p>
     <p>
       DSPi Link shares the boards plugged into one computer with other Consoles, phones and
@@ -36,6 +36,20 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.7~beta4" date="2026-12-25" type="development">
+      <description>
+        <p>For DSPi firmware 1.1.7 beta 4. Update Console and the firmware together.</p>
+        <ul>
+          <li>Changes in Settings work at once and the board stores them by itself, with undo.</li>
+          <li>Tone controls, bass-only loudness and channel links.</li>
+          <li>Automations: the board can run a list of actions by itself.</li>
+          <li>AirPlay and VBAN inputs over Wi-Fi, and control over Bluetooth.</li>
+          <li>Choose how many outputs run. Presets hold only the sound unless told otherwise.</li>
+          <li>Device backups use the macOS file format.</li>
+          <li>Unplugging the USB cable counts as a disconnect.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.7~beta3" date="2026-12-21" type="development">
       <description>
         <p>For DSPi firmware 1.1.7. Boards on 1.1.6 are recognised and can only be updated.</p>

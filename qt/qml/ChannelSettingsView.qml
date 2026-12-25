@@ -78,8 +78,10 @@ Rectangle {
         // stored value catches up, so release never flashes the old one
         property real shown: value
         onValueChanged: if (!slider.pressed) shown = value
-        signal moved(real v)
-        signal committed(real v)
+        // `alone`: Alt was held as the slider was grabbed, so the channels
+        // linked with this one stay where they are
+        signal moved(real v, bool alone)
+        signal committed(real v, bool alone)
         signal reset()
 
         spacing: 6
@@ -98,7 +100,7 @@ Rectangle {
                 wheelStep: sec.stepSize
                 minValue: sec.from; maxValue: sec.to
                 value: sec.shown
-                onValueEdited: sec.committed(newValue)
+                onValueEdited: sec.committed(newValue, false)
             }
         }
         CardSlider {
@@ -111,13 +113,16 @@ Rectangle {
             // outside the slider's range elsewhere stays as it is
             property bool dragged: false
             onMoved: { dragged = true; sec.shown = value; live.push(value) }
-            onPressedChanged: if (!pressed) {
+            property bool alone: false
+            onPressedChanged: if (pressed) {
+                alone = channelLinks.soloHeld()
+            } else {
                 live.cancel()
-                if (dragged) sec.committed(value)
+                if (dragged) sec.committed(value, alone)
                 dragged = false
             }
             onReset: sec.reset()
-            Throttle { id: live; onFire: sec.moved(value) }
+            Throttle { id: live; onFire: sec.moved(value, slider.alone) }
         }
     }
 
@@ -154,7 +159,7 @@ Rectangle {
                             width: 9; height: 9; radius: 4.5
                             color: route.connected ? route.inputColor : "transparent"
                             border.width: route.connected ? 0 : 1.2
-                            border.color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.55) : Qt.rgba(1, 1, 1, 0.45)
+                            border.color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.55) : Qt.rgba(1, 1, 1, routeMouse.containsMouse ? 0.8 : 0.45)
                         }
                         Text {
                             textFormat: Text.PlainText
@@ -163,13 +168,18 @@ Rectangle {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideRight
-                            text: bridge.channelName(bridge.inputAppId(index))
+                            text: (bridge.namesRevision, bridge.channelName(bridge.inputAppId(index)))
                             font.pixelSize: 13
                             font.weight: route.connected ? Font.DemiBold : Font.Normal
-                            color: isMacOS ? (route.connected ? route.inputColor : MacColors.secondaryLabel) : route.connected ? route.inputColor : Qt.rgba(1, 1, 1, 0.75)
+                            color: isMacOS ? (route.connected ? route.inputColor : MacColors.secondaryLabel) : route.connected ? (routeMouse.containsMouse ? Qt.lighter(route.inputColor, 1.2) : route.inputColor) : Qt.rgba(1, 1, 1, routeMouse.containsMouse ? 1 : 0.75)
                         }
+                        ToolTip.visible: routeMouse.containsMouse
+                        ToolTip.delay: 600
+                        ToolTip.text: (route.connected ? "Disconnect from " : "Connect to ") + bridge.channelName(outputIndex + 2)
                         MouseArea {
+                            id: routeMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: route.toggle()
                         }
@@ -182,7 +192,7 @@ Rectangle {
                         ValueField {
                             id: levelField
                             anchors.verticalCenter: parent.verticalCenter
-                            fieldWidth: 44; height: 22; suffix: "dB"; decimals: 1
+                            fieldWidth: 52; height: 22; suffix: "dB"; decimals: 1; maxDecimals: 2; wheelStep: 0.5
                             minValue: -60; maxValue: 12
                             value: route.level
                             textColor: isMacOS ? MacColors.opacity(MacColors.label, route.connected ? 1.0 : 0.55) : route.connected ? Qt.rgba(1, 1, 1, 0.9) : Qt.rgba(1, 1, 1, 0.5)
@@ -201,8 +211,15 @@ Rectangle {
                         text: "INV"
                         font.pixelSize: 11
                         font.weight: Font.Bold
-                        color: isMacOS ? (route.inverted ? MacColors.orange : MacColors.opacity(MacColors.secondaryLabel, route.connected ? 0.45 : 0.3)) : route.inverted ? "#ff9f0a" : Qt.rgba(1, 1, 1, route.connected ? 0.35 : 0.2)
+                        color: isMacOS ? (route.inverted ? MacColors.orange : MacColors.opacity(MacColors.secondaryLabel, route.connected ? 0.45 : 0.3)) : route.inverted ? (invMouse.containsMouse ? "#ffb23b" : "#ff9f0a") : Qt.rgba(1, 1, 1, !route.connected ? 0.2 : invMouse.containsMouse ? 0.7 : 0.35)
+                        opacity: route.connected ? 1 : 0.6
+                        ToolTip.visible: invMouse.containsMouse
+                        ToolTip.delay: 600
+                        ToolTip.text: route.inverted ? "Phase inverted" : "Normal phase"
                         MouseArea {
+                            id: invMouse
+                            enabled: route.connected
+                            hoverEnabled: true
                             anchors.fill: parent
                             anchors.margins: -5
                             cursorShape: Qt.PointingHandCursor
@@ -221,8 +238,8 @@ Rectangle {
             label: "GAIN"; unit: "dB"; decimals: 1
             from: -60; to: 12; stepSize: 0.1      // the firmware's output gain range
             value: gainDB
-            onMoved: bridge.sendOutputGainToDevice(outputIndex, v)
-            onCommitted: { gainDB = v; bridge.setOutputGain(outputIndex, v) }
+            onMoved: bridge.sendOutputGainToDevice(outputIndex, v, alone)
+            onCommitted: { gainDB = v; bridge.setOutputGain(outputIndex, v, alone) }
             onReset: bridge.setOutputGain(outputIndex, 0)
         }
 
@@ -236,8 +253,8 @@ Rectangle {
             label: "DELAY"; unit: "ms"; decimals: 2; maxDecimals: 4; fieldWidth: 60
             from: 0; to: bridge.maxDelayMs; stepSize: 1
             value: delayMS
-            onMoved: bridge.sendOutputDelayToDevice(outputIndex, v)
-            onCommitted: { delayMS = v; bridge.setOutputDelay(outputIndex, v) }
+            onMoved: bridge.sendOutputDelayToDevice(outputIndex, v, alone)
+            onCommitted: { delayMS = v; bridge.setOutputDelay(outputIndex, v, alone) }
             onReset: bridge.setOutputDelay(outputIndex, 0)
         }
 

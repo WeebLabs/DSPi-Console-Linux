@@ -202,7 +202,7 @@ Popup {
         contentHeight: list.implicitHeight
         interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
-        ScrollIndicator.vertical: ScrollIndicator {}
+        ScrollBar.vertical: ScrollBar {}
         Keys.onUpPressed: menu.step(-1)
         Keys.onDownPressed: menu.step(1)
         Keys.onReturnPressed: menu.activate(menu.current)
@@ -307,15 +307,14 @@ Popup {
                             color: isMacOS ? (row.hot ? "white" : MacColors.secondaryLabel) : row.hot ? Qt.rgba(1, 1, 1, 0.8) : Qt.rgba(1, 1, 1, 0.45)
                         }
                     }
-                    Text {
+                    Icon {
                         id: check
-                        textFormat: Text.PlainText
                         anchors.right: parent.right
-                        anchors.rightMargin: 12
+                        anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
-                        text: row.selected && !row.opens ? "✓" : ""
-                        font.pixelSize: 14
-                        font.weight: Font.Bold
+                        visible: row.selected && !row.opens
+                        name: "check"
+                        size: 14
                         color: isMacOS ? (row.hot ? "white" : MacColors.label) : row.hot ? "white" : "#3a96ff"
                     }
                     Icon {

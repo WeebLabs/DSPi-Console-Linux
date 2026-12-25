@@ -144,15 +144,18 @@ Popup {
                 onEntered: menu.current = entryIndex
                 onClicked: menu.pick(entry.types[entry.types.length - 1])
             }
-            Text {
+            Item {
                 id: check
-                textFormat: Text.PlainText
                 x: MenuStyle.sideInset
                 width: 16
+                height: parent.height
+            }
+            Icon {
+                visible: row.selected
+                x: check.x - 1
                 anchors.verticalCenter: parent.verticalCenter
-                text: row.selected ? "✓" : ""
-                font.pixelSize: 12
-                font.weight: Font.Bold
+                name: "check"
+                size: 13
                 color: isMacOS ? (row.hot ? "white" : MacColors.label) : "#3a96ff"
             }
             Text {

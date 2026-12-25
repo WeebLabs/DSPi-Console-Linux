@@ -23,6 +23,7 @@ It is a Qt 5 / QML interface on a Rust core, and follows the design and behaviou
 - [Features](#features)
 - [DSPi Link](#dspi-link)
 - [Wi-Fi devices](#wi-fi-devices)
+- [Wi-Fi inputs](#wi-fi-inputs)
 - [Bluetooth input](#bluetooth-input)
 - [Device backup](#device-backup)
 - [Software Update](#software-update)
@@ -156,7 +157,8 @@ tracks unsaved changes and asks before switching presets or devices, or quitting
   device measures, so every source works (USB, S/PDIF, ADAT, I2S).
 - **Dashboard** of every channel's bands and output delays, in Auto, 1, 2 or 3 cards per row.
 - **Matrix mixer** with per-crosspoint gain and inversion, input trims, Direct 1:1 and Clear.
-- **Effects:** loudness compensation, headphone crossfeed, volume leveller, psychoacoustic bass, subharmonic
+- **Channel links** move the EQ, crossover, gain, delay or mute of several channels together.
+- **Effects:** tone controls, loudness compensation, headphone crossfeed, volume leveller, psychoacoustic bass, subharmonic
   synthesizer and tube modeller.
 - **Stereo Upmixer** (RP2350): two profiles, each with its own source pair. Choose a layout from 3.0 to Vocal
   Cut, then click a speaker in the room to choose its outputs.
@@ -173,9 +175,9 @@ tracks unsaved changes and asks before switching presets or devices, or quitting
   import as `.dspipreset` files shared with the macOS and Windows Consoles; filters as REW or AutoEQ text.
 - **AutoEQ browser** for the bundled headphone correction database.
 - **Control surfaces:** buttons, potentiometers, encoders, switches, LEDs, an IR remote and a small display on
-  spare GPIOs, with channel groups, macros and auxiliary outputs (Settings > Control). Controls can select
-  inputs and presets, set the latency, and select Bluetooth and control its playback; displays can show the
-  track that is playing.
+  spare GPIOs, auxiliary outputs, and automations that run by themselves or from a button (Settings > Control).
+  Controls can select inputs and presets, set the latency, and select Bluetooth and control its playback;
+  displays can show the track that is playing.
 - **Tools:** signal generator, Stats for Nerds and an interrupt monitor.
 - **Firmware Update** for RP2040 and RP2350 over USB, with a configuration export offered first.
 
@@ -243,9 +245,14 @@ spectrum analyser work too. Set it up once over USB:
    this computer. **Allow Any Console on This Network** removes the need for a token, so anything on the network
    can control the board.
 
-The board then appears in the device menu whenever it is on the network. When the USB cable is unplugged,
-Console carries on over Wi-Fi; when it is plugged back in, Console returns to USB. The sidebar footer shows when
-the board is reached over Wi-Fi.
+The board then appears in the device menu whenever it is on the network. Console uses USB when it is plugged in,
+then Wi-Fi, then Bluetooth. Unplugging a board that is powered over USB switches it off, so Console treats that as
+a disconnect and connects again when the board comes back. The sidebar footer shows when the board is reached over
+Wi-Fi or Bluetooth.
+
+**Enable Bluetooth Control**, on the same page, lets Console control the board over Bluetooth when USB and Wi-Fi
+are out of reach. It needs a Bluetooth LE adapter and BlueZ on this computer. Meters update more slowly, and
+wireless settings, wiring and firmware updates still need USB.
 
 One Console controls a board over Wi-Fi at a time. If another computer holds it, Console names that computer and
 offers **Take Control**. Wireless settings, Bluetooth settings and firmware updates need a USB connection.
@@ -253,6 +260,14 @@ offers **Take Control**. Wireless settings, Bluetooth settings and firmware upda
 Bluetooth off.
 
 Console finds boards by UDP broadcast, so the board and this computer must be on the same network segment.
+
+---
+
+## Wi-Fi inputs
+
+A board with a radio can also play audio sent over Wi-Fi, as an **AirPlay** speaker or from **VBAN** software. Turn
+each on under **Settings > Inputs > Wi-Fi Inputs** while the board is plugged in by USB, then choose it in the
+source menu.
 
 ---
 
@@ -270,15 +285,20 @@ Bluetooth Pairings…** removes every paired phone and leaves the Wi-Fi network 
 
 ## Device backup
 
-**File > Export Device Backup…** saves everything the device stores to one `.dspibackup` file: every stored
-preset, the startup preset, the device's names and settings, its Control Surfaces, its control interface and its
-wireless settings. The Wi-Fi password and Bluetooth pairings cannot be read from the device, so they are not
-included. To read the presets, the device switches to each one in turn, so the sound changes briefly; the preset
-you were on and any unsaved changes are put back at the end.
+**File > Back Up Device…** saves everything the device stores to one `.dspibackup` file: every stored
+preset with what it recalls, the inputs and outputs, names, volumes and other device settings, the control surfaces
+and automations, the UART and I2C interfaces, and the wireless inputs. Wi-Fi network details and DSPi Link pairing
+are not part of a backup. To read the presets, the device loads each one in turn with the outputs muted, then goes
+back to the one you were on. Save or revert unsaved changes first.
 
-**File > Import Device Backup…** restores a backup. Tick what to restore: presets (optionally removing presets
-that are not in the backup), hardware configuration, device settings, Control Surfaces, control interfaces and
-wireless settings. Backups are shared with DSPi Console for Windows.
+**File > Restore Device from Backup…** restores a backup. Tick what to restore; everything is ticked at
+first, including removing the presets that are not in the backup. Settings the connected device does not have are
+skipped and listed at the end. If a restore is cancelled or stops early, the device's own settings go back to what
+they were; presets already restored stay. Wireless inputs and the UART and I2C interfaces can only be restored over
+USB.
+
+The file uses the same format as DSPi Console for macOS, so backups can move between the two. Backups made by earlier Linux
+versions and by DSPi Console for Windows can be restored too.
 
 ---
 
@@ -343,6 +363,7 @@ These are mainly for testing DSPi Link with two Consoles on one machine.
 | Ctrl+Shift+G | Signal Generator |
 | Ctrl+Shift+B | AutoEQ profiles |
 | Ctrl+Shift+L | Loudness Compensation |
+| Ctrl+Shift+E | Tone Controls |
 | Ctrl+Shift+X | Headphone Crossfeed |
 | Ctrl+Shift+V | Volume Leveller |
 | Ctrl+Shift+P | Psychoacoustic Bass |

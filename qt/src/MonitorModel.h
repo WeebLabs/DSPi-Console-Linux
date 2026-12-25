@@ -3,6 +3,7 @@
 
 #include <QAbstractListModel>
 #include <QStringList>
+#include <QTimer>
 #include <QVector>
 
 class DSPiBridge;
@@ -18,6 +19,8 @@ class MonitorModel : public QAbstractListModel
     Q_PROPERTY(bool watching READ watching WRITE setWatching NOTIFY watchingChanged)
     Q_PROPERTY(bool paused READ paused WRITE setPaused NOTIFY pausedChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
+    // Why the device's notifications can't be read, or empty
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
 
 public:
     enum Roles { TimeRole = Qt::UserRole + 1, TextRole };
@@ -32,6 +35,7 @@ public:
     bool paused() const { return m_paused; }
     void setPaused(bool p);
     int count() const { return m_text.size(); }
+    QString error() const { return m_error; }
 
     Q_INVOKABLE void clear();
     // Every line, for copying
@@ -42,9 +46,11 @@ signals:
     void pausedChanged();
     void countChanged();
     void appended();
+    void errorChanged();
 
 private:
     void readNew();
+    void readError();
 
     DSPiBridge *m_bridge;
     FfiCore *m_core;
@@ -52,6 +58,8 @@ private:
     bool m_paused = false;
     quint64 m_lastId = 0;
     QStringList m_time, m_text;
+    QString m_error;
+    QTimer m_errorTimer;                // looks for a reader error while watching
 };
 
 #endif // MONITORMODEL_H

@@ -3,7 +3,7 @@ import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 
 // Header card of an input channel page, laid out as on the macOS Console:
-// Link n/n+1 | Preamp slider and value | Clear PEQ, separated by dividers.
+// Preamp slider and value | Clear PEQ, separated by a divider.
 Rectangle {
     id: card
     height: 60
@@ -15,30 +15,14 @@ Rectangle {
 
     property int channelId: 0
     readonly property int inputIndex: inputOfApp(channelId)
-    readonly property int partnerId: bridge.pairPartner(channelId)
-    // The pair's lower and upper input, as app ids
-    readonly property int firstId: inputIndex < inputOfApp(partnerId) ? channelId : partnerId
-    readonly property int secondId: firstId === channelId ? partnerId : channelId
-    property bool linked: bridge.isInputLinked(channelId)
-    property bool pairLive: bridge.pairAvailable(channelId)
+    // Clearing reaches the channels linked with this one as well
+    readonly property bool linked: { channelLinks.revision; return !!channelLinks.status(channelId).sharesEq }
     property real preampDB: bridge.inputPreampDB(inputIndex)
 
     // App id -> input index (0,1 then 11..16 -> 2..7)
     function inputOfApp(id) { return id < 2 ? id : id - 9 }
-    function pairLabel() {
-        var a = Math.min(inputIndex, inputOfApp(partnerId)) + 1
-        return a + "/" + (a + 1)
-    }
-
-    // As on Windows: "Link 3/4" on the numbered sources (USB, ADAT), else "Link Pair"
-    function linkLabel() {
-        var numbered = bridge.inputSource === 0 || bridge.inputSource === 3   // USB, ADAT
-        return inputIndex < 2 || !numbered ? "Link Pair" : "Link " + pairLabel()
-    }
 
     function refresh() {
-        linked = bridge.isInputLinked(channelId)
-        pairLive = bridge.pairAvailable(channelId)
         if (!preampSlider.pressed) preampDB = bridge.inputPreampDB(inputOfApp(channelId))
     }
     // refresh() ends the bindings above, so a switch to another input re-reads
@@ -50,39 +34,25 @@ Rectangle {
         function onStatusChanged() { card.refresh() }
     }
 
-    // Outlined button (Link / Clear PEQ); `active` fills it with the accent
+    // Outlined button
     component CardButton: Rectangle {
         id: cb
         property string text: ""
-        property string icon: ""
-        property bool active: false
-        property int fontSize: 13
+        property string tip: ""
         signal clicked()
-        implicitWidth: cbRow.implicitWidth + 28
+        implicitWidth: cbText.implicitWidth + 28
         implicitHeight: 32
         radius: 8
-        color: isMacOS ? (active ? MacColors.opacity(MacColors.accent, 0.18) : "transparent") : active ? Qt.rgba(0.04, 0.49, 1, cbMouse.containsMouse ? 0.32 : 0.22)
-             : cbMouse.pressed ? Qt.rgba(1, 1, 1, 0.12) : cbMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
+        color: isMacOS ? "transparent" : cbMouse.pressed ? Qt.rgba(1, 1, 1, 0.12) : cbMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
         border.width: 1
-        border.color: isMacOS ? (active ? MacColors.opacity(MacColors.accent, 0.45) : MacColors.opacity(MacColors.gray, 0.3)) : active ? "#0a7cff" : Qt.rgba(1, 1, 1, 0.18)
-        Row {
-            id: cbRow
+        border.color: isMacOS ? MacColors.opacity(MacColors.gray, 0.3) : Qt.rgba(1, 1, 1, 0.18)
+        Text {
+            id: cbText
+            textFormat: Text.PlainText
             anchors.centerIn: parent
-            spacing: 7
-            Icon {
-                visible: cb.icon !== ""
-                name: cb.icon
-                size: 15
-                color: isMacOS ? (cb.active ? MacColors.accent : MacColors.secondaryLabel) : cb.active ? "white" : "#cccccc"
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Text {
-                textFormat: Text.PlainText
-                text: cb.text
-                font.pixelSize: cb.fontSize
-                color: isMacOS ? (cb.active ? MacColors.accent : MacColors.secondaryLabel) : cb.active ? "white" : "#cccccc"   // Windows Console secondary text
-                anchors.verticalCenter: parent.verticalCenter
-            }
+            text: cb.text
+            font.pixelSize: 14
+            color: isMacOS ? MacColors.secondaryLabel : "#cccccc"   // Windows Console secondary text
         }
         MouseArea {
             id: cbMouse
@@ -91,6 +61,9 @@ Rectangle {
             cursorShape: Qt.PointingHandCursor
             onClicked: cb.clicked()
         }
+        ToolTip.visible: cbMouse.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: cb.tip
     }
 
     component Divider: Rectangle {
@@ -102,24 +75,6 @@ Rectangle {
     RowLayout {
         anchors.fill: parent
         spacing: 0
-
-        // ── Link (only while both inputs of the pair are live) ──
-        CardButton {
-            visible: pairLive
-            Layout.alignment: Qt.AlignVCenter
-            Layout.leftMargin: 14
-            Layout.rightMargin: 14
-            icon: "link"
-            fontSize: 12
-            text: linkLabel()
-            active: linked
-            onClicked: {
-                if (linked) bridge.setInputLinked(channelId, false, -1)
-                else if (bridge.inputPairMatches(channelId)) bridge.setInputLinked(channelId, true, -1)
-                else linkDialog.open()
-            }
-        }
-        Divider { visible: pairLive }
 
         // ── Preamp ──
         RowLayout {
@@ -145,13 +100,18 @@ Rectangle {
                 // press that didn't move commits nothing, so a value set
                 // outside the slider's range elsewhere stays as it is
                 property bool dragged: false
+                // Alt, held as the slider is grabbed: this input alone, not
+                // those linked with it
+                property bool alone: false
                 onMoved: { dragged = true; preampDB = value; preampLive.push(value) }
-                onPressedChanged: if (!pressed) {
+                onPressedChanged: if (pressed) {
+                    alone = channelLinks.soloHeld()
+                } else {
                     preampLive.cancel()
-                    if (dragged) bridge.setInputPreamp(inputIndex, value)
+                    if (dragged) bridge.setInputPreamp(inputIndex, value, false, alone)
                     dragged = false
                 }
-                Throttle { id: preampLive; onFire: bridge.setInputPreamp(inputIndex, value, true) }
+                Throttle { id: preampLive; onFire: bridge.setInputPreamp(inputIndex, value, true, preampSlider.alone) }
                 // Right-click resets to 0 dB
                 MouseArea {
                     anchors.fill: parent
@@ -173,45 +133,15 @@ Rectangle {
 
         Divider {}
 
-        // ── Clear PEQ (both inputs while linked) ──
+        // ── Clear PEQ ──
         CardButton {
             Layout.alignment: Qt.AlignVCenter
             Layout.leftMargin: 14
             Layout.rightMargin: 14
-            fontSize: 14
-            text: linked ? "Clear " + pairLabel() + " PEQ" : "Clear PEQ"
+            text: "Clear PEQ"
+            tip: linked ? "Reset the PEQ bands of this input and of the channels linked with it"
+                        : "Reset all PEQ bands on this input"
             onClicked: bridge.clearPeq(channelId)
-        }
-    }
-
-    // One line describing an input's settings, for the link prompt
-    function settingsSummary(appId) {
-        var n = 0
-        for (var b = 0; b < 10; b++) if (bridge.filterType(appId, b) !== 0) n++
-        var p = bridge.inputPreampDB(inputOfApp(appId))
-        return {
-            text: bridge.channelName(appId) + ":  " + n + (n === 1 ? " filter" : " filters")
-                  + "  \u00b7  preamp " + (p > 0 ? "+" : "") + p.toFixed(1) + " dB",
-            color: bridge.channelColor(appId)
-        }
-    }
-
-    // Linking inputs whose filters or preamp differ: choose which to keep.
-    // The input whose page this is is the default.
-    AppDialog {
-        id: linkDialog
-        icon: "link"
-        title: "Link " + bridge.channelName(card.firstId) + " and " + bridge.channelName(card.secondId) + "?"
-        message: "Their filters or preamp differ. Which settings should both use?"
-        onAboutToShow: details = [card.settingsSummary(card.firstId), card.settingsSummary(card.secondId)]
-        buttons: [
-            { key: "cancel", text: "Cancel" },
-            { key: "other", text: "Keep " + bridge.channelName(card.partnerId) },
-            { key: "this", text: "Keep " + bridge.channelName(card.channelId), role: "primary" }
-        ]
-        onChosen: {
-            if (key === "this") bridge.setInputLinked(card.channelId, true, card.channelId)
-            else if (key === "other") bridge.setInputLinked(card.channelId, true, card.partnerId)
         }
     }
 }

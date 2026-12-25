@@ -9,7 +9,8 @@
 //! Port of the macOS `LinkDiscovery` (TXT layout and the 400-byte rule for
 //! `d`). A name or port change re-registers; a TXT change (device count,
 //! serials, access mode) updates the live registration. An Avahi name
-//! collision takes Avahi's alternative name ("Studio #2").
+//! collision takes Avahi's alternative name ("Studio #2"). An Avahi daemon
+//! that restarts has forgotten the hub: it is registered again.
 
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -158,11 +159,12 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, status: Arc<Mutex<AdvertiserS
         on_change();
     };
     let mut backend: Option<Backend> = None;
+    let mut last: Option<Advertisement> = None;
     loop {
-        // Avahi's collision signal, while registered with it.
-        let collision = async {
+        // Avahi's own news, while registered with it.
+        let news = async {
             match &mut backend {
-                Some(Backend::Avahi(a)) => a.next_collision().await,
+                Some(Backend::Avahi(a)) => a.next_event().await,
                 _ => std::future::pending().await,
             }
         };
@@ -171,14 +173,22 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, status: Arc<Mutex<AdvertiserS
                 Some(Cmd::Publish(ad)) => ad,
                 Some(Cmd::Stop) | None => break,
             },
-            _ = collision => {
-                if let Some(Backend::Avahi(a)) = &mut backend {
-                    match a.rename_after_collision().await {
-                        Ok(name) => set(&|s| s.registered_name = Some(name.clone())),
-                        Err(e) => set(&|s| s.error = Some(format!("Avahi: {e}"))),
+            event = news => {
+                let Some(Backend::Avahi(a)) = &mut backend else { continue };
+                match (event, last.clone()) {
+                    (AvahiEvent::Restarted, Some(ad)) => {
+                        a.forget_registration().await;
+                        ad
+                    }
+                    (AvahiEvent::Restarted, None) => continue,
+                    (AvahiEvent::Collision, _) => {
+                        match a.rename_after_collision().await {
+                            Ok(name) => set(&|s| s.registered_name = Some(name.clone())),
+                            Err(e) => set(&|s| s.error = Some(format!("Avahi: {e}"))),
+                        }
+                        continue;
                     }
                 }
-                continue;
             }
         };
         // Coalesce a burst of changes into the latest.
@@ -192,6 +202,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, status: Arc<Mutex<AdvertiserS
             }
         }
         let ad = latest;
+        last = Some(ad.clone());
         if backend.is_none() {
             backend = match Avahi::connect().await {
                 Ok(a) => {
@@ -260,8 +271,18 @@ const UNSPEC: i32 = -1;
 const SERVER_RUNNING: i32 = 2;
 const GROUP_COLLISION: i32 = 3;
 
+enum AvahiEvent {
+    Collision,
+    /// The daemon came back, or runs again after a host name change: what it
+    /// held for us is gone.
+    Restarted,
+}
+
 struct Avahi {
     conn: zbus::Connection,
+    /// The daemon's name on the bus changing hands, and its server's state.
+    owner: Option<zbus::MessageStream>,
+    server: Option<zbus::MessageStream>,
     host: String,
     group: Option<zbus::zvariant::OwnedObjectPath>,
     signals: Option<zbus::MessageStream>,
@@ -279,12 +300,32 @@ impl Avahi {
             .await
             .map_err(|_| "no answer from the system bus".to_string())?
             .map_err(zerr)?;
+        Avahi::on(conn).await
+    }
+
+    async fn on(conn: zbus::Connection) -> Result<Avahi, String> {
+        let owner = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .and_then(|b| b.interface("org.freedesktop.DBus"))
+            .and_then(|b| b.member("NameOwnerChanged"))
+            .and_then(|b| b.add_arg(AVAHI))
+            .map_err(zerr)?
+            .build();
+        let owner = zbus::MessageStream::for_match_rule(owner, &conn, Some(16)).await.ok();
+        let server = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface(AVAHI_SERVER)
+            .and_then(|b| b.member("StateChanged"))
+            .map_err(zerr)?
+            .build();
+        let server = zbus::MessageStream::for_match_rule(server, &conn, Some(16)).await.ok();
         let state: i32 = Self::server_call(&conn, "GetState", &()).await?;
         if state != SERVER_RUNNING {
             return Err(format!("the Avahi daemon is not running (state {state})"));
         }
         let host: String = Self::server_call(&conn, "GetHostNameFqdn", &()).await?;
-        Ok(Avahi { conn, host, group: None, signals: None, current: None, registered_name: String::new() })
+        Ok(Avahi { conn, owner, server, host, group: None, signals: None, current: None, registered_name: String::new() })
     }
 
     async fn server_call<B, R>(conn: &zbus::Connection, method: &str, body: &B) -> Result<R, String>
@@ -377,20 +418,48 @@ impl Avahi {
         Ok(self.registered_name.clone())
     }
 
-    /// Waits for the entry group to report a name collision.
-    async fn next_collision(&mut self) {
+    /// The registration is gone, or about to be: the next publish makes one.
+    async fn forget_registration(&mut self) {
+        let _ = self.group_call("Free", &()).await;
+        self.group = None;
+        self.signals = None;
+        self.current = None;
+    }
+
+    /// Waits for the entry group to report a name collision, or for the
+    /// daemon to have started over.
+    async fn next_event(&mut self) -> AvahiEvent {
+        async fn next(stream: &mut Option<zbus::MessageStream>) -> Option<zbus::Message> {
+            match stream {
+                Some(s) => match s.next().await {
+                    Some(Ok(m)) => Some(m),
+                    _ => {
+                        *stream = None;
+                        None
+                    }
+                },
+                None => std::future::pending().await,
+            }
+        }
         loop {
-            let Some(stream) = &mut self.signals else { return std::future::pending().await };
-            match stream.next().await {
-                Some(Ok(msg)) => {
-                    if let Ok((state, _err)) = msg.body().deserialize::<(i32, String)>() {
-                        if state == GROUP_COLLISION {
-                            return;
-                        }
+            tokio::select! {
+                m = next(&mut self.signals) => {
+                    let state = m.and_then(|m| m.body().deserialize::<(i32, String)>().ok());
+                    if state.is_some_and(|(s, _)| s == GROUP_COLLISION) {
+                        return AvahiEvent::Collision;
                     }
                 }
-                _ => {
-                    self.signals = None;
+                m = next(&mut self.owner) => {
+                    let names = m.and_then(|m| m.body().deserialize::<(String, String, String)>().ok());
+                    if names.is_some_and(|(_, _, new)| !new.is_empty()) {
+                        return AvahiEvent::Restarted;
+                    }
+                }
+                m = next(&mut self.server) => {
+                    let state = m.and_then(|m| m.body().deserialize::<(i32, String)>().ok());
+                    if state.is_some_and(|(s, _)| s == SERVER_RUNNING) {
+                        return AvahiEvent::Restarted;
+                    }
                 }
             }
         }
@@ -528,5 +597,86 @@ mod tests {
     fn the_service_type_and_port_are_the_specs() {
         assert_eq!(SERVICE_TYPE, "_dspi._tcp");
         assert_eq!(super::super::server::DEFAULT_PORT, 11915); // 0x2E8B
+    }
+
+    /// A stand-in for the Avahi daemon on a private bus.
+    mod daemon {
+        use std::sync::{Arc, Mutex};
+        use zbus::zvariant::OwnedObjectPath;
+
+        #[derive(Default)]
+        pub struct Seen {
+            pub groups: u32,
+            pub services: Vec<(String, u16)>,
+        }
+        pub struct Server(pub Arc<Mutex<Seen>>);
+        struct Group(Arc<Mutex<Seen>>);
+
+        #[zbus::interface(name = "org.freedesktop.Avahi.Server")]
+        impl Server {
+            fn get_state(&self) -> i32 {
+                2
+            }
+            fn get_host_name_fqdn(&self) -> String {
+                "studio.local".into()
+            }
+            async fn entry_group_new(&self, #[zbus(object_server)] server: &zbus::ObjectServer) -> OwnedObjectPath {
+                let n = {
+                    let mut s = self.0.lock().unwrap();
+                    s.groups += 1;
+                    s.groups
+                };
+                let path = OwnedObjectPath::try_from(format!("/Client1/EntryGroup{n}")).unwrap();
+                server.at(path.clone(), Group(Arc::clone(&self.0))).await.unwrap();
+                path
+            }
+        }
+
+        #[zbus::interface(name = "org.freedesktop.Avahi.EntryGroup")]
+        impl Group {
+            #[allow(clippy::too_many_arguments)]
+            fn add_service(&self, _i: i32, _p: i32, _f: u32, name: String, _t: String, _d: String, _h: String, port: u16, _txt: Vec<Vec<u8>>) {
+                self.0.lock().unwrap().services.push((name, port));
+            }
+            fn commit(&self) {}
+            fn free(&self) {}
+        }
+
+        pub async fn start(address: &str) -> (zbus::Connection, Arc<Mutex<Seen>>) {
+            let seen: Arc<Mutex<Seen>> = Arc::default();
+            let conn = zbus::connection::Builder::address(address)
+                .unwrap()
+                .serve_at("/", Server(Arc::clone(&seen)))
+                .unwrap()
+                .name("org.freedesktop.Avahi")
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            (conn, seen)
+        }
+    }
+
+    /// Restarting the daemon used to leave the hub unlisted, and every later
+    /// update failing, until sharing was turned off and on.
+    #[test]
+    fn a_restarted_avahi_gets_the_hub_again() {
+        let Some(bus) = crate::ble::mock_bluez::bus_or_skip("a_restarted_avahi_gets_the_hub_again", "") else { return };
+        let address = bus.address.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let (first, seen) = daemon::start(&address).await;
+            let conn = zbus::connection::Builder::address(address.as_str()).unwrap().build().await.unwrap();
+            let mut a = Avahi::on(conn).await.unwrap();
+            a.publish(&ad(vec![])).await.unwrap();
+            assert_eq!(seen.lock().unwrap().services, [("Studio".to_string(), 11915)]);
+            first.close().await.unwrap();
+            let (_second, seen) = daemon::start(&address).await;
+            let event = tokio::time::timeout(Duration::from_secs(5), a.next_event()).await.expect("the restart is noticed");
+            assert!(matches!(event, AvahiEvent::Restarted));
+            a.forget_registration().await;
+            a.publish(&ad(vec!["AAAA".into()])).await.unwrap();
+            assert_eq!(seen.lock().unwrap().services, [("Studio".to_string(), 11915)]);
+        });
     }
 }

@@ -1,4 +1,4 @@
-//! C ABI for Wi-Fi devices and the RADIO page: the Wi-Fi routes, picking
+//! C ABI for Wi-Fi (and Bluetooth) devices and the RADIO page: their routes, picking
 //! one, Take Control, the link status (liveness, access problem, notices,
 //! wired-only gating), and Settings > Wireless over local USB (join, scan,
 //! adoption, control switches, resets, Bluetooth). Lists and results come
@@ -12,7 +12,7 @@
 //! through one callback with a bit mask of `DSPI_WIFI_EVENT_*`, on a core
 //! thread: forward it to the UI thread and re-read only what the bits name.
 //! After `DSPI_WIFI_EVENT_SELECTION` reload the device state as after
-//! `dspi_select_device` (a failover or "Back on USB" keeps it and delivers a
+//! `dspi_select_device` (a move between links or "Back on USB" keeps it and delivers a
 //! BULK_INVALIDATED, so `dspi_process_notifications` re-reads it).
 //!
 //! The `dspi_radio_*` operations work on the USB board the core has open;
@@ -26,14 +26,21 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::adoption::{bt_refusal_text, Radio, Timing};
+use super::adoption::{Radio, Timing};
 use super::controller::{self, CompositeRoutes, Controller, ControllerTuning, SlotHost, RESYNC_PACKET};
 use super::discovery::{DiscoveryTuning, DnsSdSource, MdnsSd};
+use super::inputs::Inputs;
 use super::radio::{self, bluetooth, Area, Failure, JoinStage, RadioNotification, Security};
+use super::sources::refusal_message;
 use super::store::{default_tokens, CachedTokens, RecordStore, TokenBackend};
+use super::sleep::SleepWatch;
 use super::transport::WifiTransport;
+use crate::ble::bluez::Bus;
+use crate::ble::coordinator::{BleCoordinator, BleEvent, Wiring};
+use crate::ble::records::BleRecords;
 use crate::link::client_ffi;
 use crate::transport::{Device, NotificationSink, Transport};
+use crate::types::{WIRELESS_ENABLED, WIRELESS_SOURCE_BLUETOOTH};
 use crate::{c_str, copy_out, with_core, FfiCore};
 
 /// The Wi-Fi device list changed: re-read `dspi_wifi_devices_json` (and the
@@ -97,15 +104,23 @@ impl Host {
 }
 
 impl SlotHost for Host {
-    fn attach(&self, t: Arc<WifiTransport>, serial: &str, failover: bool) {
+    fn attach(&self, t: Arc<WifiTransport>, serial: &str, continues: bool) {
         let ptr = self.ptr();
         client_ffi::release_attached(ptr);
+        if let Some(svc) = client_ffi::client(ptr) {
+            svc.composite().local_took_over();
+        }
         with_core(ptr, |c| {
             let hub = c.device_manager.notify_hub();
             t.set_sink(Some(Arc::clone(&hub) as Arc<dyn NotificationSink>));
+            let analysing = c.device_manager.rta_running();
             c.device_manager.attach_remote(Arc::clone(&t) as Arc<dyn Transport>, serial);
-            if failover {
+            if continues {
                 hub.push(RESYNC_PACKET.to_vec(), 0);
+                // The UI does not load the device again: the analyser goes on.
+                if analysing {
+                    c.device_manager.start_rta();
+                }
             } else {
                 client_ffi::reset_state(c);
             }
@@ -117,23 +132,57 @@ impl SlotHost for Host {
     fn detach(&self, back_on_usb: Option<&str>) {
         let ptr = self.ptr();
         let ours = self.slot.lock().unwrap().take();
-        with_core(ptr, |c| {
+        // Kept open for sharing, or opened again: the UI goes on with its
+        // state and is told to read the parameters again.
+        fn go_on(c: &mut crate::DspiCore, analysing: bool) {
+            c.device_manager.notify_hub().push(RESYNC_PACKET.to_vec(), 0);
+            if analysing {
+                c.device_manager.start_rta();
+            }
+        }
+        let (open, analysing) = with_core(ptr, |c| {
             let dm = &mut c.device_manager;
             let in_slot = matches!((dm.transport(), &ours), (Some(a), Some(b)) if same(&a, b));
-            let was = in_slot && dm.detach_remote();
-            match back_on_usb {
-                Some(serial) if dm.select_device(serial).is_ok() => dm.notify_hub().push(RESYNC_PACKET.to_vec(), 0),
-                _ if was => client_ffi::reset_state(c),
-                _ => {}
+            let analysing = dm.rta_running();
+            if let Some(serial) = back_on_usb {
+                if dm.resume_usb(serial) {
+                    go_on(c, analysing);
+                    return (None, analysing);
+                }
+                let protocol = dm.protocol();
+                let open = dm.begin_open(serial, true);
+                if in_slot {
+                    dm.hold(protocol);
+                }
+                return (Some(open), analysing);
             }
+            if in_slot && dm.detach_remote() {
+                client_ffi::reset_state(c);
+            }
+            (None, analysing)
         });
         crate::link::ffi::dspi_link_usb_changed(ptr);
+        if let Some(open) = open {
+            // Not on this thread, which may be the UI's: a board just plugged
+            // in is still booting
+            crate::connect::open_on_thread(ptr, open, move |c, ok| {
+                if ok {
+                    go_on(c, analysing);
+                } else {
+                    client_ffi::reset_state(c);
+                }
+            });
+        }
     }
 
     fn sink(&self) -> Option<Arc<dyn NotificationSink>> {
         // Connected first, put in the slot after: nothing reaches the core
         // until then.
         None
+    }
+
+    fn may_auto_connect(&self) -> bool {
+        client_ffi::client(self.ptr()).is_none_or(|s| !s.composite().is_remote_picked())
     }
 
     fn emit(&self, bits: u32) {
@@ -159,6 +208,8 @@ impl SlotHost for Host {
 struct Op {
     name: String,
     running: bool,
+    /// The network it is about, if any.
+    ssid: Option<String>,
     stage: Option<JoinStage>,
     result: Option<Value>,
     scan: Vec<Value>,
@@ -166,8 +217,8 @@ struct Op {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The Wi-Fi side for the hub: the device the core is on over Wi-Fi while
-/// this Console holds it, a failover in progress, or a device another
+/// The wireless side for the hub: the device the core is on while this
+/// Console holds it, one changing links, or a device another
 /// controller took. Takes no core lock.
 pub(crate) fn share_state(core: *mut FfiCore) -> crate::link::usb_device::WifiShare {
     let Some((c, host, _)) = find(core) else { return Default::default() };
@@ -180,6 +231,12 @@ struct Entry {
     controller: Arc<Controller>,
     host: Arc<Host>,
     op: Arc<Mutex<Op>>,
+    ble: Arc<BleRecords>,
+    inputs: Arc<Inputs>,
+    bluetooth: Option<Arc<BleCoordinator>>,
+    sleep: Option<SleepWatch>,
+    /// The USB connection whose Bluetooth control was read.
+    learned: u64,
 }
 
 static WIFI: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -190,6 +247,11 @@ fn find(core: *const FfiCore) -> Option<(Arc<Controller>, Arc<Host>, Arc<Mutex<O
         .iter()
         .find(|e| e.core == core as usize)
         .map(|e| (Arc::clone(&e.controller), Arc::clone(&e.host), Arc::clone(&e.op)))
+}
+
+/// The boards with Bluetooth control, and the Inputs page's radio settings.
+fn parts(core: *const FfiCore) -> Option<(Arc<BleRecords>, Arc<Inputs>)> {
+    WIFI.lock().unwrap().iter().find(|e| e.core == core as usize).map(|e| (Arc::clone(&e.ble), Arc::clone(&e.inputs)))
 }
 
 fn write_json(v: Option<Value>, out_buf: *mut c_char, buf_len: u32) -> u32 {
@@ -211,16 +273,102 @@ pub extern "C" fn dspi_wifi_init(core: *mut FfiCore, data_dir: *const c_char, ca
     let Some(dir) = c_str(data_dir).filter(|d| !d.is_empty()).map(PathBuf::from).or_else(crate::link::service::default_data_dir) else {
         return false;
     };
-    let tokens: Arc<dyn TokenBackend> = Arc::new(CachedTokens::new(default_tokens(&dir)));
+    let cached = CachedTokens::new(default_tokens(&dir));
+    let tokens: Arc<dyn TokenBackend> = Arc::clone(&cached) as Arc<dyn TokenBackend>;
     // Called on the UI thread: a command it sends over Wi-Fi then never
     // waits more than a second (as dspi_link_remote_init).
     let tuning = ControllerTuning { ui_thread: Some(std::thread::current().id()), ..ControllerTuning::default() };
-    init_with(core, RecordStore::in_dir(&dir), tokens, tuning, callback, user_data)
+    // Nor for the keyring, which may have to be started first.
+    let key = core as usize;
+    cached.spare(std::thread::current().id(), Arc::new(move || records_changed(key as *mut FfiCore)));
+    let up = init_with(core, RecordStore::in_dir(&dir), Arc::new(BleRecords::in_dir(&dir)), tokens, tuning, callback, user_data);
+    if up {
+        // A USB board that is open already comes before any other.
+        usb_changed(core);
+        start_bluetooth(core);
+        watch_sleep(core);
+    }
+    up
+}
+
+/// Bluetooth LE control. The computer's Bluetooth is not used, nor asked
+/// for, until a device with that control on is known.
+fn start_bluetooth(core: *mut FfiCore) {
+    let (Some((c, _, _)), Some((records, _))) = (find(core), parts(core)) else { return };
+    let tokens = Arc::clone(c.tokens());
+    let weak = Arc::downgrade(&c);
+    let events = Arc::new(move |ev: BleEvent| {
+        let Some(c) = weak.upgrade() else { return };
+        match ev {
+            BleEvent::Radio(_) | BleEvent::Reachable => c.ble_changed(),
+            BleEvent::Sighted(serial) => c.ble_sighted(&serial),
+        }
+    });
+    let b = Arc::new(BleCoordinator::new(Wiring::system(records, Arc::new(move |s| tokens.get(s).ok().flatten()), c.identity().clone(), events)));
+    c.set_ble(Some(Arc::clone(&b) as Arc<dyn controller::BleLinks>));
+    b.start();
+    if let Some(e) = WIFI.lock().unwrap().iter_mut().find(|e| e.core == core as usize) {
+        e.bluetooth = Some(b);
+    }
+}
+
+fn watch_sleep(core: *mut FfiCore) {
+    let Some((c, _, _)) = find(core) else { return };
+    let weak = Arc::downgrade(&c);
+    let w = SleepWatch::start(Bus::System, Arc::new(move |asleep| {
+        if let Some(c) = weak.upgrade() {
+            c.system_sleep(asleep);
+        }
+    }));
+    if let Some(e) = WIFI.lock().unwrap().iter_mut().find(|e| e.core == core as usize) {
+        e.sleep = Some(w);
+    }
+}
+
+fn bluetooth_of(core: *const FfiCore) -> Option<Arc<BleCoordinator>> {
+    WIFI.lock().unwrap().iter().find(|e| e.core == core as usize).and_then(|e| e.bluetooth.clone())
+}
+
+/// Tokens, adoptions or the boards' Bluetooth control changed.
+fn records_changed(core: *mut FfiCore) {
+    if let Some(b) = bluetooth_of(core) {
+        b.records_changed();
+    }
+    if let Some((c, _, _)) = find(core) {
+        c.records_changed();
+    }
+}
+
+/// Whether the board that just came up on USB has Bluetooth control on: the
+/// one thing that makes this Console use Bluetooth (macOS `learnOverUSB`).
+fn learn_over_usb(core: *mut FfiCore) {
+    let Some(dev) = usb_device(core) else { return };
+    {
+        let mut all = WIFI.lock().unwrap();
+        let Some(e) = all.iter_mut().find(|e| e.core == core as usize) else { return };
+        if e.bluetooth.is_none() || e.learned == dev.generation() {
+            return;
+        }
+        e.learned = dev.generation();
+    }
+    let (Some((c, _, _)), Some((ble, _))) = (find(core), parts(core)) else { return };
+    let key = core as usize;
+    let _ = std::thread::Builder::new().name("ble learn".into()).spawn(move || {
+        // After the reads of the whole state.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), ble: &ble, timing: Timing::default() };
+        if r.learn_ble() {
+            if let Some(b) = bluetooth_of(key as *const FfiCore) {
+                b.records_changed();
+            }
+        }
+    });
 }
 
 pub(crate) fn init_with(
     core: *mut FfiCore,
     records: RecordStore,
+    ble: Arc<BleRecords>,
     tokens: Arc<dyn TokenBackend>,
     tuning: ControllerTuning,
     callback: Option<extern "C" fn(events: u32, user_data: *mut c_void)>,
@@ -231,7 +379,7 @@ pub(crate) fn init_with(
     if let Some(svc) = client_ffi::client(core) {
         svc.composite().set_wifi_routes(Some(Arc::new(CompositeRoutes(Arc::downgrade(&controller)))));
     }
-    WIFI.lock().unwrap().push(Entry { core: core as usize, controller, host, op: Arc::default() });
+    WIFI.lock().unwrap().push(Entry { core: core as usize, controller, host, op: Arc::default(), ble, inputs: Arc::default(), bluetooth: None, sleep: None, learned: 0 });
     usb_changed(core);
     true
 }
@@ -249,6 +397,11 @@ pub extern "C" fn dspi_wifi_shutdown(core: *mut FfiCore) {
     }
     *e.host.callback.lock().unwrap() = None;
     let ours = e.host.slot.lock().unwrap().take();
+    drop(e.sleep);
+    // No more scanning or asking who is there; an open link holds on to the
+    // computer's Bluetooth until its BYE is out.
+    e.controller.set_ble(None);
+    drop(e.bluetooth);
     e.controller.shutdown();
     // A Wireless operation still running holds only its USB transport; wait
     // a moment for it, then let it finish on its own (its events go nowhere).
@@ -314,15 +467,18 @@ pub extern "C" fn dspi_wifi_discovered_json(core: *mut FfiCore, out_buf: *mut c_
 #[no_mangle]
 pub extern "C" fn dspi_wifi_select(core: *mut FfiCore, serial: *const c_char) -> bool {
     let (Some((c, _, _)), Some(serial)) = (find(core), c_str(serial)) else { return false };
+    pick(core, &c, serial, false)
+}
+
+/// Through the device list when there is one: it lets go of a board in use
+/// behind a hub first.
+fn pick(core: *mut FfiCore, c: &Arc<Controller>, serial: &str, take: bool) -> bool {
     if let Some(svc) = client_ffi::client(core) {
         let s = Arc::clone(&svc);
         let owned = serial.to_string();
-        // Through the device list, so it knows the slot moved; directly when
-        // the list has not caught up with the route yet.
-        return svc.queue().sync(move || s.composite().select(&owned, Some(crate::link::client::composite::WIFI_ROUTE))).unwrap_or(false)
-            || c.select(serial);
+        return svc.queue().sync(move || s.composite().pick_wireless(&owned, take)).unwrap_or(false);
     }
-    c.select(serial)
+    if take { c.take_control(serial) } else { c.select(serial) }
 }
 
 /// Take Control of `serial` from whoever holds it. Call only from a
@@ -330,7 +486,7 @@ pub extern "C" fn dspi_wifi_select(core: *mut FfiCore, serial: *const c_char) ->
 #[no_mangle]
 pub extern "C" fn dspi_wifi_take_control(core: *mut FfiCore, serial: *const c_char) -> bool {
     let (Some((c, _, _)), Some(serial)) = (find(core), c_str(serial)) else { return false };
-    c.take_control(serial)
+    pick(core, &c, serial, true)
 }
 
 /// Leave the Wi-Fi device (BYE) and empty the core's slot.
@@ -341,8 +497,47 @@ pub extern "C" fn dspi_wifi_disconnect(core: *mut FfiCore) {
     }
 }
 
-/// The link status: `{link: usb|wifi, serial, liveness, holding,
-/// connecting, failing_over, via_failover, wifi_host, access_problem,
+/// The board `serial` is about to restart, by anyone's command: it is waited
+/// for, listed and selected, and nothing else is picked automatically
+/// meanwhile (`awaited` in the status).
+pub(crate) fn expect_return(core: *mut FfiCore, serial: &str) {
+    if let Some((c, _, _)) = find(core) {
+        c.expect_return(serial);
+    }
+}
+
+/// A firmware install started or ended: the board it works on is waited for
+/// whenever it leaves, for as long as the install runs.
+#[no_mangle]
+pub extern "C" fn dspi_wifi_set_installing(core: *mut FfiCore, on: bool) {
+    if let Some((c, _, _)) = find(core) {
+        c.set_installing(on);
+    }
+}
+
+/// Show the keyring's own unlock prompt, because a person asked for it: the
+/// tokens in it are read then (`token_store_locked` in the status). Returns
+/// at once.
+#[no_mangle]
+pub extern "C" fn dspi_wifi_unlock_tokens(core: *mut FfiCore) {
+    let Some((c, host, _)) = find(core) else { return };
+    let key = core as usize;
+    let _ = std::thread::Builder::new().name("wifi unlock".into()).spawn(move || {
+        super::secret::allow_prompts(true);
+        for r in c.records().all().unwrap_or_default() {
+            // Dismissed: once is enough.
+            if c.tokens().get(&r.serial) == Err(super::store::StoreError::Locked) {
+                break;
+            }
+        }
+        records_changed(key as *mut FfiCore);
+        host.emit(DSPI_WIFI_EVENT_STATUS);
+    });
+}
+
+/// The link status: `{link: usb|wifi|ble, serial, liveness, holding,
+/// connecting, auto, moving, awaited, wifi_host, bluetooth: the computer's
+/// (unknown|none|denied|off|on), liveness_message, access_problem,
 /// access_message, conflict: {holder, take_control_help}, notice, error,
 /// available, telemetry_live, firmware_install_available,
 /// firmware_install_help, wired_only_help, wireless_help,
@@ -391,72 +586,113 @@ fn usb_device(core: *mut FfiCore) -> Option<Device> {
     })
 }
 
-/// The board the core is on over USB or over Wi-Fi (never one reached
-/// through a hub), for reads: the Wireless page and the Bluetooth section
-/// show over Wi-Fi too, read-only (macOS).
+/// The board the core is on, however it is reached, for reads: the Wireless
+/// page and the radio inputs show off USB too, read-only (macOS).
 fn readable_device(core: *mut FfiCore) -> Option<Device> {
-    usb_device(core).or_else(|| {
-        let (_, host, _) = find(core)?;
-        let ours = host.slot.lock().unwrap().clone()?;
-        with_core(core, |c| {
-            let dm = &c.device_manager;
-            if dm.transport().is_some_and(|a| same(&a, &ours)) {
-                dm.device()
-            } else {
-                None
-            }
-        })
-    })
+    with_core(core, |c| c.device_manager.device())
 }
 
-/// Whether the board the core is on (over USB or Wi-Fi) has a radio
-/// (RADIO.PRESENCE); UNKNOWN for none or one reached through a hub.
+/// Whether the board the core is on has a radio (RADIO.PRESENCE); UNKNOWN
+/// for none.
 #[no_mangle]
 pub extern "C" fn dspi_radio_presence(core: *mut FfiCore) -> i32 {
     match readable_device(core) {
         Some(d) if d.implements(&crate::registry::vc::RADIO::PRESENCE) == Some(false) => DSPI_RADIO_ABSENT,
-        Some(d) => {
-            if radio::radio_present(&d) {
-                DSPI_RADIO_PRESENT
-            } else {
-                DSPI_RADIO_ABSENT
-            }
-        }
+        Some(d) => match radio::radio_presence(&d) {
+            Ok(true) => DSPI_RADIO_PRESENT,
+            Ok(false) => DSPI_RADIO_ABSENT,
+            Err(_) => DSPI_RADIO_UNKNOWN,
+        },
         None => DSPI_RADIO_UNKNOWN,
     }
 }
 
 fn with_radio<R>(core: *mut FfiCore, f: impl FnOnce(&Radio) -> R) -> Option<R> {
     let (c, _, _) = find(core)?;
+    let (ble, _) = parts(core)?;
     let dev = readable_device(core)?;
-    let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), timing: Timing::default() };
+    let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), ble: &ble, timing: Timing::default() };
     Some(f(&r))
 }
 
-/// The Wireless page's state (read over USB or Wi-Fi): `{ok: true, snapshot: {...}}` or
+/// The Wireless page's state: `{ok: true, snapshot: {...}}` or
 /// `{ok: false, error: {...}}`. A few GETs; call off the GUI thread if it
 /// must never wait.
 #[no_mangle]
 pub extern "C" fn dspi_radio_snapshot_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
     let v = with_radio(core, |r| match r.snapshot() {
-        Ok(s) => json!({"ok": true, "snapshot": s.to_json()}),
-        Err(e) => json!({"ok": false, "error": e.to_json(Area::Network, None)}),
+        Ok(s) => {
+            let news = r.note_ble(&s);
+            (json!({"ok": true, "snapshot": s.to_json()}), news)
+        }
+        Err(e) => (json!({"ok": false, "error": e.to_json(Area::Network, None)}), false),
     });
+    if v.as_ref().is_some_and(|v| v.1) {
+        records_changed(core);
+    }
+    let v = v.map(|v| v.0);
     write_json(v, out_buf, buf_len)
 }
 
-/// Bluetooth (read over USB or Wi-Fi): `{ok, config: {sink, discoverable, connectable,
-/// auto_switch, raw}, live: {...}}`.
+/// Read the radio's inputs from the device (GETs only; call off the GUI
+/// thread). `dspi_radio_inputs_json` then has them.
 #[no_mangle]
-pub extern "C" fn dspi_radio_bt_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
-    let v = with_radio(core, |r| match (r.bt_config(), r.bt_live()) {
-        (Ok(c), live) => json!({"ok": true, "config": c.to_json(), "live": live.ok().map(|l| l.to_json())}),
-        (Err(e), _) => json!({"ok": false, "error": e.to_json(Area::Network, None)}),
-    });
-    write_json(v, out_buf, buf_len)
+pub extern "C" fn dspi_radio_inputs_refresh(core: *mut FfiCore) -> bool {
+    let Some((_, inputs)) = parts(core) else { return false };
+    with_radio(core, |r| inputs.refresh(r)).is_some()
 }
 
-/// The running or last Wireless operation: `{op, running, stage, result:
+/// The Inputs page's radio settings as last read, with this app's writes
+/// over them; no device access. `source` is the selected input. `{ok,
+/// needs_update, config: {sink, discoverable, connectable, auto_switch,
+/// raw}, auto_switch_supported, scan_modes_supported, queued, live, wifi:
+/// {shown, saving, rows, auto_switch, auto_switch_note}}`; empty before the
+/// first read.
+#[no_mangle]
+pub extern "C" fn dspi_radio_inputs_json(core: *mut FfiCore, source: u8, out_buf: *mut c_char, buf_len: u32) -> u32 {
+    write_json(parts(core).map(|(_, i)| i.json(Some(source))), out_buf, buf_len)
+}
+
+/// Queue writes with `plan`, on a thread of their own when none runs yet.
+fn write_inputs(core: *mut FfiCore, plan: impl FnOnce(&Inputs, u64) -> bool) -> bool {
+    let (Some((c, host, _)), Some((ble, inputs)), Some(dev)) = (find(core), parts(core), usb_device(core)) else { return false };
+    if !plan(&inputs, dev.generation()) {
+        return true;
+    }
+    let i = Arc::clone(&inputs);
+    let spawned = std::thread::Builder::new().name("wifi inputs".into()).spawn(move || {
+        let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), ble: &ble, timing: Timing::default() };
+        i.run(&r, &|| host.emit(DSPI_WIFI_EVENT_RADIO));
+    });
+    if spawned.is_err() {
+        inputs.abandon();
+    }
+    spawned.is_ok()
+}
+
+/// Turn a Wi-Fi input (a row of RADIO.WL_SOURCES) on or off. It shows in
+/// `dspi_radio_inputs_json` at once; `DSPI_WIFI_EVENT_RADIO` follows it to
+/// flash, and a refusal is worded under its row. USB only.
+#[no_mangle]
+pub extern "C" fn dspi_radio_set_wifi_input(core: *mut FfiCore, source: u8, row: u8, on: bool) -> bool {
+    write_inputs(core, |i, g| i.enable(g, Some(source), row, on))
+}
+
+/// The one auto switch of every Wi-Fi input.
+#[no_mangle]
+pub extern "C" fn dspi_radio_set_wifi_auto_switch(core: *mut FfiCore, on: bool) -> bool {
+    write_inputs(core, |i, g| i.set_auto_switch(g, on))
+}
+
+/// The stream name VBAN's auto switch takes (printable ASCII, 16 at most;
+/// empty for none).
+#[no_mangle]
+pub extern "C" fn dspi_radio_set_vban_name(core: *mut FfiCore, name: *const c_char) -> bool {
+    let name = c_str(name).unwrap_or("").to_string();
+    write_inputs(core, |i, g| i.set_name(g, &name))
+}
+
+/// The running or last Wireless operation: `{op, running, ssid, stage, result:
 /// {ok, snapshot | error | bluetooth}, networks: [...]}`.
 #[no_mangle]
 pub extern "C" fn dspi_radio_op_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
@@ -465,6 +701,7 @@ pub extern "C" fn dspi_radio_op_json(core: *mut FfiCore, out_buf: *mut c_char, b
         json!({
             "op": o.name,
             "running": o.running,
+            "ssid": o.ssid,
             "stage": o.stage.map(|s| s.as_str()),
             "result": o.result,
             "networks": o.scan,
@@ -480,15 +717,17 @@ type Work = Box<dyn FnOnce(&Radio, &dyn Fn(JoinStage)) -> Result<Value, Failure>
 fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, work: Work) -> bool {
     let Some((c, host, op)) = find(core) else { return false };
     let Some(dev) = usb_device(core) else { return false };
+    let Some((ble, _)) = parts(core) else { return false };
     {
         let mut o = op.lock().unwrap();
         if o.running {
             return false;
         }
-        *o = Op { name: name.into(), running: true, ..Op::default() };
+        *o = Op { name: name.into(), running: true, ssid: ssid.clone(), ..Op::default() };
     }
     host.emit(DSPI_WIFI_EVENT_RADIO);
     let name = name.to_string();
+    let key = core as usize;
     let op_cell = Arc::clone(&op);
     let spawned = std::thread::Builder::new()
         .name(format!("wifi radio {name}"))
@@ -496,7 +735,7 @@ fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, wo
             // A person started this: a locked keyring may show its unlock
             // prompt (this thread can wait for them).
             super::secret::allow_prompts(true);
-            let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), timing: Timing::default() };
+            let r = Radio { dev: &dev, tokens: &**c.tokens(), records: c.records(), ble: &ble, timing: Timing::default() };
             let (op2, host2) = (Arc::clone(&op), Arc::clone(&host));
             let progress = move |s: JoinStage| {
                 op2.lock().unwrap().stage = Some(s);
@@ -504,13 +743,13 @@ fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, wo
             };
             let out = work(&r, &progress);
             let result = match out {
-                Ok(v) => {
-                    let mut v = v;
-                    v["ok"] = json!(true);
+                Ok(mut v) => {
+                    if v.get("ok").is_none() {
+                        v["ok"] = json!(true);
+                    }
                     v
                 }
-                Err(e) => json!({"ok": false, "error": e.to_json(area, ssid.as_deref()),
-                                 "bluetooth_message": bt_refusal_text(e.status)}),
+                Err(e) => json!({"ok": false, "error": e.to_json(area, ssid.as_deref())}),
             };
             log::info!("[WIFI] {name}: {}", if result["ok"] == true { "done" } else { "failed" });
             {
@@ -522,6 +761,7 @@ fn start_op(core: *mut FfiCore, name: &str, area: Area, ssid: Option<String>, wo
                 o.result = Some(result);
             }
             // Adoption and resets change the routes.
+            records_changed(key as *mut FfiCore);
             host.emit(DSPI_WIFI_EVENT_RADIO | DSPI_WIFI_EVENT_DEVICES);
         });
     match spawned {
@@ -541,22 +781,20 @@ fn snap(r: Result<radio::RadioSnapshot, Failure>) -> Result<Value, Failure> {
 }
 
 /// Join a network: `security` 0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3;
-/// `country` a two-letter code or null. Progress stages through
-/// `dspi_radio_op_json`.
+/// progress stages through `dspi_radio_op_json`.
 #[no_mangle]
-pub extern "C" fn dspi_radio_join(core: *mut FfiCore, ssid: *const c_char, passphrase: *const c_char, security: u8, country: *const c_char) -> bool {
+pub extern "C" fn dspi_radio_join(core: *mut FfiCore, ssid: *const c_char, passphrase: *const c_char, security: u8) -> bool {
     let (Some(ssid), Some(security)) = (c_str(ssid).map(str::to_string), Security::from_u8(security)) else { return false };
     // Wiped when the work is dropped: after the join, or at once when
     // start_op refuses (no USB board, an operation already running).
     let pass = Passphrase(c_str(passphrase).unwrap_or("").to_string());
-    let country = c_str(country).filter(|c| !c.is_empty()).map(str::to_string);
     let s2 = ssid.clone();
     start_op(
         core,
         "join",
         Area::Network,
         Some(ssid.clone()),
-        Box::new(move |r, progress| snap(r.join(&s2, &pass.0, security, country.as_deref(), progress))),
+        Box::new(move |r, progress| snap(r.join(&s2, &pass.0, security, progress))),
     )
 }
 
@@ -606,6 +844,24 @@ pub extern "C" fn dspi_radio_disable_control(core: *mut FfiCore) -> bool {
     start_op(core, "disable_control", Area::Control, None, Box::new(|r, _| snap(r.disable_control())))
 }
 
+/// Switch Bluetooth control on: a token is made only when open mode is off
+/// and this computer has none (`allow_replace` as for provisioning).
+#[no_mangle]
+pub extern "C" fn dspi_radio_enable_ble(core: *mut FfiCore, allow_replace: bool) -> bool {
+    start_op(core, "enable_ble", Area::Control, None, Box::new(move |r, _| snap(r.enable_ble(allow_replace))))
+}
+
+/// A new access token with the control switches as they are.
+#[no_mangle]
+pub extern "C" fn dspi_radio_new_token(core: *mut FfiCore) -> bool {
+    start_op(core, "new_token", Area::Control, None, Box::new(|r, _| snap(r.new_token())))
+}
+
+#[no_mangle]
+pub extern "C" fn dspi_radio_disable_ble(core: *mut FfiCore) -> bool {
+    start_op(core, "disable_ble", Area::Control, None, Box::new(|r, _| snap(r.disable_ble())))
+}
+
 #[no_mangle]
 pub extern "C" fn dspi_radio_set_open_mode(core: *mut FfiCore, on: bool) -> bool {
     start_op(core, "set_open_mode", Area::Control, None, Box::new(move |r, _| snap(r.set_open_mode(on))))
@@ -623,7 +879,7 @@ pub extern "C" fn dspi_radio_reset(core: *mut FfiCore, scope: u8) -> bool {
             "forget_pairings",
             Area::Reset,
             None,
-            Box::new(|r, _| r.forget_pairings().map(|l| json!({"bluetooth": l.to_json()}))),
+            Box::new(|r, _| r.forget_pairings().map(|_| json!({}))),
         ),
         _ => false,
     }
@@ -651,8 +907,8 @@ pub extern "C" fn dspi_radio_scan(core: *mut FfiCore, hidden_ssid: *const c_char
 }
 
 /// Write the Bluetooth switches (bits 0x01 sink, 0x02 discoverable, 0x04
-/// connectable, 0x08 auto switch; other bits as read). A refusal while
-/// Bluetooth is the input source carries `bluetooth_message`.
+/// connectable, 0x08 auto switch; other bits as read). A refusal the device
+/// documents carries `bluetooth_message`.
 #[no_mangle]
 pub extern "C" fn dspi_radio_set_bt_config(core: *mut FfiCore, bits: u8) -> bool {
     start_op(
@@ -660,15 +916,21 @@ pub extern "C" fn dspi_radio_set_bt_config(core: *mut FfiCore, bits: u8) -> bool
         "set_bt_config",
         Area::Network,
         None,
-        Box::new(move |r, _| r.set_bt_config(bluetooth::Config::from_raw(bits)).map(|c| json!({"bluetooth": c.to_json()}))),
+        Box::new(move |r, _| match r.set_bt_config(bluetooth::Config::from_raw(bits)) {
+            Ok(()) => Ok(json!({})),
+            Err(e) => {
+                let text = e.status.and_then(|s| refusal_message(s, WIRELESS_SOURCE_BLUETOOTH, bits & WIRELESS_ENABLED == 0));
+                Ok(json!({"ok": false, "error": e.to_json(Area::Network, None), "bluetooth_message": text}))
+            }
+        }),
     )
 }
 
 // ── Hooks ──
 
 /// After every hotplug change and USB select (from `dspi_link_usb_changed`):
-/// failover when the open board leaves USB, back to USB when it returns, and
-/// letting go of Wi-Fi when the core left it on its own.
+/// back to USB when the board the core is on wirelessly is plugged in, and
+/// letting go of the wireless link when the core left it on its own.
 pub(crate) fn usb_changed(core: *mut FfiCore) {
     let Some((c, host, _)) = find(core) else { return };
     let ours = host.slot.lock().unwrap().clone();
@@ -676,7 +938,7 @@ pub(crate) fn usb_changed(core: *mut FfiCore) {
         let dm = &cr.device_manager;
         let mut devices: Vec<String> = dm.known_devices().iter().map(|d| d.serial_str().to_owned()).collect();
         devices.sort();
-        let open = dm.usb_transport().and_then(|t| dm.selected_serial().map(|s| (s.to_owned(), t.generation())));
+        let open = dm.usb_transport().and_then(|t| dm.usb_serial().filter(|_| t.is_connected()).map(str::to_owned));
         let left = ours.as_ref().is_some_and(|w| !dm.transport().is_some_and(|a| same(&a, w)));
         (devices, open, left)
     });
@@ -684,7 +946,11 @@ pub(crate) fn usb_changed(core: *mut FfiCore) {
         *host.slot.lock().unwrap() = None;
         c.release();
     }
+    let on_usb = open.is_some();
     c.usb_changed(devices, open);
+    if on_usb {
+        learn_over_usb(core);
+    }
 }
 
 #[cfg(all(test, not(dspi_no_fake_wire)))]
@@ -767,7 +1033,7 @@ mod tests {
         let tokens = Arc::new(MemoryTokens::default());
         tokens.set(SN, &token).unwrap();
         let core = crate::dspi_core_new();
-        assert!(init_with(core, records, tokens, ControllerTuning::default(), Some(on_event), std::ptr::null_mut()));
+        assert!(init_with(core, records, Arc::new(BleRecords::in_dir(&dir)), tokens, ControllerTuning::default(), Some(on_event), std::ptr::null_mut()));
         let d = CString::new(dir.to_str().unwrap()).unwrap();
         assert!(!dspi_wifi_init(core, d.as_ptr(), None, std::ptr::null_mut()), "once per core");
         assert_eq!(json_of(|b, n| dspi_wifi_status_json(core, b, n))["link"], "usb");
@@ -775,6 +1041,7 @@ mod tests {
         assert!(!dspi_radio_scan(core, std::ptr::null()), "radio operations need USB");
 
         // Known hosts only: unicast to 127.0.0.1, nothing on the network.
+        EVENTS.store(0, Ordering::SeqCst);
         dspi_wifi_set_discovery(core, DSPI_WIFI_DISCOVER_KNOWN);
         wait("route", || json_of(|b, n| dspi_wifi_devices_json(core, b, n)).as_array().is_some_and(|a| !a.is_empty()));
         let routes = json_of(|b, n| dspi_wifi_devices_json(core, b, n));
@@ -782,15 +1049,17 @@ mod tests {
         assert_eq!(routes[0]["label"], "via Wi-Fi");
         dspi_wifi_set_discovery(core, 0);
 
-        let s = CString::new(SN).unwrap();
-        EVENTS.store(0, Ordering::SeqCst);
-        assert!(dspi_wifi_select(core, s.as_ptr()));
+        // The Console was idle, so the device it adopted is connected by
+        // itself; picking it is then a person's choice.
         // The connect thread fills the core's slot, then announces it: the
         // event can come a moment after the core reports a device.
         wait("selected", || crate::dspi_is_connected(core));
         wait("selection event", || EVENTS.load(Ordering::SeqCst) & DSPI_WIFI_EVENT_SELECTION != 0);
+        assert_eq!(json_of(|b, n| dspi_wifi_status_json(core, b, n))["auto"], true);
+        let s = CString::new(SN).unwrap();
+        assert!(dspi_wifi_select(core, s.as_ptr()));
         let st = json_of(|b, n| dspi_wifi_status_json(core, b, n));
-        assert_eq!(st["link"], "wifi");
+        assert_eq!((&st["link"], &st["auto"], &st["bluetooth"]), (&json!("wifi"), &json!(false), &json!("unknown")));
         assert_eq!(st["firmware_install_available"], false);
         assert_eq!(st["wired_only_help"], "Available over USB only.");
         // Commands go through the core's device over UDP.
@@ -800,6 +1069,47 @@ mod tests {
         assert!(serial.unwrap().starts_with(SN.as_bytes()));
         assert!(dev.holder().is_some());
         assert!(dspi_wifi_take_control(core, s.as_ptr()));
+        // The device moving to another link in place: nobody loads it again,
+        // so the analyser has to go on by itself; a fresh one waits for that.
+        crate::dspi_rta_start(core);
+        let (ctl, host, _) = find(core).unwrap();
+        host.attach(ctl.active_transport().unwrap(), SN, true);
+        assert!(with_core(core, |c| c.device_manager.rta_running()));
+        host.attach(ctl.active_transport().unwrap(), SN, false);
+        assert!(!with_core(core, |c| c.device_manager.rta_running()));
+        // Back on USB, on a board that takes a while to open: the caller does
+        // not wait, the UI stays connected with its state, and is told to read
+        // the parameters again once the board is there.
+        let (open_now, wait_for) = std::sync::mpsc::channel::<()>();
+        let wait_for = Mutex::new(wait_for);
+        let t = crate::preset::tests::Board::transport().1;
+        with_core(core, |c| {
+            c.state.output_gain_db[0] = -4.0;
+            c.device_manager.notify_hub().drain();
+            c.device_manager.set_opener(Arc::new(move |_| {
+                wait_for.lock().unwrap().recv().unwrap();
+                Some(t.clone() as Arc<dyn Transport>)
+            }));
+        });
+        let epoch = crate::dspi_state_epoch(core);
+        let air = ctl.active_transport().unwrap();
+        host.detach(Some(SN));
+        assert!(crate::dspi_is_connected(core));
+        with_core(core, |c| assert!(c.device_manager.protocol().is_paged() && c.device_manager.device().is_none()));
+        open_now.send(()).unwrap();
+        wait("the board on USB", || with_core(core, |c| c.device_manager.device().is_some()));
+        with_core(core, |c| {
+            assert_eq!(c.device_manager.notify_hub().drain().0.len(), 1, "read again");
+            assert_eq!(c.state.output_gain_db[0], -4.0);
+        });
+        assert_eq!(crate::dspi_state_epoch(core), epoch);
+        // One that does not open: nothing is left of it.
+        with_core(core, |c| c.device_manager.set_opener(Arc::new(|_| None)));
+        crate::dspi_disconnect(core);
+        host.attach(air, SN, true);
+        host.detach(Some(SN));
+        wait("given up", || !crate::dspi_is_connected(core));
+        assert_ne!(crate::dspi_state_epoch(core), epoch);
         // Gating.
         assert!(dspi_wifi_refused_over_wifi(crate::registry::vc::RADIO::WIFI_SSID.id, true));
         assert!(!dspi_wifi_refused_over_wifi(crate::registry::vc::SYS::SERIAL.id, false));

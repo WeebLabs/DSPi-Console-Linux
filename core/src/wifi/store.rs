@@ -117,6 +117,9 @@ struct RecordFile {
     /// This computer's client ID, hex.
     #[serde(default)]
     client_id: Option<String>,
+    /// The device the Console was on last: the first one it connects by itself.
+    #[serde(default)]
+    last_attached: Option<String>,
 }
 
 /// `wifi-devices.json`.
@@ -171,6 +174,18 @@ impl RecordStore {
 
     pub fn remove(&self, serial: &str) -> Result<(), StoreError> {
         self.update(|f| f.records.retain(|r| !r.serial.eq_ignore_ascii_case(serial)))
+    }
+
+    /// The serial of the device the Console was on last.
+    pub fn last_attached(&self) -> Option<String> {
+        let _g = self.lock.lock().unwrap();
+        read_json::<RecordFile>(&self.path).ok()?.last_attached
+    }
+
+    pub fn set_last_attached(&self, serial: &str) {
+        if let Err(e) = self.update(|f| f.last_attached = Some(serial.to_string())) {
+            log::warn!("[WIFI] last device not saved: {e}");
+        }
     }
 
     /// This computer's client ID: 8 random bytes made once and kept. An ID
@@ -229,15 +244,68 @@ const LOCKED_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 /// round trip. Writes go through and update the cache. A failed read is not
 /// cached, except that a locked keyring is asked again only every 15 s (or
 /// at once by an action a person started, which may show its prompt).
+///
+/// The UI thread is never kept waiting ([`CachedTokens::spare`]): what is not
+/// known yet is read on a thread of its own, and the UI told once it is.
 pub struct CachedTokens {
     inner: Arc<dyn TokenBackend>,
     cache: Mutex<std::collections::HashMap<String, Option<Token>>>,
     locked_at: Mutex<Option<std::time::Instant>>,
+    ui: Mutex<Option<UiThread>>,
+    reading: Mutex<std::collections::HashSet<String>>,
+    weak: std::sync::Weak<CachedTokens>,
+}
+
+struct UiThread {
+    id: std::thread::ThreadId,
+    /// Something the UI asked for is known now.
+    ready: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl CachedTokens {
-    pub fn new(inner: Arc<dyn TokenBackend>) -> CachedTokens {
-        CachedTokens { inner, cache: Mutex::default(), locked_at: Mutex::new(None) }
+    pub fn new(inner: Arc<dyn TokenBackend>) -> Arc<CachedTokens> {
+        Arc::new_cyclic(|weak| CachedTokens {
+            inner,
+            cache: Mutex::default(),
+            locked_at: Mutex::new(None),
+            ui: Mutex::new(None),
+            reading: Mutex::default(),
+            weak: weak.clone(),
+        })
+    }
+
+    /// `id`, the UI thread, gets `Unavailable` for a token not known yet, and
+    /// `ready` is called once it is (or the keyring turns out to be locked).
+    pub fn spare(&self, id: std::thread::ThreadId, ready: Arc<dyn Fn() + Send + Sync>) {
+        *self.ui.lock().unwrap() = Some(UiThread { id, ready });
+    }
+
+    fn read(&self, serial: &str) -> Result<Option<Token>, StoreError> {
+        let r = self.inner.get(serial);
+        self.note(&r);
+        let t = r?;
+        self.cache.lock().unwrap().insert(serial.to_string(), t);
+        Ok(t)
+    }
+
+    fn read_aside(&self, serial: &str, ready: Arc<dyn Fn() + Send + Sync>) {
+        let Some(me) = self.weak.upgrade() else { return };
+        if !self.reading.lock().unwrap().insert(serial.to_string()) {
+            return;
+        }
+        let owned = serial.to_string();
+        let spawned = std::thread::Builder::new().name("wifi token".into()).spawn(move || {
+            let was_locked = me.is_locked();
+            let r = me.read(&owned);
+            me.reading.lock().unwrap().remove(&owned);
+            // A read that failed is asked for again: no news.
+            if r.is_ok() || me.is_locked() != was_locked {
+                ready();
+            }
+        });
+        if spawned.is_err() {
+            self.reading.lock().unwrap().remove(serial);
+        }
     }
 
     fn note(&self, r: &Result<impl Sized, StoreError>) {
@@ -259,11 +327,12 @@ impl TokenBackend for CachedTokens {
         if recently_locked && !super::secret::prompts_allowed() {
             return Err(StoreError::Locked);
         }
-        let r = self.inner.get(serial);
-        self.note(&r);
-        let t = r?;
-        self.cache.lock().unwrap().insert(serial.to_string(), t);
-        Ok(t)
+        let ui = self.ui.lock().unwrap().as_ref().filter(|u| u.id == std::thread::current().id()).map(|u| Arc::clone(&u.ready));
+        if let Some(ready) = ui {
+            self.read_aside(serial, ready);
+            return Err(StoreError::Unavailable("being read".into()));
+        }
+        self.read(serial)
     }
     fn set(&self, serial: &str, token: &Token) -> Result<(), StoreError> {
         let r = self.inner.set(serial, token);
@@ -383,19 +452,91 @@ impl TokenBackend for MemoryTokens {
 
 static FALLBACK_LOGGED: Once = Once::new();
 
+/// The Secret Service is looked for again this long after none answered.
+const SERVICE_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+type Connect = Box<dyn Fn() -> Result<Arc<dyn TokenBackend>, StoreError> + Send + Sync>;
+
 /// The token store this computer uses: the Secret Service when one answers,
-/// else the 0600 file (logged once).
-pub fn default_tokens(dir: &Path) -> Arc<dyn TokenBackend> {
-    match super::secret::SecretServiceTokens::connect() {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            let file = FileTokens::in_dir(dir);
-            FALLBACK_LOGGED.call_once(|| {
-                log::info!("[WIFI] no Secret Service ({e}); Wi-Fi access tokens are kept in {} (mode 0600)", file.path.display());
-            });
-            Arc::new(file)
+/// else the 0600 file (logged once). Which of them there is can differ from
+/// one login to the next, so a token is found where it was put: the file
+/// holds only what the service could not take, and a token the service took
+/// is not in the file.
+pub struct DefaultTokens {
+    file: FileTokens,
+    connect: Connect,
+    service: Mutex<(Option<Arc<dyn TokenBackend>>, Option<std::time::Instant>)>,
+}
+
+impl DefaultTokens {
+    fn service(&self) -> Result<Arc<dyn TokenBackend>, StoreError> {
+        let mut s = self.service.lock().unwrap();
+        if let Some(b) = &s.0 {
+            return Ok(Arc::clone(b));
+        }
+        if s.1.is_some_and(|at| at.elapsed() < SERVICE_RECHECK) {
+            return Err(StoreError::Unavailable("no Secret Service".into()));
+        }
+        match (self.connect)() {
+            Ok(b) => {
+                s.0 = Some(Arc::clone(&b));
+                Ok(b)
+            }
+            Err(e) => {
+                s.1 = Some(std::time::Instant::now());
+                FALLBACK_LOGGED.call_once(|| {
+                    log::info!("[WIFI] no Secret Service ({e}); Wi-Fi access tokens are kept in {} (mode 0600)", self.file.path.display());
+                });
+                Err(e)
+            }
         }
     }
+}
+
+impl TokenBackend for DefaultTokens {
+    fn get(&self, serial: &str) -> Result<Option<Token>, StoreError> {
+        let kept = self.file.get(serial);
+        if let Ok(Some(t)) = kept {
+            return Ok(Some(t));
+        }
+        match self.service() {
+            Ok(s) => s.get(serial),
+            Err(_) => kept,
+        }
+    }
+    fn set(&self, serial: &str, token: &Token) -> Result<(), StoreError> {
+        match self.service().and_then(|s| s.set(serial, token)) {
+            // An older one there would be found first.
+            Ok(()) => match self.file.get(serial) {
+                Ok(None) => Ok(()),
+                _ => self.file.remove(serial),
+            },
+            // No service, or one that stopped answering: not a person's no.
+            Err(StoreError::Unavailable(_)) => self.file.set(serial, token),
+            Err(e) => Err(e),
+        }
+    }
+    fn remove(&self, serial: &str) -> Result<(), StoreError> {
+        if !matches!(self.file.get(serial), Ok(None)) {
+            self.file.remove(serial)?;
+        }
+        match self.service() {
+            Ok(s) => s.remove(serial),
+            Err(_) => Ok(()),
+        }
+    }
+    fn kind(&self) -> &'static str {
+        "default"
+    }
+}
+
+/// Nothing is connected until a token is asked for.
+pub fn default_tokens(dir: &Path) -> Arc<dyn TokenBackend> {
+    Arc::new(DefaultTokens {
+        file: FileTokens::in_dir(dir),
+        connect: Box::new(|| super::secret::SecretServiceTokens::connect().map(|s| Arc::new(s) as Arc<dyn TokenBackend>)),
+        service: Mutex::default(),
+    })
 }
 
 /// A new random token (never all zero, which means open mode).
@@ -486,6 +627,78 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(got, Ok((Some([1; 8]), false)));
+    }
+
+    /// A login without a Secret Service puts tokens in the file; a later one
+    /// with it still finds them, and what is set then replaces them.
+    #[test]
+    fn a_token_is_found_where_an_earlier_login_put_it() {
+        let d = dir();
+        let service = Arc::new(MemoryTokens::default());
+        let there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = || {
+            let (s, t) = (Arc::clone(&service), Arc::clone(&there));
+            DefaultTokens {
+                file: FileTokens::in_dir(&d),
+                connect: Box::new(move || {
+                    if t.load(std::sync::atomic::Ordering::SeqCst) { Ok(Arc::clone(&s) as Arc<dyn TokenBackend>) } else { Err(StoreError::Unavailable("none".into())) }
+                }),
+                service: Mutex::default(),
+            }
+        };
+        service.set("A", &[9; 8]).unwrap();
+        let t = open();
+        t.set("A", &[1; 8]).unwrap();
+        assert_eq!(t.get("A").unwrap(), Some([1; 8]));
+        there.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t = open();
+        assert_eq!(t.get("A").unwrap(), Some([1; 8]), "the newer one, from the file");
+        t.set("A", &[2; 8]).unwrap();
+        assert_eq!((t.get("A").unwrap(), t.file.get("A").unwrap()), (Some([2; 8]), None));
+        // A locked keyring is a refusal, not a reason to use the file.
+        *service.fail.lock().unwrap() = Some(StoreError::Locked);
+        assert_eq!(t.set("B", &[3; 8]), Err(StoreError::Locked));
+        assert_eq!(t.file.get("B").unwrap(), None);
+        *service.fail.lock().unwrap() = None;
+        t.remove("A").unwrap();
+        assert_eq!(t.get("A").unwrap(), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The UI thread never waits for the keyring; it is told when to ask again.
+    #[test]
+    fn the_ui_thread_does_not_wait_for_the_keyring() {
+        struct Slow(MemoryTokens);
+        impl TokenBackend for Slow {
+            fn get(&self, s: &str) -> Result<Option<Token>, StoreError> {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                self.0.get(s)
+            }
+            fn set(&self, s: &str, t: &Token) -> Result<(), StoreError> {
+                self.0.set(s, t)
+            }
+            fn remove(&self, s: &str) -> Result<(), StoreError> {
+                self.0.remove(s)
+            }
+            fn kind(&self) -> &'static str {
+                "slow"
+            }
+        }
+        let slow = Slow(MemoryTokens::default());
+        slow.set("A", &[4; 8]).unwrap();
+        let c = CachedTokens::new(Arc::new(slow));
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.spare(std::thread::current().id(), Arc::new(move || tx.send(()).unwrap()));
+        let start = std::time::Instant::now();
+        assert!(matches!(c.get("A"), Err(StoreError::Unavailable(_))));
+        assert!(c.get("A").is_err(), "asked once, told once");
+        assert!(start.elapsed() < std::time::Duration::from_millis(150));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(c.get("A"), Ok(Some([4; 8])));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(400)).is_err());
+        // Any other thread waits for the answer.
+        let other = Arc::clone(&c);
+        assert_eq!(std::thread::spawn(move || other.get("B")).join().unwrap(), Ok(None));
     }
 
     #[test]

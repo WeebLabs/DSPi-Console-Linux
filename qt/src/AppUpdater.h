@@ -33,7 +33,6 @@ class AppUpdater : public QObject
     Q_PROPERTY(QString currentVersion READ currentVersion CONSTANT)
     Q_PROPERTY(bool checking READ checking NOTIFY changed)
     Q_PROPERTY(QDateTime lastChecked READ lastChecked NOTIFY changed)
-    Q_PROPERTY(QString checkError READ checkError NOTIFY changed)
     // The newest release above the running version, from the last check
     Q_PROPERTY(bool available READ available NOTIFY changed)
     Q_PROPERTY(QString availableVersion READ availableVersion NOTIFY changed)
@@ -62,7 +61,6 @@ public:
     QString currentVersion() const;
     bool checking() const { return !m_checkReply.isNull(); }
     QDateTime lastChecked() const { return m_lastChecked; }
-    QString checkError() const { return m_checkError; }
     bool available() const { return m_hasAvailable; }
     QString availableVersion() const;
     QUrl releasePage() const { return m_hasAvailable ? m_available.page() : QUrl(); }
@@ -156,7 +154,6 @@ private:
     bool m_interactive = false;
     bool m_automatic = false;
     QDateTime m_lastChecked;
-    QString m_checkError;
     QVector<UpdateFeed::Release> m_releases;
     bool m_checked = false;
     UpdateFeed::Release m_available;

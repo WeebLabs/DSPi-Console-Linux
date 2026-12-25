@@ -105,6 +105,8 @@ enum Msg {
 
 struct Live {
     running: bool,
+    /// Off, but not all of it let go yet.
+    stopping: bool,
     last_error: Option<String>,
     advertiser: Option<Advertiser>,
     inhibitor: Option<Inhibitor>,
@@ -153,7 +155,7 @@ impl LinkService {
             server,
             config,
             prefs: Mutex::new(prefs.clone()),
-            live: Mutex::new(Live { running: false, last_error: None, advertiser: None, inhibitor: None }),
+            live: Mutex::new(Live { running: false, stopping: false, last_error: None, advertiser: None, inhibitor: None }),
             lifecycle: Mutex::new(()),
             shared: Mutex::new(Shared::default()),
             tx: Mutex::new(tx),
@@ -245,7 +247,7 @@ impl LinkService {
     /// Turns sharing on or off; `port` (when given) is the port to use from
     /// now on. On a port change while running, sharing restarts on it.
     /// Errors are also kept for [`Self::status`].
-    pub fn set_sharing(&self, on: bool, port: Option<u16>) -> Result<(), server::StartError> {
+    pub fn set_sharing(self: &Arc<Self>, on: bool, port: Option<u16>) -> Result<(), server::StartError> {
         if let Some(port) = port {
             let old = self.prefs().port;
             self.update_prefs(|p| p.port = port);
@@ -256,8 +258,28 @@ impl LinkService {
         if on {
             self.start()
         } else {
-            self.stop();
+            if self.server.is_running() { self.stop_aside() } else { self.stop() }
             Ok(())
+        }
+    }
+
+    /// `stop` for the UI thread: off at once as far as anyone can see, while
+    /// the clients, who may not answer any more, are let go on a thread.
+    fn stop_aside(self: &Arc<Self>) {
+        self.update_prefs(|p| p.enabled = false);
+        {
+            let mut live = self.live.lock().unwrap();
+            live.running = false;
+            live.stopping = true;
+        }
+        self.post(EVENT_STATUS | EVENT_CLIENTS, false);
+        let me = Arc::clone(self);
+        let aside = std::thread::Builder::new().name("dspi-link-stop".into()).spawn(move || {
+            let _l = me.lifecycle.lock().unwrap();
+            me.finish_stop();
+        });
+        if aside.is_err() {
+            self.stop();
         }
     }
 
@@ -265,6 +287,7 @@ impl LinkService {
     /// inhibitor. Persists sharing as on when it worked.
     pub fn start(&self) -> Result<(), server::StartError> {
         let _l = self.lifecycle.lock().unwrap();
+        self.finish_stop();
         if self.is_running() {
             return Ok(());
         }
@@ -312,11 +335,19 @@ impl LinkService {
         if persist {
             self.update_prefs(|p| p.enabled = false);
         }
+        self.live.lock().unwrap().stopping = true;
+        self.finish_stop();
+    }
+
+    /// What stopping does, once, with `lifecycle` held.
+    fn finish_stop(&self) {
         let (advertiser, inhibitor, was) = {
             let mut live = self.live.lock().unwrap();
-            let was = live.running;
+            if !std::mem::take(&mut live.stopping) {
+                return;
+            }
             live.running = false;
-            (live.advertiser.take(), live.inhibitor.take(), was)
+            (live.advertiser.take(), live.inhibitor.take(), self.server.is_running())
         };
         if let Some(a) = advertiser {
             a.stop();
@@ -368,7 +399,7 @@ impl LinkService {
     }
 
     /// The Wi-Fi side changed: the hub shares the Wi-Fi device the local UI
-    /// is on, follows a failover in place, or lets the device go.
+    /// is on, follows a move between links in place, or lets the device go.
     pub fn wifi_changed(&self, wifi: WifiShare) {
         self.shared.lock().unwrap().wifi = wifi;
         self.bind();
@@ -647,56 +678,138 @@ fn save_prefs(dir: &Path, p: &Prefs) {
 
 // ── Keep awake ──
 
-/// A logind `sleep:idle` block inhibitor; released when dropped.
+/// Keeps the computer from sleeping by itself, as macOS does with
+/// `PreventUserIdleSystemSleep`: a person's own Suspend still works.
+/// Released when dropped.
 struct Inhibitor {
-    _fd: zbus::zvariant::OwnedFd,
+    /// logind's `idle` block.
+    _fd: Option<zbus::zvariant::OwnedFd>,
+    /// The desktop's own power manager suspends on a timer of its own: its
+    /// inhibitor lasts as long as this connection.
+    _session: Option<zbus::Connection>,
 }
 
 impl Inhibitor {
     fn take() -> Option<Inhibitor> {
-        let run = async {
-            let conn = zbus::Connection::system().await?;
-            let reply = conn
+        Self::blocking(async { Self::take_on(zbus::Connection::system().await, zbus::Connection::session().await).await })
+    }
+
+    fn blocking<F>(f: F) -> Option<Inhibitor>
+    where
+        F: std::future::Future<Output = Option<Inhibitor>> + Send,
+    {
+        // The session connection stays, so on the runtime that does.
+        let rt = super::client::runtime();
+        let r = std::thread::scope(|s| s.spawn(|| rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), f).await })).join().ok());
+        match r {
+            Some(Ok(i)) => i,
+            _ => {
+                log::warn!("link service: no answer for the sleep inhibitor");
+                None
+            }
+        }
+    }
+
+    async fn take_on(system: zbus::Result<zbus::Connection>, session: zbus::Result<zbus::Connection>) -> Option<Inhibitor> {
+        const WHY: &str = "Sharing DSPi devices on the local network";
+        const WHO: &str = "DSPi Console";
+        let logind = async {
+            let reply = system?
                 .call_method(
                     Some("org.freedesktop.login1"),
                     "/org/freedesktop/login1",
                     Some("org.freedesktop.login1.Manager"),
                     "Inhibit",
-                    &("sleep:idle", "DSPi Console", "Sharing DSPi devices on the local network", "block"),
+                    &("idle", WHO, WHY, "block"),
                 )
                 .await?;
             reply.body().deserialize::<zbus::zvariant::OwnedFd>()
         };
-        let result = std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-                    Some(rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), run).await }))
-                })
-                .join()
-                .ok()
-                .flatten()
-        });
-        match result {
-            Some(Ok(Ok(fd))) => {
-                log::info!("link service: holding a logind sleep inhibitor while sharing");
-                Some(Inhibitor { _fd: fd })
+        let fd = logind.await.map_err(|e| log::warn!("link service: logind refused the idle inhibitor: {e}")).ok();
+        let session = match session {
+            Ok(c) => {
+                // KDE, Xfce and others, else GNOME (4: automatic suspend).
+                let pm = "org.freedesktop.PowerManagement";
+                let r = c.call_method(Some(pm), "/org/freedesktop/PowerManagement/Inhibit", Some("org.freedesktop.PowerManagement.Inhibit"), "Inhibit", &(WHO, WHY)).await;
+                let held = r.is_ok()
+                    || c.call_method(
+                        Some("org.gnome.SessionManager"),
+                        "/org/gnome/SessionManager",
+                        Some("org.gnome.SessionManager"),
+                        "Inhibit",
+                        &("io.github.weeblabs.DSPiConsole", 0u32, WHY, 4u32),
+                    )
+                    .await
+                    .is_ok();
+                held.then_some(c)
             }
-            Some(Ok(Err(e))) => {
-                log::warn!("link service: logind refused the sleep inhibitor: {e}");
-                None
-            }
-            _ => {
-                log::warn!("link service: no answer from logind for the sleep inhibitor");
-                None
-            }
+            Err(_) => None,
+        };
+        if fd.is_none() && session.is_none() {
+            return None;
         }
+        log::info!("link service: keeping the computer awake while sharing (logind {}, desktop {})", fd.is_some(), session.is_some());
+        Some(Inhibitor { _fd: fd, _session: session })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only automatic sleep is held off, with logind and with the desktop's
+    /// power manager, until sharing ends: a person's own Suspend goes ahead.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn keep_awake_blocks_only_idle_sleep() {
+        use futures_util::StreamExt;
+        let Some(bus) = crate::ble::mock_bluez::bus_or_skip("keep_awake_blocks_only_idle_sleep", "") else { return };
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let (seen, address) = (Arc::clone(&asked), bus.address.clone());
+        let connect = move || {
+            let a = address.clone();
+            async move { zbus::connection::Builder::address(a.as_str())?.build().await }
+        };
+        let rt = crate::link::client::runtime();
+        let server = connect.clone();
+        let conn = std::thread::scope(|s| s.spawn(|| rt.block_on(server())).join().unwrap()).unwrap();
+        let serving = conn.clone();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                rt.block_on(async {
+                    for name in ["org.freedesktop.login1", "org.freedesktop.PowerManagement"] {
+                        serving.request_name(name).await.unwrap();
+                    }
+                })
+            });
+        });
+        let mut calls = zbus::MessageStream::from(&conn);
+        rt.spawn(async move {
+            while let Some(Ok(m)) = calls.next().await {
+                let h = m.header();
+                if h.member().map(|n| n.as_str()) != Some("Inhibit") {
+                    continue;
+                }
+                let iface = h.interface().unwrap().to_string();
+                if iface.starts_with("org.freedesktop.login1") {
+                    let (what, _, _, mode): (String, String, String, String) = m.body().deserialize().unwrap();
+                    seen.lock().unwrap().push((what, mode));
+                    let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+                    serving.reply(&h, &zbus::zvariant::OwnedFd::from(fd)).await.unwrap();
+                } else {
+                    seen.lock().unwrap().push((iface, String::new()));
+                    serving.reply(&h, &7u32).await.unwrap();
+                }
+            }
+        });
+        let (a, b) = (connect.clone(), connect);
+        let i = Inhibitor::blocking(async move { Inhibitor::take_on(a().await, b().await).await }).unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("idle".to_string(), "block".to_string()), ("org.freedesktop.PowerManagement.Inhibit".to_string(), String::new())]
+        );
+        assert!(i._fd.is_some() && i._session.is_some());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dspi-link-service-{name}-{}", std::process::id()));
@@ -800,6 +913,39 @@ mod tests {
         let err = s.status()["last_error"].as_str().unwrap().to_string();
         assert!(err.starts_with(&format!("Could not start on port {port}:")), "{err}");
         assert_eq!(s.status()["enabled"], false);
+        s.shutdown();
+    }
+
+    /// A client that answers nothing any more (a closed laptop) keeps the
+    /// server two seconds on its close; the switch does not wait for it.
+    #[test]
+    fn turning_sharing_off_does_not_wait_for_a_silent_client() {
+        use std::io::{Read, Write};
+        let s = LinkService::new(config(None));
+        let reserved = std::net::TcpListener::bind("[::]:0").unwrap().local_addr().unwrap().port();
+        s.set_sharing(true, Some(reserved)).unwrap();
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", reserved)).unwrap();
+        write!(
+            c,
+            "GET /dspi/v1 HTTP/1.1\r\nHost: 127.0.0.1:{reserved}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: dspi-link-1\r\n\r\n"
+        )
+        .unwrap();
+        let mut b = [0u8; 12];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"HTTP/1.1 101");
+        assert!(wait_until(|| s.status()["connections"] == 1));
+        let started = std::time::Instant::now();
+        s.set_sharing(false, None).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        assert_eq!((&s.status()["running"], &s.status()["enabled"]), (&json!(false), &json!(false)));
+        // On again before the old one is gone: it starts anew.
+        s.set_sharing(true, None).unwrap();
+        assert!(started.elapsed() > Duration::from_secs(1), "the client held it up");
+        assert!(s.is_running() && s.server.is_running());
+        assert_eq!(s.status()["connections"], 0);
+        s.stop();
+        assert!(!s.server.is_running());
         s.shutdown();
     }
 

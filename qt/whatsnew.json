@@ -1,5 +1,28 @@
 [
   {
+    "version": "1.1.7-beta4",
+    "headline": "Settings that save themselves, tone controls and channel links",
+    "items": [
+      "Update Console on every computer that controls the board, then install the firmware. Beta 4 changes how they talk to each other.",
+      "Changes in Settings now work at once, and the board stores them by itself. Undo in Settings takes them back. The sound itself is still stored with Save Preset.",
+      "Choose whether the board stores after a delay or when the audio stops, under Settings > Global Parameters > Saving.",
+      "Presets now hold only the sound. Pins, output types and inputs belong to the board, unless a preset keeps its own under Preset Options.",
+      "After you save over or clear a preset, the preset menu offers to undo it.",
+      "Reset Sound returns the sound to its defaults. Erase Device clears everything stored on the board.",
+      "Tone Controls (Ctrl+Shift+E) add bass, treble and tilt, with Quad 33 and Quad 34 styles.",
+      "Loudness Compensation can leave the treble alone and correct only the bass.",
+      "Channel links move the EQ, crossover, gain, delay or mute of several channels together, keeping their differences if you like. Hold Alt while dragging to move one alone.",
+      "Macros are now Automations. The board can run one by itself, such as loading a preset when a DTS signal arrives.",
+      "A control surface can act on any set of channels, so channel groups are no longer needed.",
+      "A Pico W or Pico 2 W board can play from AirPlay and VBAN over Wi-Fi. Turn them on under Settings > Inputs.",
+      "Console can control a board over Bluetooth when USB and Wi-Fi are out of reach. Turn it on under Settings > Wireless.",
+      "Unplugging the USB cable now counts as a disconnect, because the board loses power. Console connects again when it finds the board.",
+      "Choose how many outputs run under Settings > Outputs. RP2350 boards can also switch all the main outputs off.",
+      "Device backups use the same file format as Console for macOS, and include automations and wireless inputs.",
+      "Importing, saving and moving pins no longer freeze the window while the board works."
+    ]
+  },
+  {
     "version": "1.1.7-beta3",
     "headline": "Wi-Fi control, Bluetooth audio and PWM outputs",
     "items": [

@@ -421,8 +421,11 @@ impl DspiCore {
                     if sec.filters.len() > BANDS_PER_CHANNEL {
                         notes.push(format!("Only the first {BANDS_PER_CHANNEL} bands of a channel were used."));
                     }
-                    write(self, w, &sec.filters, Some(&sec.xover), sec.preamp, sec.enable)?;
+                    // No crossover lines in the file: the output keeps its own (macOS)
+                    let xover = (!sec.xover.is_empty()).then_some(&sec.xover[..]);
+                    write(self, w, &sec.filters, xover, sec.preamp, sec.enable)?;
                     applied += 1;
+                    self.report_progress(applied as f32 / chosen.len() as f32);
                 }
             }
             Parsed::Rew { filters, preamp, dropped } => {
@@ -439,6 +442,7 @@ impl DspiCore {
                     if w < n_in + n_out {
                         write(self, w, &filters, None, preamp, None)?;
                         applied += 1;
+                        self.report_progress(applied as f32 / chosen.len() as f32);
                     }
                 }
             }
@@ -513,5 +517,69 @@ mod tests {
             }
             _ => panic!("not read as native"),
         }
+    }
+
+    // The macOS app's cases (FilterFileTests, FilterDocumentTests)
+    #[test]
+    fn foreign_spellings_as_on_macos() {
+        for (line, db) in [("Preamp -6.5 dB", -6.5), ("Preamp: -6.5 dB", -6.5), ("  preamp -3 dB  ", -3.0)] {
+            assert_eq!(parse_preamp(line), Some(db), "{line}");
+            assert!(parse_band(line).is_none());
+        }
+        for line in ["", "# DSPi Console Filter Settings", "[Output 0: SPDIF 1 L (Enabled)]", "Filter Settings file", "Filters: 5"] {
+            assert!(parse_band(line).is_none() && parse_preamp(line).is_none(), "{line}");
+        }
+        for (line, t) in [
+            ("Crossover  1: ON  LR     HP  Fc    80.0 Hz  Slope  24 dB/oct", "LR4HP"),
+            ("Crossover  1: ON  LR     LP  Fc  2000.0 Hz  Slope  48 dB/oct", "LR8LP"),
+            ("Crossover  2: ON  BW     HP  Fc   100.0 Hz  Slope  18 dB/oct", "BW3HP"),
+            ("Crossover  3: ON  Bessel LP  Fc   500.0 Hz  Slope  12 dB/oct", "BES2LP"),
+        ] {
+            let b = parse_band(line).unwrap();
+            assert!(b.xover && b.enabled);
+            assert_eq!(Some(b.params.filter_type), type_for_code(t), "{line}");
+        }
+        for line in ["Crossover  2: OFF", "Crossover  1: ON  LR     HP  Fc 80.0 Hz  Slope  18 dB/oct"] {
+            let b = parse_band(line).unwrap();
+            assert!(b.xover && !b.enabled, "{line}");
+        }
+        assert!(parse_band("Filter  3: ON  PK      Fc 100.0 Hz  Gain +3.0 dB  Q 1.00  BYP").unwrap().params.bypass);
+        assert!(!parse_band("Filter  3: ON  PK      Fc 100.0 Hz  Gain +3.0 dB  Q 1.00").unwrap().params.bypass);
+        let p = parse_band("Filter  1: ON  PK  Fc 1.234,5 Hz  Gain -4,2 dB  Q 0,707").unwrap().params;
+        assert_eq!((p.freq, p.gain, p.q), (1234.5, -4.2, 0.707));
+        for (h, c) in [
+            ("Master L", Some(Chan::Input(0))), ("Master R", Some(Chan::Input(1))), ("SPDIF 1 L", Some(Chan::Output(0))),
+            ("SPDIF 4 L", Some(Chan::Output(6))), ("I2S 2 L", Some(Chan::Output(2))), ("PWM 3 R", Some(Chan::Output(5))),
+            ("Input 0: USB L", None), ("Input 2", None), ("Sub", None), ("SPDIF 2", None),
+        ] {
+            assert_eq!(windows_header(h), c, "{h}");
+        }
+    }
+
+    #[test]
+    fn documents_as_on_macos() {
+        let read = |t: &str| match parse(t) { Parsed::Native { channels, version } => (channels, version), _ => panic!("not read as native") };
+        let (c, v) = read("# DSPi Console Filter Settings\n# Exported: 2025-01-01 00:00:00\n\n[USB L]\nFilter  1: ON  PK      Fc   100.0 Hz  Gain  +3.0 dB  Q  1.00\n\n[Sub]\nFilter  1: OFF\n");
+        assert_eq!((v, c.len()), (1, 1), "an old file: no stamp, and its sub output is gone");
+        let l = &c[&Chan::Input(0)];
+        assert_eq!((l.filters.len(), l.preamp, l.xover.len()), (1, None, 0));
+        let (c, _) = read("# DSPi Console Filter Settings\n\n[Input 0: USB L]\nFilter  1: ON  PK  Fc 100.0 Hz  Gain +3.0 dB  Q 1.00\n\n[Something Else]\nFilter  1: ON  PK  Fc 200.0 Hz  Gain +6.0 dB  Q 2.00\n");
+        assert_eq!((c.len(), c[&Chan::Input(0)].filters.len()), (1, 1), "an unknown section does not add to the one before");
+    }
+
+    // An older file has no crossover lines: the device's crossover stays
+    #[test]
+    fn a_file_without_a_crossover_leaves_it_alone() {
+        use crate::transport::mock::MockTransport;
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(MockTransport::new(|r| Ok(vec![0; r.w_length as usize])));
+        let out = c.state.num_input_channels as usize;
+        let xo = FilterParams { filter_type: type_for_code("LR4HP").unwrap(), freq: 80.0, ..Default::default() };
+        c.state.xover[out][0] = xo;
+        let head = "# DSPi Console Filter Settings\n\n[Output 0: SPDIF 1 L (Enabled)]\nFilter  1: ON  PK  Fc 100.0 Hz  Gain +3.0 dB  Q 1.00\n";
+        c.import_filters(head, &[out]).unwrap();
+        assert_eq!((c.state.filters[out][0].gain, c.state.xover[out][0]), (3.0, xo));
+        c.import_filters(&format!("{head}Xover   1: OFF\n"), &[out]).unwrap();
+        assert_eq!(c.state.xover[out][0].filter_type, FILTER_FLAT, "one that says OFF clears it");
     }
 }

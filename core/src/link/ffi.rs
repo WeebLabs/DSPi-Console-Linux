@@ -71,7 +71,9 @@ pub extern "C" fn dspi_link_init(core: *mut FfiCore, data_dir: *const c_char, ap
     let dir = c_str(data_dir).filter(|d| !d.is_empty()).map(PathBuf::from).or_else(service::default_data_dir);
     let version = c_str(app_version).unwrap_or(env!("CARGO_PKG_VERSION"));
     let svc = LinkService::new(ServiceConfig::new(dir, version));
-    SERVICES.lock().unwrap().push((core as usize, Arc::clone(&svc)));
+    let key = core as usize;
+    svc.hub().set_on_restart(move |serial| crate::wifi::ffi::expect_return(key as *mut FfiCore, serial));
+    SERVICES.lock().unwrap().push((key, Arc::clone(&svc)));
     // Bind whatever board is open now.
     dspi_link_usb_changed(core);
     true
@@ -203,12 +205,6 @@ pub extern "C" fn dspi_link_client_revoke(core: *mut FfiCore, cid: i64) -> bool 
     service(core).is_some_and(|s| s.revoke(cid))
 }
 
-#[no_mangle]
-pub extern "C" fn dspi_link_client_rename(core: *mut FfiCore, cid: i64, name: *const c_char) -> bool {
-    let (Some(s), Some(name)) = (service(core), c_str(name)) else { return false };
-    s.rename_client(cid, name)
-}
-
 /// Keep the computer from idle-sleeping while sharing (a logind inhibitor).
 #[no_mangle]
 pub extern "C" fn dspi_link_set_keep_awake(core: *mut FfiCore, on: bool) {
@@ -225,8 +221,8 @@ pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
     if core.is_null() {
         return;
     }
-    // Wi-Fi first: a failover must own the slot before the device list
-    // could pick a hub for it.
+    // Wi-Fi first: it knows of a board expected back before the device list
+    // could pick a hub instead.
     crate::wifi::ffi::usb_changed(core);
     // The client side's device list follows the local boards too.
     super::client_ffi::local_changed(core);
@@ -243,7 +239,7 @@ pub extern "C" fn dspi_link_usb_changed(core: *mut FfiCore) {
 }
 
 /// The Wi-Fi side changed (a link came up, went offline, was taken, a
-/// failover started or ended): the hub follows. Never takes the core lock,
+/// move to its other link started or ended): the hub follows. Never takes the core lock,
 /// so it is safe from any Wi-Fi thread.
 pub(crate) fn wifi_share_changed(core: *mut FfiCore) {
     if let Some(s) = service(core) {

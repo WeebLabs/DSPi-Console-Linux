@@ -34,25 +34,14 @@ Rectangle {
     readonly property bool hasGain: [1, 2, 3, 9, 10].indexOf(filterType) >= 0
     readonly property bool hasQ: [1, 2, 3, 4, 5, 6, 7].indexOf(filterType) >= 0
 
-    property real savedPeakingQ: filterType === 1 ? filterQ : 1.0
-
     signal filterChanged(int type, real freq, real gain, real q)
+    signal typeChosen(int type)
     signal bypassToggled(bool bypass)
     signal numberClicked(int modifiers)
     signal pointerOver(bool over)
+    signal menuRequested(real x, real y)
 
     opacity: isMacOS ? 1.0 : filterBypass ? 0.45 : 1.0
-
-    function chooseType(t) {
-        if (t === filterType) return
-        var q = filterQ
-        if (filterType === 1) savedPeakingQ = filterQ
-        if (t === 1) q = savedPeakingQ
-        else if (t !== 0) q = 0.707
-        // Gain carries fp for the Linkwitz Transform, so never carry it across.
-        var keepsGain = [1, 2, 3, 9, 10].indexOf(t) >= 0 && filterType !== 11
-        filterRowRoot.filterChanged(t, filterFreq, keepsGain ? filterGain : 0, q)
-    }
 
     // Tint while the band is selected or hovered on the graph
     Rectangle {
@@ -67,6 +56,13 @@ Rectangle {
         color: bandColors[bandIndex % bandColors.length]
         opacity: linked && isActive && selected ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
+    }
+
+    // Under everything else: the parts with a right-click of their own keep it
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.RightButton
+        onClicked: filterRowRoot.menuRequested(mouse.x, mouse.y)
     }
 
     // The row under the pointer lights its band on the graph
@@ -95,13 +91,15 @@ Rectangle {
             leftPadding: isMacOS ? 12 : 0     // macOS: the native 12 pt gap after the dot
             text: (bandIndex + 1).toString()
             font.pixelSize: 13
-            color: isMacOS ? (isActive && !filterBypass ? MacColors.label : MacColors.opacity(MacColors.secondaryLabel, 0.5)) : isActive ? "#e0e0e0" : "#888888"
+            color: isMacOS ? (isActive && !filterBypass ? MacColors.label : MacColors.opacity(MacColors.secondaryLabel, 0.5)) : numberMouse.containsMouse ? "white" : isActive ? "#e0e0e0" : "#888888"
             anchors.verticalCenter: parent.verticalCenter
             // Selects the band, with the modifiers of a click on its dot
             MouseArea {
+                id: numberMouse
                 anchors.fill: parent
                 anchors.margins: -6
                 enabled: linked && isActive
+                hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: filterRowRoot.numberClicked(mouse.modifiers)
             }
@@ -122,7 +120,7 @@ Rectangle {
                 anchors.left: parent.left
                 anchors.leftMargin: 6
                 anchors.right: typeChevrons.left
-                anchors.rightMargin: 6
+                anchors.rightMargin: 2
                 anchors.verticalCenter: parent.verticalCenter
                 elide: Text.ElideRight
                 text: typeNames[filterType] || "Unknown"
@@ -151,7 +149,7 @@ Rectangle {
                 parent: Overlay.overlay
                 currentType: filterType
                 allowLinkwitz: isOutput
-                onChosen: chooseType(type)
+                onChosen: if (type !== filterType) filterRowRoot.typeChosen(type)
             }
         }
 
@@ -164,23 +162,31 @@ Rectangle {
             radius: 4
             anchors.verticalCenter: parent.verticalCenter
             color: isMacOS ? "transparent" : ltMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.04)
+            Icon {
+                x: 9
+                anchors.verticalCenter: parent.verticalCenter
+                name: "gear"
+                size: 13
+                color: ltText.color
+            }
             Text {
+                id: ltText
                 textFormat: Text.PlainText
                 anchors.fill: parent
-                leftPadding: 10
+                leftPadding: 28
                 verticalAlignment: Text.AlignVCenter
                 font.pixelSize: 13
                 color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, filterBypass ? 0.45 : 1.0) : "#cccccc"
-                text: "⚙  f0 " + filterFreq.toFixed(0) + " Hz → fp " + filterGain.toFixed(0) + " Hz"
+                text: "f0 " + filterFreq.toFixed(0) + " Hz → fp " + filterGain.toFixed(0) + " Hz"
             }
             MouseArea {
                 id: ltMouse
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: ltEditor.openFor(filterRowRoot.channelId, filterRowRoot.bandIndex)
+                onClicked: ltEditor.openFor(filterRowRoot.channelId, filterRowRoot.bandIndex, parent)
             }
-            LinkwitzEditor { id: ltEditor; y: parent.height + 4 }
+            LinkwitzEditor { id: ltEditor }
         }
 
         // Frequency
@@ -191,7 +197,7 @@ Rectangle {
             ValueField {
                 anchors.verticalCenter: parent.verticalCenter
                 textColor: isMacOS ? MacColors.opacity(MacColors.label, filterBypass ? 0.45 : 1.0) : "#cccccc"; unitColor: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, filterBypass ? 0.45 : 1.0) : "#888888"; unitSize: 10
-                fieldWidth: 70; height: 28; suffix: "Hz"; decimals: 1; wheelStep: 10; minValue: 10; maxValue: 20000
+                fieldWidth: 70; height: 28; suffix: "Hz"; decimals: 1; wheelStep: 10; minValue: 10; maxValue: 21600
                 value: filterFreq
                 onValueEdited: filterRowRoot.filterChanged(filterType, newValue, filterGain, filterQ)
             }
@@ -206,7 +212,7 @@ Rectangle {
                 visible: hasGain
                 anchors.verticalCenter: parent.verticalCenter
                 textColor: isMacOS ? MacColors.opacity(MacColors.label, filterBypass ? 0.45 : 1.0) : "#cccccc"; unitColor: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, filterBypass ? 0.45 : 1.0) : "#888888"; unitSize: 10
-                fieldWidth: 60; height: 28; suffix: "dB"; decimals: 1; minValue: -30; maxValue: 30
+                fieldWidth: 60; height: 28; suffix: "dB"; decimals: 1; maxDecimals: 3; minValue: -30; maxValue: 30
                 value: filterGain
                 onValueEdited: filterRowRoot.filterChanged(filterType, filterFreq, newValue, filterQ)
             }

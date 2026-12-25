@@ -5,8 +5,7 @@
 //! `dspi_backup_running` is true, may `dspi_backup_cancel` it, and reads the
 //! outcome with `dspi_backup_result_json` once it has stopped. The run takes
 //! the core lock one step at a time, so other calls keep working; the UI
-//! should still hold its own device edits back until it ends (the Windows
-//! Console's device flow gate).
+//! should still hold its own device edits back until it ends.
 //!
 //! Call `dspi_backup_shutdown` before `dspi_core_free`: it cancels a run and
 //! waits for its thread, which holds the core pointer.
@@ -22,17 +21,21 @@ use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
 
-use crate::backup::document::{self, BackupDocument};
-use crate::backup::{self, firmware_text, Cancel, CaptureInput, CoreAccess, Progress, RestoreOptions};
+use crate::backup::document;
+use crate::presetfile::firmware_text;
+use crate::backup::{self, plan, Cancel, CoreAccess, Progress, RestoreOptions, RestoreReport};
+use crate::registry::vc;
 use crate::{c_str, copy_out, with_core, DspiCore, FfiCore};
 
 /// `dspi_backup_start_restore` options: what to restore.
 pub const DSPI_BACKUP_RESTORE_PRESETS: u32 = 1;
 /// Remove presets the backup does not have (only with PRESETS).
 pub const DSPI_BACKUP_RESTORE_REMOVE_PRESETS: u32 = 2;
-/// Pins, clocks, inputs and outputs, limiters, decode.
+/// Pins, clocks, inputs and outputs, limiters, decoding, the DAC mute, and the
+/// wiring of presets with their own.
 pub const DSPI_BACKUP_RESTORE_HARDWARE_IO: u32 = 4;
-/// Board name, input source names, output latency.
+/// Board and input names, LG Sound Sync, when settings are saved, master volume,
+/// output latency.
 pub const DSPI_BACKUP_RESTORE_DEVICE_SETTINGS: u32 = 8;
 pub const DSPI_BACKUP_RESTORE_CONTROL_SURFACES: u32 = 16;
 /// UART and I2C control interfaces.
@@ -86,20 +89,16 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "an internal error".into())
 }
 
-/// The result of a run that panicked: nothing is known about the device. The
-/// UI words it as Windows words an exception (`"crashed": true`).
+/// The result of a run that panicked: nothing is known about the device.
 fn crashed(kind: Kind, message: &str) -> Value {
     match kind {
-        Kind::Backup => json!({
-            "kind": "backup", "ok": false, "crashed": true, "message": message,
-            "lockRefused": false, "cancelled": false, "document": null,
-        }),
-        Kind::Restore => json!({
-            "kind": "restore", "crashed": true, "message": message, "completed": false, "cancelled": false,
-            "lockRefused": false, "wroteAnything": true, "abortReason": null,
-            "presetsRestored": [], "presetsRemoved": [], "presetSkips": [], "skipped": [], "failed": [], "notes": [],
-            "hasProblems": true,
-        }),
+        Kind::Backup => json!({ "kind": "backup", "ok": false, "crashed": true, "message": message }),
+        Kind::Restore => {
+            let report = RestoreReport { aborted: Some(message.to_string()), wrote_anything: true, ..Default::default() };
+            let mut v = report.to_json();
+            (v["kind"], v["crashed"]) = (json!("restore"), json!(true));
+            v
+        }
     }
 }
 
@@ -128,7 +127,10 @@ fn start(core: *mut FfiCore, kind: Kind, run: impl FnOnce(&FfiAccess, &Job) -> V
         result: Mutex::new(None),
         thread: Mutex::new(None),
     });
-    job.progress.report(0.0, "Starting\u{2026}");
+    job.progress.report(0.0, match kind {
+        Kind::Backup => "Reading device settings...",
+        Kind::Restore => "Restoring...",
+    });
     let worker = Arc::clone(&job);
     let access = FfiAccess(core as usize);
     let handle = std::thread::Builder::new()
@@ -155,45 +157,45 @@ fn start(core: *mut FfiCore, kind: Kind, run: impl FnOnce(&FfiAccess, &Job) -> V
     }
 }
 
-/// Back up the connected device in the background. `app_version` goes in the
-/// file; `links` is the input pair link mask (bit p: pair p linked) the
-/// preset documents carry. False if a run is going or no core.
-///
-/// The result (`dspi_backup_result_json`) is
-/// `{"kind":"backup","ok":true,"document":"<file text>","presetCount":n,"unsavedChanges":bool,"warnings":[..]}`
-/// or, when it did not finish, `{"kind":"backup","ok":false,"message":"..",
-/// "lockRefused":bool,"cancelled":bool,"lastRefusal":"..","retryHint":"..","document":"<file text>"|null}`
-/// (`document` set when the backup is complete but the device could not be
-/// put back as it was: it can still be saved).
+/// What the UI asks or says before a backup:
+/// `{"blocked":".."|null,"identified":bool,"controlsUnreadable":bool,"presetCount":n,"canMute":bool}`.
+/// `blocked` is why the device can't be backed up as it is now.
 #[no_mangle]
-pub extern "C" fn dspi_backup_start_capture(core: *mut FfiCore, app_version: *const c_char, links: u8) -> bool {
-    let input = CaptureInput { app_version: c_str(app_version).unwrap_or(env!("CARGO_PKG_VERSION")).to_string(), links };
-    start(core, Kind::Backup, move |a, job| match backup::capture(a, &input, &job.cancel, &job.progress) {
-        Ok(doc) => backup_ok(&doc),
-        Err(e) => json!({
-            "kind": "backup",
-            "ok": false,
-            "message": e.message,
-            "lockRefused": e.lock_refused,
-            "cancelled": e.cancelled,
-            "lastRefusal": crate::link::client::lock::refusal_message(),
-            "retryHint": crate::backup::devio_retry_hint(),
-            "document": e.document.as_ref().map(document::serialize),
-            "presetCount": e.document.as_ref().map(|d| d.presets.as_ref().map_or(0, Vec::len)),
-            "unsavedChanges": e.document.as_ref().map(|d| d.live.is_some()),
-            "warnings": e.document.as_ref().and_then(|d| d.meta.warnings.clone()),
-        }),
-    })
+pub extern "C" fn dspi_backup_check_json(core: *mut FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
+    let v = with_core(core, |c| {
+        json!({
+            "blocked": backup::blocked_by(c),
+            "identified": !c.state.platform_name().is_empty(),
+            "controlsUnreadable": backup::controls_unreadable(&c.cs),
+            "presetCount": c.state.preset_occupied.count_ones(),
+            "canMute": can_mute(c),
+        })
+    });
+    write_json(Some(v), out_buf, buf_len)
 }
 
-fn backup_ok(doc: &BackupDocument) -> Value {
-    json!({
-        "kind": "backup",
-        "ok": true,
-        "document": document::serialize(doc),
-        "presetCount": doc.presets.as_ref().map_or(0, Vec::len),
-        "unsavedChanges": doc.live.is_some(),
-        "warnings": doc.meta.warnings.clone().unwrap_or_default(),
+fn can_mute(c: &DspiCore) -> bool {
+    c.device_manager.device().is_some_and(|d| d.implements_set(&vc::ROUTE::USER_MUTE) != Some(false))
+}
+
+/// Back up the connected device in the background. `app_version` goes in the
+/// file. False if a run is going or no core.
+///
+/// The result (`dspi_backup_result_json`) is
+/// `{"kind":"backup","ok":true,"document":"<file text>","presetCount":n,"problem":".."|null}`
+/// (`problem`: the device could not be put back quite as it was) or, when
+/// there is no backup, `{"kind":"backup","ok":false,"message":"..","lockRefused":bool,"cancelled":bool}`.
+#[no_mangle]
+pub extern "C" fn dspi_backup_start_capture(core: *mut FfiCore, app_version: *const c_char) -> bool {
+    let version = c_str(app_version).unwrap_or(env!("CARGO_PKG_VERSION")).to_string();
+    start(core, Kind::Backup, move |a, job| match backup::capture(a, &version, &job.cancel, &job.progress) {
+        Ok(done) => json!({
+            "kind": "backup", "ok": true, "document": document::serialize(&done.document),
+            "presetCount": done.document.presets.len(), "problem": done.problem,
+        }),
+        Err(e) => json!({
+            "kind": "backup", "ok": false, "message": e.message, "lockRefused": e.lock_refused, "cancelled": e.cancelled,
+        }),
     })
 }
 
@@ -202,9 +204,8 @@ fn backup_ok(doc: &BackupDocument) -> Value {
 /// or the text is not a backup (`dspi_backup_inspect_json` says why).
 ///
 /// The result is `{"kind":"restore","lockRefused","completed","cancelled",
-/// "abortReason","wroteAnything","presetsRestored":[..],"presetsRemoved":[..],
-/// "presetSkips":[..],"skipped":[..],"failed":[..],"notes":[..],"hasProblems",
-/// "lastRefusal","retryHint"}`.
+/// "aborted":".."|null,"muted","wroteAnything","presetsRestored":[..],
+/// "presetsRemoved":[..],"settingsRestored":[..],"settingsPutBack":".."|null,"skipped":[..],"lastRefusal"}`.
 #[no_mangle]
 pub extern "C" fn dspi_backup_start_restore(core: *mut FfiCore, json: *const c_char, options: u32) -> bool {
     let Some(text) = c_str(json) else { return false };
@@ -224,14 +225,14 @@ pub extern "C" fn dspi_backup_start_restore(core: *mut FfiCore, json: *const c_c
         if let Value::Object(m) = &mut v {
             m.insert("kind".into(), json!("restore"));
             m.insert("lastRefusal".into(), json!(crate::link::client::lock::refusal_message()));
-            m.insert("retryHint".into(), json!(crate::backup::devio_retry_hint()));
         }
         v
     })
 }
 
 /// Ask a running backup or restore to stop at its next step. A backup still
-/// puts the device back as it was; a restore finishes the step it is on.
+/// puts the device back as it was; so does a restore, but for the presets it
+/// has already saved.
 #[no_mangle]
 pub extern "C" fn dspi_backup_cancel(core: *mut FfiCore) {
     if let Some(j) = job(core) {
@@ -293,91 +294,73 @@ pub extern "C" fn dspi_backup_shutdown(core: *mut FfiCore) {
 /// file's text; `core` (may be null) is the device it would go to.
 ///
 /// `{"ok":false,"message":".."}` when it is not a backup this build reads,
-/// else `{"ok":true,"meta":{savedUtc,appVersion,firmwareVersion,platform,
-/// serial,deviceName,wireFormatVersion},"serialTail":"..","presetCount":n|null,
-/// "available":{"presets","removePresets","hardwareIo","deviceSettings",
-/// "controlSurfaces","controlInterfaces","wireless"},"deviceFirmware":"..",
-/// "devicePlatform":"..","firmwareNewer":bool,"platformDiffers":bool}`.
+/// else `{"ok":true,"meta":{savedUtc,firmwareVersion,platform},"presetCount":n,
+/// "newerSchema":bool,"available":{"presets","removePresets","hardwareIo",
+/// "deviceSettings","controlSurfaces","controlInterfaces","wireless"},
+/// "unsavedInFile":bool,"platformDiffers":bool,"firmwareDiffers":bool,
+/// "devicePlatform":"..","soundChanged":bool,"canMute":bool}`.
 #[no_mangle]
 pub extern "C" fn dspi_backup_inspect_json(core: *mut FfiCore, json: *const c_char, out_buf: *mut c_char, buf_len: u32) -> u32 {
     let text = c_str(json).unwrap_or("");
-    let device = if core.is_null() {
-        None
+    let target = if core.is_null() {
+        Target::default()
     } else {
         with_core(core, |c| {
-            c.device_manager.device().map(|_| (firmware_text(&c.state), c.state.platform_name().to_string()))
+            c.poll_save_state();
+            Target {
+                platform: c.state.platform_name().to_string(),
+                firmware: firmware_text(&c.state),
+                sound_changed: c.sound_changed(),
+                can_mute: can_mute(c),
+            }
         })
     };
-    write_json(Some(inspect(text, device)), out_buf, buf_len)
+    write_json(Some(inspect(text, &target)), out_buf, buf_len)
+}
+
+/// The device a file would go to.
+#[derive(Default)]
+pub struct Target {
+    pub platform: String,
+    pub firmware: String,
+    pub sound_changed: bool,
+    pub can_mute: bool,
 }
 
 /// `dspi_backup_inspect_json` without the C strings.
-pub fn inspect(text: &str, device: Option<(Option<String>, String)>) -> Value {
+pub fn inspect(text: &str, target: &Target) -> Value {
     let doc = match document::deserialize(text) {
         Ok(d) => d,
         Err(message) => return json!({ "ok": false, "message": message }),
     };
-    let m = &doc.meta;
-    let any_preset_doc = doc.presets.iter().flatten().any(|p| p.document.is_some());
-    let serial_tail = m.serial.as_deref().map(|s| {
-        let chars: Vec<char> = s.chars().collect();
-        chars[chars.len().saturating_sub(8)..].iter().collect::<String>()
-    });
-    let (device_fw, device_platform) = device.clone().unwrap_or((None, String::new()));
-    let firmware_newer = match (m.firmware_version.as_deref().and_then(parse_firmware), device_fw.as_deref().and_then(parse_firmware)) {
-        (Some(b), Some(d)) => b > d,
-        _ => false,
+    let (m, d) = (&doc.meta, &doc.device);
+    let differs = |saved: &Option<String>, now: &str| {
+        saved.as_deref().is_some_and(|s| !s.is_empty() && !now.is_empty() && !s.eq_ignore_ascii_case(now))
     };
-    let platform_differs = device.is_some()
-        && m.platform.as_deref().is_some_and(|p| !p.is_empty() && !device_platform.is_empty() && p != device_platform);
+    let count = plan::preset_order(&doc).len();
+    let settings = d.name.is_some() || d.input_source_names.is_some() || d.save_policy.is_some() || d.output_latency_id.is_some()
+        || doc.lg_sound_sync().is_some() || doc.master_volume_db().is_some();
     json!({
         "ok": true,
-        "meta": {
-            "savedUtc": m.saved_utc,
-            "appVersion": m.app_version,
-            "firmwareVersion": m.firmware_version,
-            "platform": m.platform,
-            "serial": m.serial,
-            "deviceName": m.device_name,
-            "wireFormatVersion": m.wire_format_version,
-        },
-        "serialTail": serial_tail,
-        // Presets that carry a document (Windows counts those for the label)
-        "presetCount": doc.presets.as_ref().map(|p| p.iter().filter(|x| x.document.is_some()).count()),
+        "meta": { "savedUtc": m.saved_utc, "firmwareVersion": m.firmware_version, "platform": m.platform },
+        "presetCount": count,
+        "newerSchema": doc.is_newer(),
         "available": {
-            "presets": doc.presets.is_some() || doc.directory.is_some() || doc.live.is_some(),
-            "removePresets": doc.presets.is_some(),
-            "hardwareIo": doc.live.is_some() || any_preset_doc,
-            "deviceSettings": doc.device_settings.is_some(),
+            "presets": count > 0 || doc.unsaved.is_some() || d.startup_mode.is_some() || d.default_slot.is_some(),
+            "removePresets": count > 0,
+            "hardwareIo": doc.wiring().is_some() || d.dac_mute.is_some(),
+            "deviceSettings": settings,
             "controlSurfaces": doc.control_surfaces.is_some(),
             "controlInterfaces": doc.control_interfaces.is_some(),
             "wireless": doc.wireless.is_some(),
         },
-        "deviceFirmware": device_fw,
-        "devicePlatform": device_platform,
-        "firmwareNewer": firmware_newer,
-        "platformDiffers": platform_differs,
+        "unsavedInFile": doc.unsaved.is_some(),
+        "platformDiffers": differs(&m.platform, &target.platform),
+        "firmwareDiffers": differs(&m.firmware_version, &target.firmware),
+        "devicePlatform": target.platform,
+        "soundChanged": target.sound_changed,
+        "canMute": target.can_mute,
     })
-}
-
-/// "1.1.7", "1.1.7 beta 3", "1.1.7-beta3", "1.1.6 early beta" as a sortable
-/// key: a release sorts above its betas, an early beta below numbered ones.
-pub fn parse_firmware(s: &str) -> Option<(u32, u32, u32, i64)> {
-    let s = s.trim();
-    let (version, rest) = match s.find(|c: char| c == ' ' || c == '-') {
-        Some(i) => (&s[..i], s[i..].trim_start_matches(['-', ' ']).trim()),
-        None => (s, ""),
-    };
-    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
-    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0));
-    let beta = if rest.is_empty() {
-        i64::MAX
-    } else if rest.starts_with("early") {
-        -1
-    } else {
-        rest.trim_start_matches("beta").trim().parse::<i64>().ok()?
-    };
-    Some((major, minor, patch, beta))
 }
 
 #[cfg(test)]
@@ -419,23 +402,22 @@ mod tests {
         assert!(read(|b, n| dspi_backup_result_json(core, b, n)).is_none());
 
         let version = CString::new("1.2.3").unwrap();
-        assert!(dspi_backup_start_capture(core, version.as_ptr(), 0));
-        assert!(!dspi_backup_start_capture(core, version.as_ptr(), 0), "one run at a time");
+        assert!(dspi_backup_start_capture(core, version.as_ptr()));
+        assert!(!dspi_backup_start_capture(core, version.as_ptr()), "one run at a time");
         let progress = read(|b, n| dspi_backup_progress_json(core, b, n)).unwrap();
         assert_eq!(progress["kind"], "backup");
         let result = wait_done(core);
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["presetCount"], 3);
-        assert_eq!(result["unsavedChanges"], false);
         let file = result["document"].as_str().unwrap().to_string();
-        assert!(file.contains("\"appVersion\": \"1.2.3\""));
+        assert!(file.contains("\"appVersion\" : \"1.2.3\""));
 
         let text = CString::new(file.clone()).unwrap();
         let inspected = read(|b, n| dspi_backup_inspect_json(core, text.as_ptr(), b, n)).unwrap();
         assert_eq!(inspected["ok"], true);
         assert_eq!(inspected["presetCount"], 3);
         assert_eq!(inspected["available"]["controlSurfaces"], false);
-        assert_eq!(inspected["firmwareNewer"], false);
+        assert_eq!(inspected["firmwareDiffers"], false);
 
         let junk = CString::new("{}").unwrap();
         assert!(!dspi_backup_start_restore(core, junk.as_ptr(), DSPI_BACKUP_RESTORE_ALL));
@@ -458,7 +440,7 @@ mod tests {
         let (f, c) = Fake::new(fake::three_presets());
         let core = Box::into_raw(Box::new(FfiCore { inner: c }));
         let version = CString::new("1").unwrap();
-        assert!(dspi_backup_start_capture(core, version.as_ptr(), 0));
+        assert!(dspi_backup_start_capture(core, version.as_ptr()));
         dspi_backup_shutdown(core);
         assert!(!dspi_backup_running(core));
         // Put back as it was, whatever step the cancel caught.
@@ -479,40 +461,36 @@ mod tests {
         std::panic::set_hook(prev);
         assert_eq!(result["kind"], "restore");
         assert_eq!(result["crashed"], true);
-        assert_eq!(result["message"], "step blew up");
+        assert_eq!(result["aborted"], "step blew up");
         // The lock was poisoned by the panic; the next call takes it back.
         assert!(crate::with_core(core, |c| c.device_manager.device().is_some()));
-        assert!(dspi_backup_start_capture(core, CString::new("1").unwrap().as_ptr(), 0));
+        assert!(dspi_backup_start_capture(core, CString::new("1").unwrap().as_ptr()));
         assert_eq!(wait_done(core)["ok"], true);
         dspi_backup_shutdown(core);
         crate::dspi_core_free(core);
     }
 
     #[test]
-    fn firmware_versions_sort_as_releases() {
-        assert!(parse_firmware("1.1.7").unwrap() > parse_firmware("1.1.7 beta 3").unwrap());
-        assert!(parse_firmware("1.1.7-beta3").unwrap() == parse_firmware("1.1.7 beta 3").unwrap());
-        assert!(parse_firmware("1.1.6 early beta").unwrap() < parse_firmware("1.1.6 beta 1").unwrap());
-        assert!(parse_firmware("1.1.8 beta 1").unwrap() > parse_firmware("1.1.7").unwrap());
-        assert_eq!(parse_firmware("nonsense"), None);
-    }
-
-    #[test]
     fn inspect_reports_sections_and_provenance() {
-        let text = r#"{"schemaVersion":1,"meta":{"firmwareVersion":"1.1.8","platform":"RP2040","serial":"E66164084319A82B"},
+        let text = r#"{"schemaVersion":1,"meta":{"firmwareVersion":"1.1.8 beta 2","platform":"RP2040"},
                       "presets":[],"controlSurfaces":{"capsVersion":24}}"#;
-        let v = inspect(text, Some((Some("1.1.7 beta 3".into()), "RP2350".into())));
+        let target = Target { platform: "RP2350".into(), firmware: "1.1.7-beta4".into(), sound_changed: true, can_mute: true };
+        let v = inspect(text, &target);
         assert_eq!(v["ok"], true);
+        assert_eq!(v["meta"]["firmwareVersion"], "1.1.8-beta2");
         assert_eq!(v["presetCount"], 0);
-        assert_eq!(v["serialTail"], "4319A82B");
-        assert_eq!(v["available"]["presets"], true);
+        assert_eq!(v["available"]["removePresets"], false);
         assert_eq!(v["available"]["hardwareIo"], false);
         assert_eq!(v["available"]["controlSurfaces"], true);
         assert_eq!(v["available"]["wireless"], false);
-        assert_eq!(v["firmwareNewer"], true);
-        assert_eq!(v["platformDiffers"], true);
-        let bad = inspect("{\"schemaVersion\":1}", None);
+        for key in ["platformDiffers", "firmwareDiffers", "soundChanged", "canMute"] {
+            assert_eq!(v[key], true, "{key}");
+        }
+        let newer = inspect(r#"{"schema":7,"presets":[{"slot":0,"document":{}}]}"#, &Target::default());
+        assert_eq!((newer["newerSchema"].as_bool(), newer["presetCount"].as_u64()), (Some(true), Some(1)));
+        assert_eq!(newer["firmwareDiffers"], false);
+        let bad = inspect("{\"schemaVersion\":1}", &Target::default());
         assert_eq!(bad["ok"], false);
-        assert_eq!(bad["message"], "Not a valid device backup: no device settings found.");
+        assert_eq!(bad["message"], "Not a valid DSPi backup file: no backup data found.");
     }
 }

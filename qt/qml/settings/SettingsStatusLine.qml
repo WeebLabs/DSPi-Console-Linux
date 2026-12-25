@@ -12,7 +12,7 @@ Row {
     width: parent ? parent.width : 400
     Icon {
         id: mark
-        name: line.error ? "warning" : "chev-right"
+        name: line.error ? "warning" : "check-circle"
         size: 15
         color: isMacOS ? (line.error ? MacColors.orange : MacColors.green) : line.error ? "#ff9f0a" : "#32d74b"
         anchors.verticalCenter: parent.verticalCenter

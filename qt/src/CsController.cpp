@@ -2,6 +2,7 @@
 #include "DSPiBridge.h"
 
 #include <QJSEngine>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
@@ -19,13 +20,15 @@ CsController::CsController(DSPiBridge *bridge, QObject *parent)
     connect(&m_displayPoll, &QTimer::timeout, this, [this]() {
         if (!m_bridge->deviceFlowRunning() && !queued("displayStatus")) apply({ { "op", "displayStatus" } });
     });
-    // A running macro pushes nothing, so follow it until it ends (with a ceiling:
-    // steps can carry minute-long delays); finishJob stops it
-    m_macroPoll.setInterval(250);
-    connect(&m_macroPoll, &QTimer::timeout, this, [this]() {
-        if (m_bridge->deviceFlowRunning() || queued("refreshStatus")) return;
-        if (++m_macroPolls >= 120) { m_macroPoll.stop(); return; }
-        apply({ { "op", "refreshStatus" } });
+    // Run counts, the queue and a bound arm switch change without a notification
+    m_runsPoll.setInterval(1000);
+    connect(&m_runsPoll, &QTimer::timeout, this, &CsController::readRuns);
+    // A running automation pushes no progress, so follow it until it ends (with
+    // a ceiling: steps can carry minute-long delays); finishJob stops it
+    m_runPoll.setInterval(250);
+    connect(&m_runPoll, &QTimer::timeout, this, [this]() {
+        if (++m_runPolls >= 120) m_runPoll.stop();
+        readRuns();
     });
 
     // The catalogue needs no device
@@ -36,14 +39,20 @@ CsController::CsController(DSPiBridge *bridge, QObject *parent)
     onDeviceChanged();
 }
 
-bool CsController::unsaved() const {
-    return m_model.value("status").toMap().value("dirty").toBool();
-}
-
 void CsController::setWatchDisplay(bool on) {
     if (on == m_displayPoll.isActive()) return;
     if (on && supported()) m_displayPoll.start(); else m_displayPoll.stop();
     emit watchDisplayChanged();
+}
+
+void CsController::setWatchRuns(bool on) {
+    if (on == m_runsPoll.isActive()) return;
+    if (on && supported()) { readRuns(); m_runsPoll.start(); } else m_runsPoll.stop();
+    emit watchRunsChanged();
+}
+
+void CsController::readRuns() {
+    if (!m_bridge->deviceFlowRunning() && !queued("autoStatus")) apply({ { "op", "autoStatus" } });
 }
 
 void CsController::setBluetoothAvailable(bool on) {
@@ -62,16 +71,19 @@ void CsController::onDeviceChanged() {
     // ignored when it ends
     m_generation++;
     m_queue.clear();
-    m_macroPoll.stop();
+    m_runPoll.stop();
+    setWatchRuns(false);
     m_displayPoll.stop();
     m_model.clear();
     m_snapshot.clear();
     m_displayState.clear();
     m_auxLive.clear();
+    m_runs.clear();
     m_revision++;
     emit changed();
     emit displayStateChanged();
     emit auxLiveChanged();
+    emit runsChanged();
     emit reloaded();
     if (!usable) return;
     QTimer::singleShot(0, this, [this, serial]() {
@@ -82,6 +94,16 @@ void CsController::onDeviceChanged() {
 void CsController::refresh() {
     if (!m_bridge->connected() || queued("refresh")) return;
     apply({ { "op", "refresh" } });
+}
+
+// The device announces no change another console makes to its controls: the
+// page reads them again when it opens, as macOS does
+void CsController::reread() {
+    if (!supported() || !m_bridge->connected() || queued("refresh")) return;
+    Job job;
+    job.ops = { QVariantMap { { "op", "refresh" } } };
+    job.follow = true;
+    enqueue(job);
 }
 
 void CsController::resync() {
@@ -95,7 +117,8 @@ void CsController::shutdown() {
     m_queue.clear();
     m_current = Job();
     m_displayPoll.stop();
-    m_macroPoll.stop();
+    m_runsPoll.stop();
+    m_runPoll.stop();
 }
 
 // Re-read the core's snapshot; tell the pages only if something changed
@@ -110,7 +133,29 @@ void CsController::reload() {
     QJsonObject obj = QJsonDocument::fromJson(buf).object();
     QJsonObject display = obj.value("display").toObject();
     const QVariantMap state = display.take("status").toObject().toVariantMap();
-    if (!display.isEmpty()) obj["display"] = display;
+    // What is still on its way there counts: a page read back after one edit
+    // must not undo the newer one waiting behind it
+    auto overlay = [&display](const Job &j) {
+        for (const QVariant &v : j.ops) {
+            const QJsonObject op = QJsonObject::fromVariantMap(v.toMap());
+            const QString kind = op.value("op").toString();
+            if (kind == "displayConfig") {
+                display["config"] = op.value("config");
+            } else if (kind == "displayPage") {
+                QJsonArray pages = display.value("pages").toArray();
+                const int i = op.value("index").toInt();
+                if (i >= 0 && i < pages.size()) {
+                    pages[i] = op.value("page");
+                    display["pages"] = pages;
+                }
+            }
+        }
+    };
+    if (!display.isEmpty()) {
+        if (m_inFlight && m_currentGeneration == m_generation) overlay(m_current);
+        for (const Job &j : m_queue) overlay(j);
+        obj["display"] = display;
+    }
     if (state != m_displayState) {
         m_displayState = state;
         emit displayStateChanged();
@@ -119,6 +164,11 @@ void CsController::reload() {
     if (aux != m_auxLive) {
         m_auxLive = aux;
         emit auxLiveChanged();
+    }
+    const QVariantMap runs = obj.take("runs").toObject().toVariantMap();
+    if (runs != m_runs) {
+        m_runs = runs;
+        emit runsChanged();
     }
     const QByteArray snapshot = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     if (snapshot == m_snapshot) return;
@@ -160,14 +210,6 @@ void CsController::sendOnly(const QVariantMap &op) {
     enqueue(job);
 }
 
-void CsController::save() {
-    apply({ { "op", "save" } });
-}
-
-void CsController::revert() {
-    apply({ { "op", "revert" } });
-}
-
 // A kind already waiting its turn (not the one running)
 bool CsController::queued(const QString &kind) const {
     for (const Job &j : m_queue)
@@ -197,6 +239,7 @@ void CsController::enqueue(Job job) {
                     j.ops = job.ops;
                     j.quiet = job.quiet;
                     if (job.callback.isCallable() || !j.callback.isCallable()) j.callback = job.callback;
+                    showDisplayEdits();
                     return;
                 }
             }
@@ -204,6 +247,26 @@ void CsController::enqueue(Job job) {
     }
     m_queue.append(job);
     pump();
+    showDisplayEdits();
+}
+
+static bool isDisplayEdit(const QVariantMap &op) {
+    const QString kind = op.value("op").toString();
+    return kind == "displayConfig" || kind == "displayPage";
+}
+
+// The pages show a display edit at once: the next one builds on it, before
+// the device has answered
+void CsController::showDisplayEdits() {
+    for (const Job &j : m_queue)
+        if (j.ops.size() == 1 && isDisplayEdit(j.ops.first().toMap())) { reload(); return; }
+    if (m_inFlight && m_current.ops.size() == 1 && isDisplayEdit(m_current.ops.first().toMap())) reload();
+}
+
+// What Undo goes back over; the rest reads, or switches an output
+static bool isEdit(const QVariantMap &op) {
+    static const QStringList kinds { "binding", "name", "ir", "macro", "automation", "displayConfig", "displayPage" };
+    return kinds.contains(op.value("op").toString());
 }
 
 // The next queued job, on a pool worker: the core's lock is taken only to
@@ -211,7 +274,10 @@ void CsController::enqueue(Job job) {
 void CsController::pump() {
     if (m_inFlight || m_queue.isEmpty() || m_shutDown) return;
     m_current = m_queue.takeFirst();
+    for (const QVariant &v : m_current.ops)
+        if (isEdit(v.toMap())) { emit aboutToEdit(); break; }
     m_inFlight = true;
+    emit busyChanged();
     QList<QByteArray> ops;
     for (const QVariant &v : m_current.ops)
         ops.append(QJsonDocument(QJsonObject::fromVariantMap(v.toMap())).toJson(QJsonDocument::Compact));
@@ -248,6 +314,7 @@ void CsController::finishJob(quint64 generation, const QVariantList &results) {
     m_current = Job();
     if (generation != m_generation || m_shutDown) {
         pump();
+        if (!m_inFlight) emit busyChanged();
         return;
     }
     if (!job.quiet) reload();
@@ -257,20 +324,20 @@ void CsController::finishJob(quint64 generation, const QVariantList &results) {
         const QVariantMap r = results.at(i).toMap();
         last = r;
         const QString kind = op.value("op").toString();
-        // A binding change, save or revert moves pins; forced, since a Control
-        // Surfaces busy state is not part of the pin generation (macOS)
-        if (kind == "binding" || kind == "save" || kind == "revert")
+        // A binding change moves pins; forced, since a Control Surfaces busy
+        // state is not part of the pin generation (macOS)
+        if (kind == "binding")
             m_bridge->refreshPinMap(true);
         if (kind == "macroFire" && r.value("ok").toBool()) {
-            m_macroPolls = 0;
-            m_macroPoll.start();
+            m_runPolls = 0;
+            m_runPoll.start();
         }
-        if (kind == "refreshStatus" && m_macroPoll.isActive()
-            && m_model.value("ext").toMap().value("macroRunning").toInt() == 0xFF)
-            m_macroPoll.stop();
-        if (kind == "revert") emit reloaded();
+        if (kind == "autoStatus" && m_runPoll.isActive() && m_runs.value("running").toInt() == 0xFF)
+            m_runPoll.stop();
         if (kind == "refresh") {
-            if (r.value("ok").toBool()) {
+            if (job.follow) {
+                // The pages follow what changed; edits in progress stay
+            } else if (r.value("ok").toBool()) {
                 emit reloaded();
             } else {
                 // Trouble on the link rather than missing support: read
@@ -281,6 +348,7 @@ void CsController::finishJob(quint64 generation, const QVariantList &results) {
     }
     deliver(job.callback, last);
     pump();
+    if (!m_inFlight) emit busyChanged();
 }
 
 void CsController::deliver(const QJSValue &callback, const QVariantMap &result) {
@@ -289,7 +357,8 @@ void CsController::deliver(const QJSValue &callback, const QVariantMap &result) 
     cb.call({ m_engine->toScriptValue(result) });
 }
 
-void CsController::onNotified(bool aux, bool learn) {
+void CsController::onNotified(bool aux, bool learn, bool automation) {
+    if (automation) readRuns();
     if (aux) reload();
     if (learn) {
         reload();
@@ -316,17 +385,18 @@ QString CsController::statusMessage(int code) const {
     case 0x19: return "This PWM pin conflicts with another dimmable LED or output";
     case 0x1A: return "Another button already uses this GPIO and gesture";
     case 0x1B: return "The device was busy; please try again";
-    case 0x1C: return "The device could not write to flash";
     case 0x1D: return "Another slot already holds the IR receiver (one per device)";
     case 0x1E: return "Add an IR receiver before learning a remote button";
-    case 0x1F: return "That group is empty, missing, or holds the wrong kind of channel";
-    case 0x20: return "Invalid macro or step count";
-    case 0x21: return "A macro step isn't valid";
+    case 0x20: return "The automation or its number of actions isn't valid";
+    case 0x21: return "An action of the automation isn't valid";
     case 0x22: return "Another slot already holds the display (one per device)";
     case 0x23: return "SDA and SCL must be an even/odd GPIO pair on the same I2C bus";
     case 0x24: return "That I2C bus belongs to the I2C control interface";
     case 0x25: return "That display page isn't valid";
     case 0x26: return "The target isn't an auxiliary output, or a level control needs a dimmable one";
-    default:   return "Failed to apply the binding";
+    case 0x27: return "A trigger or condition isn't valid on this device";
+    case 0x28: return "Not run: its conditions are not met right now";
+    case 0xFE: return "One of its actions can only be used over USB. Connect the DSPi by USB and try again";
+    default:   return "Failed to apply the change";
     }
 }

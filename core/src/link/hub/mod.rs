@@ -207,6 +207,7 @@ pub struct LinkHub {
     legacy: Mutex<Option<(u8, String)>>,
     refresh_pending: AtomicBool,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_restart: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     started_at: Instant,
 }
 
@@ -271,6 +272,7 @@ impl LinkHub {
             legacy: Mutex::new(None),
             refresh_pending: AtomicBool::new(false),
             on_change: Mutex::new(None),
+            on_restart: Mutex::new(None),
             started_at: clock.now(),
         });
         let w = Arc::downgrade(&hub);
@@ -295,6 +297,12 @@ impl LinkHub {
 
     /// Runs on attach, detach, session open and close, and registry changes
     /// (the advertiser and the settings UI refresh from it).
+    /// Told the serial of the attached board when a session sends it to its
+    /// bootloader.
+    pub fn set_on_restart(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self.on_restart.lock().unwrap() = Some(Arc::new(f));
+    }
+
     pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.on_change.lock().unwrap() = Some(Arc::new(f));
     }
@@ -349,14 +357,14 @@ impl LinkHub {
             Arc::clone(&self.clock),
             self.config.router.clone(),
         );
-        // Polls take their turn in the router like any command, so one can
-        // never land between the chunks of a bulk read.
+        // Over USB polls take their turn in the router like any command;
+        // over a wireless link they go beside it.
         let poll_router = router.clone();
-        let wait = self.config.router.bulk_timeout + Duration::from_secs(1);
+        let wait = self.config.router.ble_bulk_timeout + Duration::from_secs(1);
         let w_poll = self.weak.clone();
         let w_err = self.weak.clone();
         let scheduler = PollScheduler::new(
-            Arc::new(move |request: CmdRequest| poll_router.run(request, RouterSession::internal(), wait)),
+            Arc::new(move |request: CmdRequest| poll_router.run_poll(request, wait)),
             Arc::clone(&self.policy),
             Arc::new(move |session, slot, handle, payload| {
                 if let Some(h) = w_poll.upgrade() {
@@ -371,6 +379,7 @@ impl LinkHub {
             Arc::clone(&self.clock),
             self.config.poll.clone(),
         );
+        scheduler.set_max_requests_per_second(poll::max_requests_over(&info.link));
         let s2 = scheduler.clone();
         router.set_other_session_polls(Some(Arc::new(move |codes: &HashSet<u16>, excluding| s2.sessions_subscribed(codes, excluding))));
         {
@@ -444,22 +453,22 @@ impl LinkHub {
         slot.map(|s| s.info())
     }
 
-    /// True while the attached board's link was taken away for a failover
+    /// True while the attached board's link was taken away for a move
     /// and nothing replaced it yet.
     pub fn attached_link_is_empty(&self) -> bool {
         let slot = self.attachment.lock().unwrap().slot.clone();
         slot.is_some_and(|s| s.is_empty())
     }
 
-    /// Moves the attached board to another link (USB to Wi-Fi or back), or
-    /// takes its link away while a failover finds the other one (`None`).
+    /// Moves the attached board to another link (Wi-Fi to Bluetooth or
+    /// back, or to USB), or takes its link away while the other one is tried (`None`).
     /// The handle, router, polls and lock stay; commands queued for the old
     /// link answer NO_DEVICE. With a new link, clients get `device.changed`
     /// (its `link`) and RESYNC reason 1, and the snapshot is read again
     /// (macOS `LinkHub.switchLink`, spec 9.1.2). False, and nothing changes,
     /// when no board with `info.serial` is attached.
     pub fn switch_link(&self, link: Option<Arc<dyn HubDevice>>, info: HubDeviceInfo) -> bool {
-        let (slot, handle) = {
+        let (slot, handle, scheduler) = {
             let mut a = self.attachment.lock().unwrap();
             let Some(slot) = a.slot.clone() else { return false };
             if !a.serial.eq_ignore_ascii_case(&info.serial) {
@@ -468,12 +477,15 @@ impl LinkHub {
             // The new link's first event may follow a gap the old one never
             // delivered; the re-read below covers it.
             a.last_seq = None;
-            (slot, a.handle)
+            (slot, a.handle, a.scheduler.clone())
         };
         let back = link.is_some();
         slot.replace(link, info.clone());
         if !back {
             return true;
+        }
+        if let Some(s) = scheduler {
+            s.set_max_requests_per_second(poll::max_requests_over(&info.link));
         }
         self.registry.device_online(info);
         self.snapshot.invalidate();
@@ -946,6 +958,13 @@ impl LinkHub {
         let (Some(s), Some(router)) = (self.session(session), self.router_for(request.handle)) else {
             return done(fail(LinkStatus::NO_DEVICE));
         };
+        // Whoever sends it, the board drops to restart and is waited for.
+        if request.command_id() == cmd::SYS_ENTER_BOOTLOADER && request.direction == Direction::Set {
+            let told = self.on_restart.lock().unwrap().clone();
+            if let (Some(f), Some(info)) = (told, self.attached_info()) {
+                f(&info.serial);
+            }
+        }
         // The local UI fires bursts (a preset apply is dozens of writes) and
         // cannot retry a RATE_LIMITED, so it is not capped.
         let routed = RouterSession { id: s.id, role: s.role(), exempt_from_inflight_cap: s.id == session_ids::LOCAL };

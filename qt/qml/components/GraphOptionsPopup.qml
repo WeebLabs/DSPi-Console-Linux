@@ -175,9 +175,17 @@ PopoverWindow {
                     text: bridge.connected ? "This firmware has no spectrum analyser." : "Connect a DSPi to show its spectrum."
                 }
 
+                Text {
+                    textFormat: Text.PlainText
+                    visible: rta.supported && bridge.connected && pop.available.length === 0
+                    text: pop.sel.tap === 0 ? "No active inputs." : "No enabled outputs."
+                    font.pixelSize: 12
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
+                }
+
                 // Channel chips, two to a row
                 Grid {
-                    visible: rta.supported && bridge.connected
+                    visible: rta.supported && bridge.connected && pop.available.length > 0
                     width: parent.width
                     columns: 2
                     columnSpacing: 6
@@ -208,7 +216,7 @@ PopoverWindow {
                                     textFormat: Text.PlainText
                                     width: parent.width - 13
                                     elide: Text.ElideRight
-                                    text: bridge.channelName(chip.app)
+                                    text: (bridge.namesRevision, bridge.channelName(chip.app))
                                     font.pixelSize: 11
                                     font.weight: chip.on ? Font.DemiBold : Font.Normal
                                     color: isMacOS ? (chip.on ? MacColors.label : MacColors.secondaryLabel) : Qt.rgba(1, 1, 1, chip.on ? 0.95 : 0.7)

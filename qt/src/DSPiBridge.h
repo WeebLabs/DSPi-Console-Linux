@@ -2,6 +2,8 @@
 #define DSPIBRIDGE_H
 
 #include <QElapsedTimer>
+#include <QJSValue>
+#include <QJsonObject>
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
@@ -15,6 +17,7 @@ extern "C" {
 }
 
 class BodePlotItem; // forward
+class DeviceOperations;
 
 // The QML speaks stable app channel ids; the core speaks firmware wire
 // channel indices. App ids (same scheme as the Windows Console):
@@ -36,6 +39,8 @@ class DSPiBridge : public QObject
     // board this Console can drive (paged protocol); a 1.1.6 board is open
     // but never connected, so only the firmware update reaches it.
     Q_PROPERTY(bool deviceOpen READ deviceOpen NOTIFY statusChanged)
+    // A board is being opened and read; neither of the two above until it is
+    Q_PROPERTY(bool connecting READ connecting NOTIFY statusChanged)
     // The live settings differ from the active preset (the `*` after its name)
     Q_PROPERTY(bool presetDirty READ presetDirty NOTIFY presetDirtyChanged)
     // Why the last connection attempt failed ("" if it didn't)
@@ -47,9 +52,11 @@ class DSPiBridge : public QObject
     Q_PROPERTY(QString platformName READ platformName NOTIFY stateChanged)
     // Highest preamp the chip applies correctly: +18 dB on RP2040, +24 on RP2350
     Q_PROPERTY(float preampMaxDB READ preampMaxDB NOTIFY stateChanged)
-    Q_PROPERTY(int numChannels READ numChannels NOTIFY stateChanged)
     Q_PROPERTY(int numInputChannels READ numInputChannels NOTIFY stateChanged)
     Q_PROPERTY(int numOutputChannels READ numOutputChannels NOTIFY stateChanged)
+    // Bumped when a channel's name changed: what a binding that shows names
+    // depends on
+    Q_PROPERTY(int namesRevision READ namesRevision NOTIFY namesChanged)
     Q_PROPERTY(QString firmwareVersion READ firmwareVersion NOTIFY stateChanged)
     Q_PROPERTY(int compat READ compat NOTIFY stateChanged)
     Q_PROPERTY(QString compatMessage READ compatMessage NOTIFY stateChanged)
@@ -61,15 +68,14 @@ class DSPiBridge : public QObject
 
     // Volume
     Q_PROPERTY(float masterVolumeDB READ masterVolumeDB NOTIFY stateChanged)
-    Q_PROPERTY(int masterVolumeMode READ masterVolumeMode NOTIFY stateChanged)
     Q_PROPERTY(float userVolumeDB READ userVolumeDB NOTIFY stateChanged)
-    Q_PROPERTY(bool userMute READ userMute NOTIFY stateChanged)
 
     // Loudness
     Q_PROPERTY(bool loudnessEnabled READ loudnessEnabled NOTIFY stateChanged)
     Q_PROPERTY(float loudnessRefSPL READ loudnessRefSPL NOTIFY stateChanged)
     Q_PROPERTY(float loudnessIntensity READ loudnessIntensity NOTIFY stateChanged)
     Q_PROPERTY(int loudnessOutputMask READ loudnessOutputMask NOTIFY stateChanged)
+    Q_PROPERTY(bool loudnessTreble READ loudnessTreble NOTIFY stateChanged)
 
     // Crossfeed
     Q_PROPERTY(bool crossfeedEnabled READ crossfeedEnabled NOTIFY stateChanged)
@@ -82,7 +88,6 @@ class DSPiBridge : public QObject
     // CPU / Status
     Q_PROPERTY(int cpu0 READ cpu0 NOTIFY statusChanged)
     Q_PROPERTY(int cpu1 READ cpu1 NOTIFY statusChanged)
-    Q_PROPERTY(int clipFlags READ clipFlags NOTIFY statusChanged)
     Q_PROPERTY(int activeInputChannels READ activeInputChannels NOTIFY statusChanged)
 
     // Presets
@@ -91,7 +96,6 @@ class DSPiBridge : public QObject
     Q_PROPERTY(int presetStartupMode READ presetStartupMode NOTIFY stateChanged)
     Q_PROPERTY(int presetDefaultSlot READ presetDefaultSlot NOTIFY stateChanged)
     // 0 = output (pin/IO) config stored independently, 1 = saved with presets.
-    Q_PROPERTY(int outputConfigMode READ outputConfigMode NOTIFY stateChanged)
 
     // Input source / quick-access feature toggles
     Q_PROPERTY(int inputSource READ inputSource NOTIFY stateChanged)
@@ -101,7 +105,6 @@ class DSPiBridge : public QObject
     // Upmixer / subharmonic synth / tube modeller parameters, indexed by the
     // core's UPMIX_PARAM_* / SUBHARM_PARAM_* / TUBE_PARAM_* ids
     Q_PROPERTY(bool upmixSupported READ upmixSupported NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList upmixParams READ upmixParams NOTIFY stateChanged)
     // Both upmixer profiles: [{params: [18 by UPMIX_PARAM_*], routes: [7 x
     // {mask, trimDb, invert}]}]
     Q_PROPERTY(QVariantList upmixProfiles READ upmixProfiles NOTIFY stateChanged)
@@ -118,12 +121,23 @@ class DSPiBridge : public QObject
     // Hardware IO (Settings): every pin, type, clock, input and control
     // interface setting in one map, and the GPIOs a user may assign
     Q_PROPERTY(QVariantMap hardware READ hardware NOTIFY stateChanged)
+    // The operation the device is busy with ("savePreset", "importConfig",
+    // "moveOutputPins", ...; see DeviceOperations), "" when none: what would
+    // conflict with it waits. The progress is an import's, 0..1
+    Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
+    Q_PROPERTY(double operationProgress READ operationProgress NOTIFY operationProgressChanged)
+    // The rate the pipeline runs at now, in Hz (0: unknown), as of the last
+    // refreshRunningRate()
+    Q_PROPERTY(int runningRate READ runningRate NOTIFY runningRateChanged)
     // The board's pin map (dspi_pin_map_json): support, GPIOs, named claims
     // and each function's availability header. Changes only when the device's
     // pin generation moves or a sweep completes, with pinMapChanged alone.
     Q_PROPERTY(QVariantMap pinMap READ pinMap NOTIFY pinMapChanged)
-    // Hardware edits made in independent mode that Save Output Config would keep
-    Q_PROPERTY(bool hardwareUnsaved READ hardwareUnsaved NOTIFY stateChanged)
+    // The device's saving state, apart from stateChanged: the seconds to the
+    // next save move twice a second while `watchSaving` is on
+    Q_PROPERTY(QVariantMap saving READ saving NOTIFY savingChanged)
+    // Something on screen shows the countdown
+    Q_PROPERTY(bool watchSaving READ watchSaving WRITE setWatchSaving NOTIFY watchSavingChanged)
 
     // Volume leveller parameters
     Q_PROPERTY(float levellerAmount READ levellerAmount NOTIFY stateChanged)
@@ -143,7 +157,6 @@ class DSPiBridge : public QObject
     Q_PROPERTY(int psybassOutputMask READ psybassOutputMask NOTIFY stateChanged)
 
     // Core1
-    Q_PROPERTY(int core1Mode READ core1Mode NOTIFY stateChanged)
 
     // Transient notice (macOS DeviceRefusalNotice): a refused write, or
     // another outcome worth a few seconds in the status area
@@ -171,15 +184,22 @@ class DSPiBridge : public QObject
     Q_PROPERTY(QString remoteHubName READ remoteHubName NOTIFY linkSelectionChanged)
     // "via USB (Direct)" / "via Studio (Hub)": the route of the board in use
     Q_PROPERTY(QString routeLabel READ routeLabel NOTIFY linkSelectionChanged)
-    // The board in use is reached over Wi-Fi (its own UDP link, or a
-    // failover from USB): wired-only settings and firmware install are off
+    // The board in use is reached over Wi-Fi: wired-only settings and
+    // firmware install are off
     Q_PROPERTY(bool onWifi READ onWifi NOTIFY linkSelectionChanged)
+    // The same over Bluetooth, and either of the two
+    Q_PROPERTY(bool onBluetooth READ onBluetooth NOTIFY linkSelectionChanged)
+    Q_PROPERTY(bool onWireless READ onWireless NOTIFY linkSelectionChanged)
+    // The device's own link: "usb", "wifi" or "ble"; for a board on a hub,
+    // the hub's link to it
+    Q_PROPERTY(QString deviceLink READ deviceLink NOTIFY linkSelectionChanged)
     // RADIO.PRESENCE: the board has a radio (Settings > Wireless, Bluetooth)
     Q_PROPERTY(bool radioPresent READ radioPresent NOTIFY stateChanged)
     // RADIO.BT_CONFIG answers (the Bluetooth input exists) / its sink is on
     // (input source 7 is selectable)
     Q_PROPERTY(bool bluetoothSupported READ bluetoothSupported NOTIFY stateChanged)
-    Q_PROPERTY(bool bluetoothEnabled READ bluetoothEnabled NOTIFY stateChanged)
+    // A Bluetooth input whose settings this firmware can't take from here
+    Q_PROPERTY(bool bluetoothNeedsUpdate READ bluetoothNeedsUpdate NOTIFY stateChanged)
 
 public:
     explicit DSPiBridge(QObject *parent = nullptr);
@@ -188,11 +208,11 @@ public:
     // Property getters
     bool connected() const;
     bool deviceOpen() const;
+    bool connecting() const { return m_loading && !m_quietRetry; }
     QString selectedSerial() const;
     QStringList availableSerials() const;
     int inaccessibleDevices() const { return m_inaccessible; }
     QString platformName() const;
-    int numChannels() const;
     int numInputChannels() const;
     int numOutputChannels() const;
     QString firmwareVersion() const;
@@ -204,14 +224,13 @@ public:
     bool bypass() const;
 
     float masterVolumeDB() const;
-    int masterVolumeMode() const;
     float userVolumeDB() const;
-    bool userMute() const;
 
     bool loudnessEnabled() const;
     float loudnessRefSPL() const;
     float loudnessIntensity() const;
     int loudnessOutputMask() const;
+    bool loudnessTreble() const;
 
     bool crossfeedEnabled() const;
     int crossfeedPreset() const;
@@ -222,16 +241,13 @@ public:
 
     int cpu0() const;
     int cpu1() const;
-    int clipFlags() const;
-    int activeInputChannels() const;
+    int activeInputChannels() const { return liveInputCount(); }
 
     int activePresetSlot() const;
     int presetOccupied() const;
     int presetStartupMode() const;
     int presetDefaultSlot() const;
-    int outputConfigMode() const;
 
-    int core1Mode() const;
     QString noticeText() const { return m_noticeText; }
     QString noticeDetail() const { return m_noticeDetail; }
     int noticeLines() const { return m_noticeLines; }
@@ -256,7 +272,6 @@ public:
     // Upmixer v2 (two profiles, routes) on RP2350 from wire V35, the
     // spatializer on both platforms from V36 (macOS firmwareSupports*)
     bool upmixSupported() const { return usable() && state()->platform_id == 1 && state()->format_version >= 35; }
-    QVariantList upmixParams() const { return floatList(state()->upmix, UPMIX_PARAM_COUNT); }
     QVariantList upmixProfiles() const;
     bool spatialSupported() const { return usable() && state()->format_version >= 36; }
     QVariantList spatialParams() const;
@@ -304,7 +319,6 @@ public:
     // Inputs (input index)
     Q_INVOKABLE float inputPreampDB(int input) const;
     float preampMaxDB() const { return dspi_preamp_max_db(m_core); }
-    Q_INVOKABLE float channelDelayMS(int ch) const;
 
     // Outputs (output index)
     Q_INVOKABLE bool outputEnabled(int idx) const;
@@ -316,37 +330,34 @@ public:
     Q_INVOKABLE bool matrixRouting(int input, int output) const;
     Q_INVOKABLE float matrixGain(int input, int output) const;
     Q_INVOKABLE bool matrixInvert(int input, int output) const;
-    Q_INVOKABLE int outputPin(int physOut) const;
     Q_INVOKABLE int numPinOutputs() const;
 
     Q_INVOKABLE QString presetName(int slot) const;
     Q_INVOKABLE bool isPresetOccupied(int slot) const;
 
-    Q_INVOKABLE QVariantList magnitudeCurve(int ch);
 
     // Setters
-    Q_INVOKABLE void setPreamp(float db);
-    Q_INVOKABLE void sendPreampToDevice(float db);
-    Q_INVOKABLE void setInputPreamp(int input, float db, bool sendOnly = false);
+    // alone: an Alt drag, which leaves the channels linked with this one where
+    // they are. Where the link holds one value for all it has no effect.
+    Q_INVOKABLE void setInputPreamp(int input, float db, bool sendOnly = false, bool alone = false);
     Q_INVOKABLE void setBypass(bool en);
 
     Q_INVOKABLE void setMasterVolume(float db, bool sendOnly = false);
-    Q_INVOKABLE void setMasterVolumeMode(int mode);
-    Q_INVOKABLE int saveMasterVolume();
     Q_INVOKABLE void setUserVolume(float db, bool sendOnly = false);
-    Q_INVOKABLE void setUserMute(bool muted);
 
     Q_INVOKABLE void setFilter(int ch, int band, int type, float freq, float gain, float q);
+    // Another type for the band, keeping its frequency, Q and gain (macOS retyped)
+    Q_INVOKABLE void retypeBand(int ch, int band, int type);
     Q_INVOKABLE void setLinkwitzTransform(int ch, int band, float f0, float q0, float fp, float qp);
     Q_INVOKABLE void setBandBypass(int ch, int band, bool bypass);
     Q_INVOKABLE void setCrossover(int ch, int band, int type, float freq);
     Q_INVOKABLE void setCrossoverBypass(int ch, int band, bool bypass);
-    Q_INVOKABLE void setChannelDelay(int ch, float ms);
 
     Q_INVOKABLE void setLoudness(bool en);
     Q_INVOKABLE void setLoudnessRef(float spl, bool sendOnly = false);
     Q_INVOKABLE void setLoudnessIntensity(float pct, bool sendOnly = false);
     Q_INVOKABLE void setLoudnessOutputMask(int mask);
+    Q_INVOKABLE void setLoudnessTreble(bool en);
 
     Q_INVOKABLE void setCrossfeed(bool en);
     Q_INVOKABLE void setCrossfeedPreset(int p);
@@ -357,19 +368,19 @@ public:
 
     Q_INVOKABLE void setMatrixRoute(int input, int output, bool enabled, float gain, bool invert);
     Q_INVOKABLE bool setOutputEnable(int output, bool enabled);
-    Q_INVOKABLE void setOutputGain(int output, float db);
-    Q_INVOKABLE void sendOutputGainToDevice(int output, float db);
+    Q_INVOKABLE void setOutputGain(int output, float db, bool alone = false);
+    Q_INVOKABLE void sendOutputGainToDevice(int output, float db, bool alone = false);
     Q_INVOKABLE void setOutputMute(int output, bool muted);
-    Q_INVOKABLE void setOutputDelay(int output, float ms);
-    Q_INVOKABLE void sendOutputDelayToDevice(int output, float ms);
+    Q_INVOKABLE void setOutputDelay(int output, float ms, bool alone = false);
+    Q_INVOKABLE void sendOutputDelayToDevice(int output, float ms, bool alone = false);
     Q_INVOKABLE int setOutputPin(int output, int pin);
-    Q_INVOKABLE void setOutputConfigMode(int mode);
-    Q_INVOKABLE int saveOutputConfig();
 
     Q_INVOKABLE void setChannelName(int ch, const QString &name);
     Q_INVOKABLE void resetChannelNames();   // every channel back to its default name
 
-    Q_INVOKABLE int savePreset(int slot);
+    // These run on a worker, in the order asked; `done(status)` has the
+    // PRESET_* / FLASH_* status, 0xFF when the device left or did not answer
+    Q_INVOKABLE void savePreset(int slot, const QJSValue &done = QJSValue());
     bool presetDirty() const { return m_presetDirty; }
     QString connectionError() const { return m_connectionError; }
     // Drop the connection, rescan USB and reconnect (the same device if it's
@@ -380,19 +391,18 @@ public:
     Q_INVOKABLE void installUdevRule();
     // What differs from the active preset, one sentence each
     Q_INVOKABLE QStringList presetChanges() const;
-    Q_INVOKABLE int loadPreset(int slot);
-    Q_INVOKABLE int deletePreset(int slot);
-    Q_INVOKABLE int copyPreset(int fromSlot, int toSlot);
+    Q_INVOKABLE void loadPreset(int slot, const QJSValue &done = QJSValue());
+    Q_INVOKABLE void deletePreset(int slot, const QJSValue &done = QJSValue());
+    Q_INVOKABLE void copyPreset(int fromSlot, int toSlot, const QJSValue &done = QJSValue());
     Q_INVOKABLE void setPresetName(int slot, const QString &name);
     Q_INVOKABLE void setPresetStartup(int mode, int slot);
 
-    Q_INVOKABLE int saveParams();
-    Q_INVOKABLE int loadParams();
-    Q_INVOKABLE int factoryReset();
-    Q_INVOKABLE void enterBootloader();
+    Q_INVOKABLE void loadParams(const QJSValue &done = QJSValue());
+    // The sound back to its defaults, not saved; presets and device settings stay
+    Q_INVOKABLE void resetSound(const QJSValue &done = QJSValue());
+    // False when the request did not go out (another console holds the device)
+    Q_INVOKABLE bool enterBootloader();
 
-    Q_INVOKABLE void clearClips();
-    Q_INVOKABLE int checkCore1Conflict(int output);
 
     Q_INVOKABLE void scanDevices();
     Q_INVOKABLE void selectDevice(const QString &serial);
@@ -402,11 +412,15 @@ public:
     void adoptLinkSelection(const QVariantMap &sel, const QString &routeLabel, bool reattached = false);
     bool isRemote() const { return m_isRemote; }
     bool onWifi() const { return m_onWifi; }
+    bool onBluetooth() const { return m_onBluetooth; }
+    bool onWireless() const { return m_onWifi || m_onBluetooth; }
+    QString deviceLink() const;
     bool radioPresent() const { return usable() && state()->radio_present; }
     bool bluetoothSupported() const { return usable() && state()->bluetooth_supported; }
-    bool bluetoothEnabled() const { return usable() && state()->bluetooth_enabled; }
-    // The Wi-Fi link's status (dspi_wifi_status_json), from WifiController:
-    // follows the link kind, and ends a failover that found no Wi-Fi route
+    bool bluetoothNeedsUpdate() const { return usable() && state()->bluetooth_needs_update; }
+    // The wireless link's status (dspi_wifi_status_json), from
+    // WifiController: follows the link kind, and gives up a board that was
+    // expected back and did not come
     void setWifiStatus(const QVariantMap &status);
     // Bluetooth's switches were written: the input source list follows
     Q_INVOKABLE void refreshBluetoothConfig();
@@ -422,6 +436,8 @@ public:
     Q_INVOKABLE void setInputSource(int source);
 
     // Show a transient message where refusals show (macOS notice.show)
+    // An outcome that went well, neutral with a check mark
+    Q_INVOKABLE void showSuccess(const QString &text, int seconds = 3);
     Q_INVOKABLE void showNotice(const QString &text, const QString &detail = QString(), int seconds = 8, int lines = 1);
     // A command or flow refused because another console holds the device
     // lock: shown for a few seconds with a lock (macOS DeviceLock.notice)
@@ -458,15 +474,23 @@ public:
     Q_INVOKABLE void setPsybassOutputMask(int mask);
     // ── Hardware IO. Setters return the PIN_CONFIG_* status (255 = no reply)
     QVariantMap hardware() const;
-    bool hardwareUnsaved() const { return m_hardwareUnsaved; }
+    // How and when the device stores its settings (STORE.SAVE_STATE and
+    // friends): {supported, status (SAVE_STATUS_*), seconds, lastResult,
+    // policyMode, policySeconds, undoKind, undoSlot, ledMode, changesPredate,
+    // temporaryByAutomation, automaticText, temporaryText}
+    QVariantMap saving() const;
+    bool watchSaving() const { return m_watchSaving; }
+    void setWatchSaving(bool on);
     // ── Pin map (macOS PinMap / PinOwnership / PinPicker). The device owns
     // every pin rule; these read its answers.
     QVariantMap pinMap() const { return m_pinMap; }
+    int namesRevision() const { return m_namesRevision; }
     // A pin view appeared (on) or went away: while any is on screen the
     // refresh sweeps every function's availability
     Q_INVOKABLE void watchPinMap(bool on);
     Q_INVOKABLE void watchCsPins(int slot, bool on);
     // Re-read the map if its generation moved (force: whatever it says)
+    // on a worker, one at a time. pinMapChanged says when it is in
     Q_INVOKABLE void refreshPinMap(bool force = false);
     // Picker rows [{pin, enabled, note}] for an availability key ("output:0",
     // "pwm:1", "bck:0", "mck", "spdif:2", "i2s:0", "dac", "adatTx", "adatRx",
@@ -483,9 +507,8 @@ public:
     // "GPIO n is held by X; ..." from a fresh claim list; "" when nobody holds them
     Q_INVOKABLE QString pinConflict(int function, int index, const QVariantList &pins) const;
     // Move output data pins through the pin I/O routine (pins[slot], 255 =
-    // leave); resetRight restores the PWM right pins too. {problems, notes}
-    Q_INVOKABLE QVariantMap moveOutputPins(const QVariantList &pins, bool resetRight);
-    Q_INVOKABLE int setOutputPinR(int slot, int pin);
+    // leave); resetRight restores the PWM right pins too. done({problems, notes})
+    Q_INVOKABLE void moveOutputPins(const QVariantList &pins, bool resetRight, const QJSValue &done = QJSValue());
     Q_INVOKABLE void setPwmLevel(int slot, int level);
     // INPUT.SPDIF_RX_COUNT: how many S/PDIF inputs the block holds (1-4)
     Q_INVOKABLE int setSpdifRxCount(int count);
@@ -498,7 +521,6 @@ public:
     Q_INVOKABLE int setAdatOutEnabled(bool enabled);
     Q_INVOKABLE int setAdatOutPin(int pin);
     Q_INVOKABLE int setSpdifRxPin(int index, int pin);
-    Q_INVOKABLE int setSpdifInputEnabled(int index, bool enabled);
     Q_INVOKABLE int setI2sRxPin(int pair, int pin);
     Q_INVOKABLE int setI2sInputChannels(int channels);
     Q_INVOKABLE int setAdatInputEnabled(bool enabled);
@@ -519,12 +541,12 @@ public:
     Q_INVOKABLE void setI2c(bool enabled, int sdaPin, int sclPin, int address);
     Q_INVOKABLE void refreshCtrlIfaces();
     // Live readings for the pages that show them
-    Q_INVOKABLE QVariantMap fetchInputLock(int which);   // 0 I2S slave, 1 ADAT in
-    Q_INVOKABLE QVariantMap fetchAdatOutStatus();
-    Q_INVOKABLE QVariantMap fetchLgStatus();
-    Q_INVOKABLE int fetchInputRate();
+    // Read on a worker, then done(status), {} when the device did not answer
+    Q_INVOKABLE void fetchInputLock(int which, const QJSValue &done);   // 0 I2S slave, 1 ADAT in
+    Q_INVOKABLE void fetchAdatOutStatus(const QJSValue &done);
+    int runningRate() const { return m_runningRate; }
+    Q_INVOKABLE void refreshRunningRate();
 
-    Q_INVOKABLE void setUpmixParam(int id, float value, bool sendOnly = false);
     // Upmixer v2: any of the 18 parameters of either profile, one route,
     // a whole profile (a layout), and a fresh read when the window opens
     Q_INVOKABLE void setUpmixProfileParam(int profile, int id, float value, bool sendOnly = false);
@@ -535,7 +557,7 @@ public:
     // Stereo spatializer
     Q_INVOKABLE void setSpatialParam(int id, float value, bool sendOnly = false);
     Q_INVOKABLE void applySpatialConfig(bool enabled, int mode, int pairs, const QVariantList &floats);
-    // AC-3 / DTS decode settings (follow output_config_mode like the limiter)
+    // AC-3 / DTS decode settings (a device setting, like the limiter)
     Q_INVOKABLE void setDecodeConfig(bool enabled, int drc, int dialnorm);
     Q_INVOKABLE void refreshBitstreamStatus();
     // After anyone read the bitstream view into the core (Stats does)
@@ -545,24 +567,14 @@ public:
     Q_INVOKABLE void setTubeParam(int idx, float value, bool sendOnly = false);
     // Live readings, polled by the tool windows while they are open
     Q_INVOKABLE QVariantMap fetchUpmixStatus();
-    Q_INVOKABLE QVariant fetchSubharmHeadroom();          // dB, undefined on failure
+    Q_INVOKABLE void fetchSubharmHeadroom(const QJSValue &done);   // done(dB), 0 on failure
     Q_INVOKABLE QVariantList fetchSubharmMeter();         // 0..1 per output
 
     // Matrix helpers
     Q_INVOKABLE void directRouting();          // input k -> output k at 0 dB
     Q_INVOKABLE void clearRouting();           // disconnect all, keep gains/polarity
 
-    // Input stereo-pair links (IN1/2, IN3/4, ...). A linked pair mirrors
-    // preamp and filter edits. Every pair starts unlinked; links are
-    // remembered per device and pause while fewer inputs are live.
     Q_INVOKABLE int liveInputCount() const;
-    Q_INVOKABLE int pairPartner(int ch) const;     // the other input of ch's pair, or -1
-    Q_INVOKABLE bool pairAvailable(int ch) const;  // both inputs of the pair are live
-    Q_INVOKABLE bool isInputLinked(int ch) const;  // link set and pair live
-    Q_INVOKABLE int linkedPartner(int ch) const;   // partner while linked, else -1
-    Q_INVOKABLE bool inputPairMatches(int ch) const;
-    // keepCh: app id whose settings are copied onto the other input, or -1
-    Q_INVOKABLE void setInputLinked(int ch, bool linked, int keepCh);
 
     // Whole-list band operations (crossover = the XO tab of an output)
     Q_INVOKABLE void clearPeq(int ch);
@@ -576,6 +588,8 @@ public:
     Q_INVOKABLE float limiterRelease(int out) const;
     Q_INVOKABLE int limiterLinkGroup(int out) const;
     Q_INVOKABLE float limiterReduction(int out) const;   // dB, > 0 while limiting
+    // A gauge on screen: the gain reduction is read only for those
+    Q_INVOKABLE void watchLimiters(bool on) { m_limiterWatchers = qMax(0, m_limiterWatchers + (on ? 1 : -1)); }
     Q_INVOKABLE void setLimiterEnabled(int out, bool en);
     Q_INVOKABLE void setLimiterThreshold(int out, float db, bool sendOnly = false);
     Q_INVOKABLE void setLimiterRelease(int out, float ms, bool sendOnly = false);
@@ -592,13 +606,30 @@ public:
 
     // The core, for the spectrum analyser controller
     FfiCore *core() const { return m_core; }
+    // The core's state, for the other controllers
+    const DspState *state() const;
+    // A main output's slot that does not run. The first one keeps running,
+    // with no pin, while the switch is off
+    bool outputSlotStopped(int slot) const;
+    // Settings were written without the setters here: refresh what shows them
+    void settingsWritten();
 
     // For configuration and filter file imports
-    uint8_t inputLinks() const { return m_links; }
-    void restoreInputLinks(uint8_t links);
-    void markHardwareUnsaved();
     // Everything changed outside the setters: redraw from the core's state
     void refreshAll();
+    // Preset, import, pin and undo operations, one at a time on a worker
+    DeviceOperations *operations() const { return m_operations; }
+    QString operation() const;
+    double operationProgress() const;
+    // Call a QML callback, if there is one
+    void answer(const QJSValue &callback, const QJSValueList &args);
+    QJSValue scriptValue(const QVariantMap &map);
+    // The engine the callbacks come from (a context property has none itself)
+    void setScriptEngine(QJSEngine *engine) { m_engine = engine; }
+    // From DeviceOperations: an operation ended (its result was delivered),
+    // or the whole state was read again
+    void operationEnded();
+    void reloaded(const QJsonObject &result);
     // A device backup or restore holds the core (an apply keeps its lock for
     // up to ~0.5 s): the periodic reads wait until it ends rather than stall
     // the UI thread on the lock
@@ -616,6 +647,8 @@ public:
     bool channelBands(int ch, FilterParams *bands, FilterParams *xover, int *xoverCount) const;
     // dB the graph adds to the channel's curve (output gain, input preamp)
     float channelGainOffset(int ch) const;
+    // Bypass Master EQ switches this channel's bands off (inputs 1-2): its curve is flat
+    bool channelEqBypassed(int ch) const;
     // Mid-drag: device (and linked partner) only, no signals
     void sendBandLive(int ch, int band, const FilterParams &p);
     // Release: write the bands once, then refresh everything
@@ -631,6 +664,8 @@ public:
     Q_INVOKABLE void setChannelVisible(int ch, bool visible);
 
 signals:
+    void operationChanged();
+    void operationProgressChanged();
     void stateChanged();
     void statusChanged();
     void devicesChanged();
@@ -639,20 +674,31 @@ signals:
     // The signal generator started or stopped (on the device or elsewhere)
     void siggenNotified();
     void presetDirtyChanged();
+    void savingChanged();
+    void watchSavingChanged();
     // An aux output changed, or IR learning finished
-    void csNotified(bool aux, bool learn);
+    void csNotified(bool aux, bool learn, bool automation);
     // A batch of device notifications arrived (the Interrupt Monitor reads them)
     void notificationsArrived();
     void deviceArrived(const QString &serial);
     void deviceDeparted(const QString &serial);
     void magnitudesChanged();
-    // The input channel set changed (S/PDIF decoding started or stopped):
+    // The input channel set changed (S/PDIF decoding, the host's USB format):
     // the dashboard re-derives its curves, a channel page drops its snapshot
     void defaultVisibilityReset();
+    void runningRateChanged();
+    // An output was switched on or off, here or elsewhere
+    void outputEnableChanged(int output, bool enabled);
     void dacMuteApplied(bool accepted);
+    // An edit of this kind (HISTORY_*) is about to be sent: undo notes what
+    // the device holds first
+    void aboutToEdit(int kind);
+    // An accepted output count or switch change runs now, or never came
+    void outputBlockSettled(bool landed);
     void noticeChanged();
     void ctrlIfaceApplied(int which, int status);
     void pinMapChanged();
+    void namesChanged();
     // A value shown on the graph changed mid-drag (output gain): redraw
     // straight away, without the full stateChanged refresh
     void previewChanged();
@@ -670,25 +716,39 @@ private slots:
     void processNotifications();
 
 private:
+    friend class ChannelLinksController;   // the channel numbering
     static bool s_usbDisabled;
     bool m_isRemote = false;
     bool m_onWifi = false;             // the core's slot holds the Wi-Fi link
-    // The open board left USB and the Wi-Fi link is taking over: the
-    // selection (and its state) stays until the failover ends
-    bool m_failoverPending = false;
+    bool m_onBluetooth = false;        // or the Bluetooth one
+    // The board in use is restarting (or the computer slept) and expected
+    // back: the selection stays until it is, or the wait ends
+    QString m_awaited;
     quint64 m_stateEpoch = 0;          // dspi_state_epoch when the state was loaded
     void dropSelection();
+    void updateAvailable();
+    void pickUsbBoard();
     QVariantMap wifiStatus() const;
     QString m_remoteHubName, m_routeLabel;
+    QString m_hubLink;                 // the hub's link to the board
     QString m_linkKey;                 // what is loaded: "local:<serial>" / "<hub>:<serial>"
     bool m_loadOk = false;             // its state was read
     quint64 m_loadGeneration = 0;      // bumps on every load: stale async reads are dropped
-    bool m_statusInFlight = false;     // a remote meter read is running
+    bool m_statusInFlight = false;     // a meter read is running
+    int m_dacMuteEdit = 0;             // which DAC mute edit is being confirmed
     bool m_deviceFlowRunning = false;  // a backup or restore holds the core
     bool m_staleNotifications = false; // the next batch is what the run held back
-    bool m_loading = false;            // a worker reads a remote board's state
+    bool m_loading = false;            // a worker opens or reads the board
+    bool m_quietRetry = false;         // the poll tries a board again that did not open
+    QString m_unopened;                // that board
+    FfiJob *m_loadJob = nullptr;
     bool m_notifyDeferred = false;     // notifications waited for the gate above
     void endLoading();
+    void openBoard(const QString &serial, bool quiet);
+    void beginLoad(const QString &serial, bool worker);
+    void runLoad(FfiJob *job, bool opening, bool overNetwork);
+    void loaded(FfiJob *job, bool opening, quint64 generation);
+    void showNothingYet();
     // `read` false: a hub board whose session is not up yet (pairing): its
     // state arrives with the session, so nothing is read or reported now
     // `overNetwork`: a hub or Wi-Fi route, read on a worker
@@ -706,11 +766,16 @@ private:
     // Device notifications are applied at most every 30 ms (a turning
     // hardware knob sends many), each batch with one stateChanged
     QTimer *m_notifyTimer = nullptr;
-    bool m_hardwareUnsaved = false;
+    QTimer *m_heldTimer = nullptr;        // partner values held back during a local edit
+    QTimer *m_saveTimer = nullptr;        // the seconds to a save, while shown
+    QTimer *m_outputBlockTimer = nullptr; // an accepted slot count or switch not running yet
+    int m_outputBlockPolls = 0;
+    bool m_watchSaving = false;
+    bool m_linkDrag = false;
     bool m_presetDirty = false;
     QString m_connectionError;
     void updatePresetDirty();
-    int hardwareEdited(int status);   // marks unsaved edits, emits, returns status
+    int hardwareEdited(int status);   // emits, returns status
     QElapsedTimer m_lastNotify;
 
     // Magnitude caching (app ids)
@@ -721,7 +786,6 @@ private:
     // Channel visibility (app ids)
     bool m_channelVisible[kAppChannelCount];
 
-    const DspState *state() const;
     static QVariantList floatList(const float *v, int n);
     bool usable() const;              // connected to compatible firmware
     int wire(int appCh) const;        // app id -> wire channel, -1 if absent
@@ -729,17 +793,33 @@ private:
     int outputOf(int appCh) const;    // output index of an output app id, else -1
     int inputOf(int appCh) const;     // input index of an input app id, else -1
     void markAllDirty();
+    void syncBypassCurves();
+    void noteEnabledOutputs(bool announce);
+    uint32_t m_enabledOutputs = 0;      // as last announced by outputEnableChanged
+    int m_liveInputs = 2;               // as last shown by the default curves
+    // What this computer last played to the open USB board (HostAudioFormat),
+    // kept per board: 0 = never seen, or not a board on this computer
+    void readHostInputs();
+    int m_hostInputs = 0;
+    QString m_hostSerial, m_hostStream;
+    bool m_curvesBypassed = false;      // the cached input curves were computed bypassed
     void markDirty(int appCh);
+    void markLinkedDirty(int appCh);
+    void writeOutputGain(int output, float db, bool alone);
+    void writeOutputDelay(int output, float ms, bool alone);
+    void noteLinkDrag(bool active);
+    void savingUpdated();
+    void updateSavePoll();
+    void awaitOutputBlock();
+    void adoptStoredLinks();
     void computeCurve(int appCh);
 
     void applyFilter(int ch, int band, const FilterParams &p);
-    void copyInputSettings(int from, int to);
-    int pairIndex(int ch) const;                  // 0..3 for an input, else -1
-    void loadLinks();
-    void saveLinks();
-    uint8_t m_links = 0x00;                       // bit p: input pair p linked (none by default)
     float m_limiterGR[MAX_OUTPUTS] = {};
     qint64 m_lastClipMs[MAX_CHANNELS] = {};      // per wire channel, 0 = never
+    int m_limiterWatchers = 0;
+    QStringList m_namesShown;
+    int m_namesRevision = 0;
     int m_pollTick = 0;
     int m_decodeTick = 0;      // decimates the bitstream re-read (16 polls)
     bool m_wasDecoding = false;
@@ -792,10 +872,30 @@ private:
         quint64 generation = 0;
         bool busy(quint64 g) const { return inFlight && generation == g; }
     };
-    AsyncRead m_upmixRead, m_subharmRead, m_latencyRead;
+    AsyncRead m_pinRead;               // the pin map
+    int m_pinAgain = 0;                // asked for during a read: 1, or 2 forced
+    bool m_pinReport = false;          // say which pins the device replaced once it is in
+    void pinMapRead(uint32_t result);
+    AsyncRead m_upmixRead, m_subharmRead, m_latencyRead, m_rateRead;
+    int m_runningRate = 0;
     QVariantMap m_upmixStatus;          // the last upmixer telemetry read that way
     QVariantList m_subharmMeter;        // and the last synth meter
-    bool slowLink() const { return m_isRemote || m_onWifi; }
+    // One read of a kind at a time, on a worker; asked for again meanwhile, it
+    // reads once more. `then` gets the value here, for the same board only.
+    struct WorkerRead {
+        AsyncRead read;
+        bool again = false;
+    };
+    QHash<QString, WorkerRead> m_workerReads;
+    void readOnWorker(const QString &kind, std::function<QVariant()> fetch, std::function<void(const QVariant &)> then);
+    bool slowLink() const { return m_isRemote || onWireless(); }
+    // Reads that would wait on the device behind something else run on a worker
+    bool readsWait() const;
+    DeviceOperations *m_operations = nullptr;
+    QJSEngine *m_engine = nullptr;
+    // An operation or a flow changes the state: what follows it waits
+    bool stateHeld() const;
+    void runPresetOperation(const QJsonObject &op, const QJSValue &done);
     void latencyPolled(bool read, bool pending);
 };
 

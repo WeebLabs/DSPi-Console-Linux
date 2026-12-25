@@ -9,6 +9,7 @@ use log::{info, warn};
 use rusb::{Device as UsbDevice, GlobalContext};
 
 use crate::bandwriter::BandWriter;
+use crate::connect::{Opened, Openings, UsbOpen};
 use crate::notify::NotifyHub;
 use crate::protocol::{LEGACY_VENDOR_ID, PRODUCT_ID, VENDOR_ID};
 use crate::rta::{RtaHub, RtaWorker};
@@ -47,6 +48,14 @@ pub struct DeviceManager {
     remote: Option<(Arc<dyn Transport>, String)>,
     /// The serial of the USB board open (or to reopen when it comes back).
     usb_serial: Option<String>,
+    openings: Arc<Openings>,
+    /// The USB board being opened for the UI.
+    opening: Option<String>,
+    /// The USB board the UI is to open next (`wanted`).
+    wanted: Option<String>,
+    /// What the board spoke that goes on over USB, while it is opened there:
+    /// to the UI it stays connected (`hold`).
+    held: Option<ProtocolState>,
     /// A scripted board for the command-layer tests.
     #[cfg(test)]
     test_transport: Option<Arc<dyn Transport>>,
@@ -61,7 +70,7 @@ enum Probe {
 }
 
 /// True for a DSPi running current or pre-May-2026 firmware.
-fn is_dspi(vid: u16, pid: u16) -> bool {
+pub(crate) fn is_dspi(vid: u16, pid: u16) -> bool {
     pid == PRODUCT_ID && (vid == VENDOR_ID || vid == LEGACY_VENDOR_ID)
 }
 
@@ -81,6 +90,10 @@ impl DeviceManager {
             rta_worker: None,
             remote: None,
             usb_serial: None,
+            openings: Arc::default(),
+            opening: None,
+            wanted: None,
+            held: None,
             #[cfg(test)]
             test_transport: None,
         }
@@ -106,6 +119,11 @@ impl DeviceManager {
         if let Some(dev) = self.device() {
             self.rta_worker = Some(RtaWorker::start(dev, Arc::clone(&self.rta_hub)));
         }
+    }
+
+    /// Whether the analyser's worker belongs to the device in the slot.
+    pub fn rta_running(&self) -> bool {
+        self.rta_worker.is_some()
     }
 
     /// Refused writes waiting for the GUI.
@@ -140,19 +158,28 @@ impl DeviceManager {
         self.transport.as_ref().map(|t| Arc::clone(t) as Arc<dyn Transport>)
     }
 
-    /// A manager on the open remote board (a hub's or Wi-Fi) alone, sharing
-    /// this one's refusal queue, write order and band writer: for reading the
-    /// board's whole state without the core's lock (`dspi_fetch_all`). None
-    /// for a USB board, whose reads are quick.
-    pub(crate) fn remote_reader(&self) -> Option<DeviceManager> {
-        let (t, serial) = self.remote.as_ref()?;
+    /// A manager on the open board alone, sharing this one's refusal queue,
+    /// write order and band writer: for work on the board without the core's
+    /// lock (`jobs.rs`).
+    pub(crate) fn shared(&self) -> Option<DeviceManager> {
+        let t = self.transport()?;
+        let mut m = self.beside();
+        m.work_on(Some(t));
+        Some(m)
+    }
+
+    /// A manager with no board yet, sharing the same: for a `connect` job.
+    pub(crate) fn beside(&self) -> DeviceManager {
         let mut m = DeviceManager::new();
-        m.remote = Some((Arc::clone(t), serial.clone()));
-        m.selected_serial = Some(serial.clone());
         m.refusals = Arc::clone(&self.refusals);
         m.sequence = Arc::clone(&self.sequence);
         m.band_writer = Arc::clone(&self.band_writer);
-        Some(m)
+        m
+    }
+
+    /// The board a `connect` job works on.
+    pub(crate) fn work_on(&mut self, t: Option<Arc<dyn Transport>>) {
+        self.remote = t.map(|t| (t, String::new()));
     }
 
     /// The open USB board's transport only: what a hub may share.
@@ -166,6 +193,8 @@ impl DeviceManager {
     pub fn attach_remote(&mut self, transport: Arc<dyn Transport>, serial: &str) {
         self.rta_worker = None;
         self.remote = None;
+        // One being opened comes up for sharing only
+        (self.opening, self.wanted, self.held) = (None, None, None);
         if let Some(t) = &self.transport {
             t.set_local_delivery(false);
         }
@@ -203,7 +232,7 @@ impl DeviceManager {
 
     /// What the open board speaks (Unknown when none is open).
     pub fn protocol(&self) -> ProtocolState {
-        self.transport().map(|t| t.protocol()).unwrap_or(ProtocolState::Unknown)
+        self.transport().map(|t| t.protocol()).or(self.held).unwrap_or(ProtocolState::Unknown)
     }
 
     /// This console's session on the open link, for echo suppression.
@@ -281,87 +310,130 @@ impl DeviceManager {
     }
 
     /// Select and open a specific device by serial number, and probe what it
-    /// speaks (blocks while a freshly booted board settles, up to ~1.5 s).
+    /// speaks (blocks while a freshly booted board settles, up to ~1.5 s; the
+    /// app opens boards with a `connect` job instead).
     pub fn select_device(&mut self, serial: &str) -> Result<(), DeviceError> {
-        // Back from a remote board to the USB board kept open for sharing:
-        // the UI takes it over as it is.
-        if self.remote.is_some()
+        if self.resume_usb(serial) {
+            return Ok(());
+        }
+        let mut open = self.begin_open(serial, true);
+        let openings = Arc::clone(&open.openings);
+        let _turn = openings.turn();
+        open.open();
+        if self.finish_open(&mut open) { Ok(()) } else { Err(DeviceError::NotConnected) }
+    }
+
+    /// Back from a remote board to the USB board `serial` kept open for
+    /// sharing: the UI takes it over as it is. False when that is not so.
+    pub(crate) fn resume_usb(&mut self, serial: &str) -> bool {
+        let kept = self.remote.is_some()
             && self.usb_serial.as_deref() == Some(serial)
-            && self.transport.as_ref().is_some_and(|t| t.is_connected())
-        {
+            && self.transport.as_ref().is_some_and(|t| t.is_connected());
+        if kept {
             self.detach_remote();
             self.notify_hub.reset();
             self.selected_serial = Some(serial.to_owned());
-            return Ok(());
         }
-        // Close existing connection
-        self.disconnect();
-        if self.open_usb(serial, true) {
-            self.selected_serial = Some(serial.to_owned());
-            info!("Opened DSPi device {serial}: {:?}", self.protocol());
-            return Ok(());
-        }
-        Err(DeviceError::NotConnected)
+        kept
     }
 
-    /// Find and open the USB board `serial`. `local`: the UI is on it (its
-    /// notifications go to the UI, whose queue starts afresh).
-    fn open_usb(&mut self, serial: &str, local: bool) -> bool {
-        let Ok(device_list) = rusb::DeviceList::new() else { return false };
-        for device in device_list.iter() {
-            let desc = match device.device_descriptor() {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            if !is_dspi(desc.vendor_id(), desc.product_id()) {
-                continue;
-            }
-            let handle = match device.open() {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            let dev_serial = match handle.read_serial_number_string_ascii(&desc) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            if dev_serial == serial {
-                let _ = handle.claim_interface(crate::protocol::VENDOR_INTERFACE);
-                if local {
-                    self.notify_hub.reset();
-                }
-                let sink = Arc::clone(&self.notify_hub) as Arc<dyn crate::transport::NotificationSink>;
-                let legacy_vid = desc.vendor_id() == LEGACY_VENDOR_ID;
-                let transport = UsbTransport::open(handle, legacy_vid, sink, local);
-                self.transport = Some(transport);
-                self.connected_vid = Some(desc.vendor_id());
-                self.usb_serial = Some(serial.to_owned());
-                return true;
-            }
+    /// Start opening the USB board `serial`: the UI's connection ends here
+    /// (`local`), or one only for sharing is added beside a remote board.
+    pub(crate) fn begin_open(&mut self, serial: &str, local: bool) -> UsbOpen {
+        if local {
+            self.disconnect();
+            self.notify_hub.reset();
+            self.opening = Some(serial.to_owned());
+            self.selected_serial = Some(serial.to_owned());
         }
-        false
+        UsbOpen::new(serial, local, &self.openings, Arc::clone(&self.notify_hub))
+    }
+
+    /// Put what `open` opened into the slot. False when it opened nothing,
+    /// the board has gone again, or something else was asked for meanwhile.
+    pub(crate) fn finish_open(&mut self, open: &mut UsbOpen) -> bool {
+        if !open.current() {
+            return false;
+        }
+        (self.opening, self.held) = (None, None);
+        if !open.opened.as_ref().is_some_and(|o| o.transport().is_connected()) {
+            return false;
+        }
+        match open.opened.take() {
+            Some(Opened::Usb(t, vid)) => {
+                // A remote board may have been picked meanwhile
+                t.set_local_delivery(self.remote.is_none());
+                self.transport = Some(t);
+                self.connected_vid = Some(vid);
+            }
+            #[cfg(test)]
+            Some(Opened::Test(t)) => self.test_transport = Some(t),
+            None => return false,
+        }
+        self.usb_serial = Some(open.serial.clone());
+        info!("Opened DSPi device {}: {:?}", open.serial, self.protocol());
+        true
+    }
+
+    /// What is being opened is not wanted any more.
+    pub(crate) fn cancel_open(&mut self) {
+        self.openings.cancel();
+        (self.opening, self.wanted, self.held) = (None, None, None);
+    }
+
+    /// Until the board being opened is in the slot, the UI is told it is
+    /// connected, speaking `protocol`: it goes on over USB, its state kept.
+    pub(crate) fn hold(&mut self, protocol: ProtocolState) {
+        self.held = Some(protocol);
+    }
+
+    /// The UI is to open the USB board `serial` (a pick in the DSPi Link
+    /// list, made on another thread).
+    pub(crate) fn want_usb(&mut self, serial: &str) {
+        self.wanted = Some(serial.to_owned());
+    }
+
+    pub(crate) fn wanted(&self) -> Option<&str> {
+        self.wanted.as_deref()
+    }
+
+    /// The USB board the UI is on, or about to be on.
+    pub(crate) fn ui_usb_serial(&self) -> Option<&str> {
+        self.wanted.as_deref().or(self.opening.as_deref()).or(self.usb_serial())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usb_serial_for_test(&self) -> Option<&str> {
+        self.usb_serial.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_opener(&self, opener: crate::connect::TestOpener) {
+        *self.openings.opener.lock().unwrap() = Some(opener);
     }
 
     /// Close current device connection.
     pub fn disconnect(&mut self) {
-        if let Some(serial) = &self.selected_serial {
+        if let Some(serial) = self.selected_serial.as_ref().filter(|_| self.transport.is_some() || self.remote.is_some()) {
             info!("Disconnected from DSPi device: {serial}");
+        }
+        self.cancel_open();
+        if let Some(t) = &self.transport {
+            t.abandon();
         }
         self.rta_worker = None;
         self.remote = None;
-        self.close_usb();
-        // Retain selected_serial for auto-reconnect
-    }
-
-    /// Open the USB board `serial` again while the UI stays on a remote one.
-    fn reopen_usb_for_sharing(&mut self, serial: &str) {
-        if self.open_usb(serial, false) {
-            info!("Reopened DSPi device {serial} for sharing");
+        #[cfg(test)]
+        {
+            self.test_transport = None;
         }
+        self.close_usb();
     }
 
+    /// The UI thread calls this: the notification reader ends on another one.
     fn close_usb(&mut self) {
         if let Some(t) = self.transport.take() {
-            t.close();
+            self.openings.retire(t);
         }
         self.connected_vid = None;
     }
@@ -376,10 +448,10 @@ impl DeviceManager {
 
     /// A board is open (it may still be a legacy one; see `protocol`).
     pub fn is_connected(&self) -> bool {
-        self.transport().is_some_and(|t| t.is_connected())
+        self.held.is_some() || self.transport().is_some_and(|t| t.is_connected())
     }
 
-    /// Get the selected serial number (retained even after disconnect for auto-reconnect).
+    /// Get the selected serial number (retained after a disconnect).
     pub fn selected_serial(&self) -> Option<&str> {
         self.selected_serial.as_deref()
     }
@@ -390,10 +462,12 @@ impl DeviceManager {
     }
 
     /// Poll for device changes (for platforms without native hotplug).
-    /// Returns (arrivals, departures) as serial number lists.
-    pub fn poll_changes(&mut self) -> (Vec<String>, Vec<String>) {
+    /// Returns (arrivals, departures) as serial number lists, and the opening
+    /// of a board that is back for sharing. A board the UI was on is opened
+    /// by the UI, which reads it.
+    pub(crate) fn poll_changes(&mut self) -> (Vec<String>, Vec<String>, Option<UsbOpen>) {
         let Ok(device_list) = rusb::DeviceList::new() else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         };
 
         let mut current_serials: HashMap<String, DeviceInfo> = HashMap::new();
@@ -421,25 +495,13 @@ impl DeviceManager {
             .cloned()
             .collect();
 
-        // Handle auto-reconnect on arrival. While the UI is on a remote
-        // board, the USB board it had open comes back for sharing only.
-        if self.remote.is_some() {
-            let back = self.usb_serial.clone().filter(|s| self.transport.is_none() && arrivals.contains(s));
-            if let Some(serial) = back {
-                info!("Reopening {serial} for sharing");
-                self.reopen_usb_for_sharing(&serial);
-            }
-        } else {
-            let should_reconnect = match &self.selected_serial {
-                Some(sel) => self.transport.is_none() && arrivals.contains(sel),
-                None => false,
-            };
-            if should_reconnect {
-                let serial = self.selected_serial.clone().unwrap();
-                info!("Auto-reconnecting to {serial}");
-                let _ = self.select_device(&serial);
-            }
-        }
+        // While the UI is on a remote board, the USB board it had open comes
+        // back for sharing only.
+        let back = self.usb_serial.clone().filter(|s| self.remote.is_some() && self.transport.is_none() && arrivals.contains(s));
+        let reopen = back.map(|serial| {
+            info!("Reopening {serial} for sharing");
+            self.begin_open(&serial, false)
+        });
 
         // Handle disconnect on departure
         for dep in &departures {
@@ -454,7 +516,7 @@ impl DeviceManager {
         }
 
         self.devices = current_serials;
-        (arrivals, departures)
+        (arrivals, departures, reopen)
     }
 }
 

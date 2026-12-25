@@ -109,11 +109,20 @@ void AutoEqModel::favoriteChanged(const QString &id) {
 AutoEqLibrary::AutoEqLibrary(DSPiBridge *bridge, QObject *parent)
     : QObject(parent), m_bridge(bridge)
 {
-    // Favourites keep their names, so the menu needs no database
+    readFavorites();
+}
+
+// The stored favourites, without those the loaded database doesn't have (they
+// stay stored: another database may). They keep their names, so the menu
+// needs no database.
+void AutoEqLibrary::readFavorites() {
+    m_favorites.clear();
+    m_favoriteList.clear();
     const QStringList saved = QSettings().value(kFavoritesKey).toStringList();
     for (const QString &item : saved) {
         const int bar = item.indexOf('\t');
         const QString id = bar < 0 ? item : item.left(bar);
+        if (m_loaded && !m_byId.contains(id)) continue;
         m_favorites.insert(id);
         m_favoriteList.append(QVariantMap{ { "id", id }, { "name", bar < 0 ? id : item.mid(bar + 1) } });
     }
@@ -169,7 +178,10 @@ void AutoEqLibrary::load() {
     QFile &f = user.exists() ? user : bundled;
     if (!f.open(QIODevice::ReadOnly) || !readDatabase(f.readAll(), nullptr))
         m_error = "The AutoEQ database could not be read.";
+    // Only profiles this database has (macOS loadFavorites)
+    readFavorites();
     filter();
+    emit favoritesChanged();
     emit databaseChanged();
 }
 
@@ -239,17 +251,28 @@ bool AutoEqLibrary::apply(const QString &id) {
     if (it == m_byId.constEnd()) return false;
     const AutoEqEntry &e = m_entries[*it];
     // Inputs 1 and 2 (app channels 0 and 1): the preamp, the profile's
-    // filters, and every remaining band off
-    for (int input = 0; input < 2; input++) m_bridge->setInputPreamp(input, float(e.preamp));
-    for (int ch = 0; ch < 2; ch++)
-        for (int band = 0; band < kBands; band++) {
-            if (band < e.filters.size()) {
-                const AutoEqEntry::Filter &f = e.filters[band];
-                m_bridge->setFilter(ch, band, filterType(f.type), float(f.freq), float(f.gain), float(f.q));
-            } else {
-                m_bridge->setFilter(ch, band, 0, 1000.0f, 0.0f, 0.707f);
-            }
+    // filters, and every remaining band flat. Whole bands, playing: a band
+    // that was bypassed must not stay so. One update of the app per input.
+    QVector<int> bands;
+    QVector<FilterParams> params;
+    for (int band = 0; band < kBands; band++) {
+        FilterParams p {};
+        p.freq = 1000.0f;
+        p.q = 0.707f;
+        if (band < e.filters.size()) {
+            const AutoEqEntry::Filter &f = e.filters[band];
+            p.filter_type = uint8_t(filterType(f.type));
+            p.freq = float(f.freq);
+            p.q = float(f.q);
+            p.gain = float(f.gain);
         }
+        bands.append(band);
+        params.append(p);
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        m_bridge->setInputPreamp(ch, float(e.preamp), true);
+        m_bridge->commitBands(ch, bands, params);
+    }
     return true;
 }
 
@@ -272,7 +295,9 @@ QVariantMap AutoEqLibrary::importFile(const QUrl &file) {
         return { { "ok", false }, { "message", "The database could not be saved: " + out.errorString() } };
     m_loaded = true;
     m_error.clear();
+    readFavorites();
     filter();
+    emit favoritesChanged();
     emit databaseChanged();
     return { { "ok", true }, { "message", QString("Database updated successfully.\nEntries: %1").arg(m_entries.size()) } };
 }

@@ -27,7 +27,9 @@ AppWindow {
     // upmixer takes outputs in place of its source rows (UPMIX marks); it no
     // longer adds rows of its own.
     readonly property int inputCount: Math.min(bridge.numInputChannels, Math.max(2, bridge.activeInputChannels))
-    readonly property bool multichannel: inputCount > 2
+    // A board with 8 inputs keeps the routing buttons and input trims while
+    // only two carry audio (macOS supports8chInput)
+    readonly property bool multichannel: bridge.numInputChannels > 2
     readonly property var upmixProfiles: bridge.upmixSupported ? bridge.upmixProfiles : []
     readonly property int gridWidth: labelWidth + numOut * colWidth + 12
 
@@ -68,7 +70,11 @@ AppWindow {
 
     component CardButton: Rectangle {
         property alias label: lbl.text
+        property string help: ""
         signal clicked()
+        ToolTip.visible: help !== "" && cbMouse.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: help
         width: lbl.implicitWidth + 22
         height: 26
         radius: 7
@@ -120,8 +126,8 @@ AppWindow {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
-                    CardButton { label: "Direct 1:1"; onClicked: bridge.directRouting() }
-                    CardButton { label: "Clear"; onClicked: bridge.clearRouting() }
+                    CardButton { label: "Direct 1:1"; help: "Route each input to the matching output (FL to OUT1, FR to OUT2, and so on)"; onClicked: bridge.directRouting() }
+                    CardButton { label: "Clear"; help: "Disconnect every crosspoint"; onClicked: bridge.clearRouting() }
                 }
             }
 
@@ -160,16 +166,20 @@ AppWindow {
                                     color: isMacOS ? MacColors.opacity(Qt.lighter(bridge.channelColor(index + 2), 1.0), 0.8) : bridge.channelColor(index + 2)
                                 }
                             }
-                            TextField {
+                            TextEntry {
                                 id: renameField
                                 visible: hdr.renaming
                                 anchors.centerIn: parent
-                                width: colWidth - 6
-                                font.pixelSize: 12
-                                maximumLength: 31
-                                onAccepted: { if (text.trim() !== "") bridge.setChannelName(index + 2, text.trim()); hdr.renaming = false }
-                                onActiveFocusChanged: if (!activeFocus) hdr.renaming = false
-                                Keys.onEscapePressed: hdr.renaming = false
+                                width: colWidth - 4
+                                fontSize: 12
+                                maxLength: 31
+                                alignment: Text.AlignHCenter
+                                text: { rev; return bridge.channelName(index + 2) }
+                                onCommitted: {
+                                    var name = text.trim()
+                                    if (name !== "" && name !== bridge.channelName(index + 2)) bridge.setChannelName(index + 2, name)
+                                }
+                                onEditEnded: hdr.renaming = false
                             }
                             MouseArea {
                                 anchors.fill: parent
@@ -196,9 +206,7 @@ AppWindow {
                                 onTriggered: {
                                     if (key === "rename") {
                                         hdr.renaming = true
-                                        renameField.text = bridge.channelName(index + 2)
-                                        renameField.forceActiveFocus()
-                                        renameField.selectAll()
+                                        renameField.beginEdit()
                                     } else if (key === "copy") {
                                         bridge.copyChannel(index + 2)
                                     } else if (key === "paste") {
@@ -235,11 +243,19 @@ AppWindow {
                                     text: { rev; return inName(inputIndex) }
                                     font.pixelSize: 13; font.weight: Font.DemiBold
                                     color: inColor(inputIndex)
+                                    HoverHandler { id: inNameHover }
+                                    ToolTip.visible: inNameHover.hovered && truncated
+                                    ToolTip.delay: 600
+                                    ToolTip.text: text
                                 }
                                 ValueField {
                                     visible: multichannel
+                                    HoverHandler { id: trimHover }
+                                    ToolTip.visible: trimHover.hovered && !editing
+                                    ToolTip.delay: 600
+                                    ToolTip.text: { rev; return "Input trim (preamp) for " + inName(inputIndex) }
                                     anchors.horizontalCenter: parent.horizontalCenter
-                                    fieldWidth: 50; height: 20; suffix: "dB"; decimals: 1
+                                    fieldWidth: 52; height: 20; suffix: "dB"; decimals: 1; maxDecimals: 2
                                     minValue: -60; maxValue: bridge.preampMaxDB; plainWheel: true
                                     value: { rev; return bridge.inputPreampDB(inputIndex) }
                                     onValueEdited: bridge.setInputPreamp(inputIndex, newValue)
@@ -260,7 +276,7 @@ AppWindow {
                                         visible: parent.connected
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         y: 4
-                                        fieldWidth: 44; height: 20; suffix: "dB"; decimals: 1
+                                        fieldWidth: 52; height: 20; suffix: "dB"; decimals: 1; maxDecimals: 2
                                         minValue: -60; maxValue: 12; plainWheel: true
                                         value: parent.gain
                                         onValueEdited: bridge.setMatrixRoute(inputIndex, o, true, newValue, parent.inverted)
@@ -274,6 +290,9 @@ AppWindow {
                                                     : pointMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.45) : Qt.rgba(1, 1, 1, 0.20)
                                         scale: pointMouse.containsMouse ? 1.08 : 1.0
                                         Behavior on scale { NumberAnimation { duration: 90 } }
+                                        ToolTip.visible: pointMouse.containsMouse
+                                        ToolTip.delay: 600
+                                        ToolTip.text: parent.connected ? "Disconnect" : "Connect"
                                         MouseArea {
                                             id: pointMouse
                                             anchors.fill: parent
@@ -322,10 +341,15 @@ AppWindow {
                                         anchors.bottomMargin: 6
                                         text: "INV"
                                         font.pixelSize: 10; font.weight: Font.Bold
-                                        color: isMacOS ? (parent.inverted ? MacColors.orange : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.inverted ? warn : Qt.rgba(1, 1, 1, 0.35)
+                                        color: isMacOS ? (parent.inverted ? MacColors.orange : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.inverted ? (invMouse.containsMouse ? Qt.lighter(warn, 1.2) : warn) : Qt.rgba(1, 1, 1, invMouse.containsMouse ? 0.7 : 0.35)
+                                        ToolTip.visible: invMouse.containsMouse
+                                        ToolTip.delay: 600
+                                        ToolTip.text: parent.inverted ? "Phase inverted" : "Normal phase"
                                         MouseArea {
+                                            id: invMouse
                                             anchors.fill: parent
                                             anchors.margins: -4
+                                            hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: bridge.setMatrixRoute(inputIndex, o, true, parent.parent.gain,
                                                                              !parent.parent.inverted)
@@ -360,10 +384,15 @@ AppWindow {
                                 anchors.centerIn: parent
                                 name: "power"
                                 size: 20
-                                color: isMacOS ? (parent.isOn ? MacColors.blue : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.isOn ? accent : Qt.rgba(1, 1, 1, 0.3)
+                                color: isMacOS ? (parent.isOn ? MacColors.blue : MacColors.opacity(MacColors.secondaryLabel, 0.3)) : parent.isOn ? (enableMouse.containsMouse ? Qt.lighter(accent, 1.25) : accent) : Qt.rgba(1, 1, 1, enableMouse.containsMouse ? 0.6 : 0.3)
                             }
+                            ToolTip.visible: enableMouse.containsMouse
+                            ToolTip.delay: 600
+                            ToolTip.text: isOn ? "Disable output (saves CPU)" : "Enable output"
                             MouseArea {
+                                id: enableMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: toggleEnable(index)
                             }
@@ -384,7 +413,7 @@ AppWindow {
                             opacity: isMacOS ? (outEnabled(index) ? 1.0 : 0.3) : outEnabled(index) ? 1.0 : 0.4
                             ValueField {
                                 anchors.centerIn: parent
-                                fieldWidth: 44; height: 22; suffix: "dB"; decimals: 1
+                                fieldWidth: 52; height: 22; suffix: "dB"; decimals: 1; maxDecimals: 2
                                 minValue: -60; maxValue: 12; plainWheel: true
                                 value: { rev; return bridge.outputGainDB(index) }
                                 onValueEdited: bridge.setOutputGain(index, newValue)
@@ -431,10 +460,15 @@ AppWindow {
                                 anchors.centerIn: parent
                                 name: parent.muted ? "speaker-mute" : "speaker"
                                 size: 20
-                                color: isMacOS ? (parent.muted ? MacColors.red : MacColors.opacity(MacColors.secondaryLabel, 0.4)) : parent.muted ? danger : Qt.rgba(1, 1, 1, 0.5)
+                                color: isMacOS ? (parent.muted ? MacColors.red : MacColors.opacity(MacColors.secondaryLabel, 0.4)) : parent.muted ? (muteMouse.containsMouse ? Qt.lighter(danger, 1.2) : danger) : Qt.rgba(1, 1, 1, muteMouse.containsMouse ? 0.85 : 0.5)
                             }
+                            ToolTip.visible: muteMouse.containsMouse
+                            ToolTip.delay: 600
+                            ToolTip.text: muted ? "Unmute" : "Mute"
                             MouseArea {
+                                id: muteMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: bridge.setOutputMute(index, !parent.muted)
                             }

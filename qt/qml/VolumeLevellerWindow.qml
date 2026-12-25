@@ -21,6 +21,7 @@ AppWindow {
         "Fast — Tight response for speech, dialogue, and podcasts."]
 
     function inputNames() {
+        bridge.namesRevision
         var n = []
         for (var i = 0; i < inputCount; i++) n.push(bridge.channelName(bridge.inputAppId(i)))
         return n
@@ -131,7 +132,7 @@ AppWindow {
             SectionLabel { text: "PARAMETERS" }
 
             ParamRow {
-                label: "Amount"; unit: "%"; from: 0; to: 100; stepSize: 0.5
+                label: "Amount"; unit: "%"; from: 0; to: 100; stepSize: 0.5; defaultValue: 50
                 value: bridge.levellerAmount
                 caption: "Compression strength. Higher values reduce dynamic range more aggressively."
                 onLiveChanged: bridge.setLevellerAmount(v, true)
@@ -193,7 +194,7 @@ AppWindow {
             Divider {}
 
             ParamRow {
-                label: "Max Gain"; unit: "dB"; from: 0; to: 35; stepSize: 0.5
+                label: "Max Gain"; unit: "dB"; from: 0; to: 35; stepSize: 0.5; defaultValue: 15
                 value: bridge.levellerMaxGain
                 caption: "Maximum boost for quiet passages. Higher values risk amplifying noise."
                 onLiveChanged: bridge.setLevellerMaxGain(v, true)
@@ -202,7 +203,7 @@ AppWindow {
             Divider {}
 
             ParamRow {
-                label: "Gate Threshold"; unit: "dB"; from: -96; to: 0; stepSize: 1; decimals: 1
+                label: "Gate Threshold"; unit: "dB"; from: -96; to: 0; stepSize: 1; decimals: 1; defaultValue: -96
                 value: bridge.levellerGate
                 caption: "Silence gate. Signals below this level are not boosted, preventing noise amplification."
                 onLiveChanged: bridge.setLevellerGate(v, true)

@@ -2,6 +2,7 @@
     <qresource prefix="/">
         <file>qml/main.qml</file>
         <file>qml/style/ToolTip.qml</file>
+        <file>qml/style/ScrollBar.qml</file>
         <file>qml/Sidebar.qml</file>
         <file>qml/FilterResponseView.qml</file>
         <file>qml/DashboardView.qml</file>
@@ -9,6 +10,7 @@
         <file>qml/ChannelSettingsView.qml</file>
         <file>qml/MatrixMixerWindow.qml</file>
         <file>qml/LoudnessWindow.qml</file>
+        <file>qml/ToneWindow.qml</file>
         <file>qml/CrossfeedWindow.qml</file>
         <file>qml/StatsWindow.qml</file>
         <file>qml/AutoEqRebuildWindow.qml</file>
@@ -25,6 +27,7 @@
         <file>qml/components/Spinner.qml</file>
         <file>qml/components/DashboardLayoutPopup.qml</file>
         <file>qml/components/AppButton.qml</file>
+        <file>qml/components/IconButton.qml</file>
         <file>qml/components/InstallWritingCard.qml</file>
         <file>qml/components/InstallStateCard.qml</file>
         <file>qml/components/StepStrip.qml</file>
@@ -35,20 +38,19 @@
         <file>qml/SignalGeneratorWindow.qml</file>
         <file>qml/InterruptMonitorWindow.qml</file>
         <file>qml/SettingsWindow.qml</file>
-        <file>qml/Theme.qml</file>
         <file>qml/components/ValueField.qml</file>
         <file>qml/components/NameField.qml</file>
-        <file>qml/components/CustomSlider.qml</file>
         <file>qml/components/MeterBar.qml</file>
         <file>qml/components/GraphLegend.qml</file>
         <file>qml/components/ChannelRow.qml</file>
         <file>qml/components/FilterRow.qml</file>
         <file>qml/components/CpuSection.qml</file>
-        <file>qml/components/MatrixPoint.qml</file>
         <file>qml/components/DashboardCard.qml</file>
-        <file>qml/components/BorderlessComboBox.qml</file>
         <file>qml/components/InputHeaderCard.qml</file>
         <file>qml/components/LimiterButton.qml</file>
+        <file>qml/components/CardPopup.qml</file>
+        <file>qml/components/ChannelLinkButton.qml</file>
+        <file>qml/components/ChannelLinkPanel.qml</file>
         <file>qml/components/CrossoverRow.qml</file>
         <file>qml/components/BypassDot.qml</file>
         <file>qml/components/LinkwitzEditor.qml</file>
@@ -56,6 +58,7 @@
         <file>qml/components/WindowTitleBar.qml</file>
         <file>icons/bassclef.svg</file>
         <file>icons/input.svg</file>
+        <file>icons/collapse.svg</file>
         <file>icons/pins.svg</file>
         <file>icons/clock.svg</file>
         <file>icons/subwave.svg</file>
@@ -85,8 +88,8 @@
         <file>icons/check-circle.svg</file>
         <file>icons/question-circle.svg</file>
         <file>icons/arrow-down-circle.svg</file>
-        <file>firmware/DSPi-RP2040-v1.1.7-beta3.uf2</file>
-        <file>firmware/DSPi-RP2350-v1.1.7-beta3.uf2</file>
+        <file>firmware/DSPi-RP2040-v1.1.7-beta4.uf2</file>
+        <file>firmware/DSPi-RP2350-v1.1.7-beta4.uf2</file>
         <file>icons/cs-button.svg</file>
         <file>icons/cs-switch.svg</file>
         <file>icons/cs-pot.svg</file>
@@ -110,7 +113,9 @@
         <file>icons/info.svg</file>
         <file>icons/loudness.svg</file>
         <file>icons/more.svg</file>
+        <file>icons/bolt.svg</file>
         <file>icons/power.svg</file>
+        <file>icons/bolt.svg</file>
         <file>icons/sliders.svg</file>
         <file>icons/speaker-mute.svg</file>
         <file>icons/speaker.svg</file>
@@ -129,6 +134,11 @@
         <file>icons/wifi-slash.svg</file>
         <file>icons/wifi-exclamation.svg</file>
         <file>icons/bluetooth.svg</file>
+        <file>icons/airplay.svg</file>
+        <file>icons/vban.svg</file>
+        <file>icons/flag.svg</file>
+        <file>icons/half.svg</file>
+        <file>icons/bluetooth-slash.svg</file>
         <file>icons/radiowaves.svg</file>
         <file>icons/swap.svg</file>
         <file>icons/person-alert.svg</file>
@@ -154,13 +164,16 @@
         <file>qml/settings/HelpButton.qml</file>
         <file>qml/settings/WiFiJoinSheet.qml</file>
         <file>qml/settings/BluetoothInputSection.qml</file>
+        <file>qml/settings/WiFiInputsSection.qml</file>
         <file>qml/settings/qmldir</file>
         <file>qml/settings/SettingsButtonRow.qml</file>
         <file>qml/settings/SettingsChoiceRow.qml</file>
         <file>qml/settings/SettingsContext.qml</file>
         <file>qml/settings/SettingsPage.qml</file>
+        <file>qml/settings/DevicePlaceholder.qml</file>
         <file>qml/settings/SettingsRow.qml</file>
-        <file>qml/settings/SettingsSaveBar.qml</file>
+        <file>qml/settings/DeviceSaveBar.qml</file>
+        <file>qml/settings/SettingsNumberRow.qml</file>
         <file>qml/settings/SettingsSection.qml</file>
         <file>qml/settings/SettingsSidebarItem.qml</file>
         <file>qml/settings/SettingsSliderRow.qml</file>
@@ -180,11 +193,18 @@
         <file>qml/settings/pages/I2SPage.qml</file>
         <file>qml/settings/pages/ControlInterfacesPage.qml</file>
         <file>qml/settings/pages/ControlSurfacesPage.qml</file>
-        <file>qml/settings/pages/ChannelGroupsPage.qml</file>
-        <file>qml/settings/pages/MacrosPage.qml</file>
+        <file>qml/settings/pages/AutomationsPage.qml</file>
         <file>qml/settings/pages/AuxOutputsPage.qml</file>
         <file>qml/components/CascadeMenu.qml</file>
+        <file>qml/settings/cs/automations.js</file>
+        <file>qml/settings/cs/channels.js</file>
         <file>qml/settings/cs/CsApplyRow.qml</file>
+        <file>qml/settings/cs/CsAutomationCard.qml</file>
+        <file>qml/settings/cs/CsChannelPicker.qml</file>
+        <file>qml/settings/cs/CsChannelRows.qml</file>
+        <file>qml/settings/cs/CsItemHeader.qml</file>
+        <file>qml/settings/cs/CsPartHeading.qml</file>
+        <file>qml/settings/cs/CsTermRow.qml</file>
         <file>qml/settings/cs/CsBadge.qml</file>
         <file>qml/settings/cs/CsBusyDot.qml</file>
         <file>qml/settings/cs/CsButton.qml</file>
@@ -236,6 +256,13 @@
         <file>qml/components/PeqShapeChooser.qml</file>
         <file>qml/components/GraphOptionsPopup.qml</file>
         <file>qml/components/PopoverWindow.qml</file>
+        <file>qml/components/SaveStatus.qml</file>
+        <file>qml/components/SmallButton.qml</file>
+        <file>qml/components/StatusNote.qml</file>
+        <file>qml/components/TemporaryChangesRow.qml</file>
+        <file>qml/components/DeviceSaveReminder.qml</file>
+        <file>qml/components/PresetOptionsPopup.qml</file>
+        <file>qml/components/PresetActions.qml</file>
         <file>qml/components/SiggenGlyph.qml</file>
         <file>qml/components/SpectrumBarStrip.qml</file>
         <file>qml/components/qmldir</file>

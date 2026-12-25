@@ -1,10 +1,12 @@
 import QtQuick 2.15
+import QtQuick.Window 2.15
 
 // Asks for a hub's pairing PIN (macOS PairingPrompt / PairingSheet): one
 // prompt at a time from dspiLink.pairingPrompts, oldest first. Pair sends the
 // digits typed; Cancel, Esc or a click outside answers with no PIN, and the
 // core goes back to the device it was on. The next prompt opens 0.3 s after
-// the last one closes, as the macOS sheet waits for the closing one.
+// the last one closes, as the macOS sheet waits for the closing one. With
+// the main window away in the tray the window comes back to ask.
 Item {
     id: root
     property var current: null          // the prompt on screen
@@ -19,6 +21,7 @@ Item {
             dialog.title = "Pair with " + current.hub_name
             dialog.message = current.instructions
             dialog.inputText = ""
+            if (!root.Window.window.visible) backgroundMode.restore()
             dialog.open()
             return
         }
@@ -51,9 +54,14 @@ Item {
         icon: "lock"
         width: Math.min(340, parent ? parent.width - 48 : 340)
         hasInput: true
-        maxLength: 6
+        // Six digits; whatever else is typed or pasted with them ("123 456")
+        // is dropped
+        maxLength: 32
         placeholder: "000000"
-        inputValidator: RegularExpressionValidator { regularExpression: /[0-9]{0,6}/ }
+        onInputTextChanged: {
+            var clean = inputText.replace(/[^0-9]/g, "").slice(0, 6)
+            if (clean !== inputText) inputText = clean
+        }
         primaryEnabled: inputText !== ""
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "pair", text: "Pair", role: "primary" }]
         onChosen: {

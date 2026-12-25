@@ -43,7 +43,7 @@ pub mod cmd {
     pub const MEAS_RTA_START: u16 = 0x0928;
     pub const MEAS_RTA_STOP: u16 = 0x0929;
     pub const MEAS_RTA_RESET: u16 = 0x092A;
-    pub const CS_BINDING: u16 = 0x0A20;
+    pub const CS_BINDING: u16 = 0x0A23;
     pub const CS_SLOT_NAME: u16 = 0x0A21;
     /// The RADIO page (0x0D): a remote session may not SET it.
     pub const RADIO_PAGE: u8 = 0x0D;
@@ -201,6 +201,12 @@ pub trait HubDevice: Send + Sync {
     /// of a SET; the default ignores it.
     fn execute_as(&self, request: &CmdRequest, _session: SessionId) -> CmdResponse {
         self.execute(request)
+    }
+
+    /// A periodic display GET: over a wireless link sent once, or answered
+    /// from pushed telemetry. The default runs it like any command.
+    fn execute_poll_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
+        self.execute_as(request, session)
     }
 
     /// True when the device works out who caused each notification itself

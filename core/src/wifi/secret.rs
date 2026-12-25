@@ -89,6 +89,12 @@ impl SecretServiceTokens {
                 .await
                 .map_err(|_| StoreError::Unavailable("session bus timed out".into()))?
                 .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            Self::on(conn).await
+        })
+    }
+
+    /// On `conn`, when a Secret Service runs (or can be started) there.
+    async fn on(conn: zbus::Connection) -> Result<SecretServiceTokens, StoreError> {
             let owned: bool = {
                 let msg = tokio::time::timeout(
                     TIMEOUT,
@@ -117,7 +123,6 @@ impl SecretServiceTokens {
             // A session must open, or nothing else will work.
             me.session().await?;
             Ok(me)
-        })
     }
 
     async fn session(&self) -> Result<OwnedObjectPath, StoreError> {
@@ -126,8 +131,8 @@ impl SecretServiceTokens {
     }
 
     /// Shows `prompt` and waits for the person's answer; `Locked` when they
-    /// dismiss it or do not answer.
-    async fn complete_prompt(&self, prompt: &str) -> Result<(), StoreError> {
+    /// dismiss it or do not answer. What it made, if anything, comes back.
+    async fn complete_prompt(&self, prompt: &str) -> Result<OwnedValue, StoreError> {
         use futures_util::StreamExt;
         let unavailable = |e: zbus::Error| StoreError::Unavailable(format!("prompt: {e}"));
         let proxy = zbus::Proxy::new(&self.conn, BUS, prompt.to_string(), PROMPT).await.map_err(unavailable)?;
@@ -135,7 +140,7 @@ impl SecretServiceTokens {
         call::<_, ()>(&self.conn, prompt, PROMPT, "Prompt", &("",)).await?;
         match tokio::time::timeout(PROMPT_TIMEOUT, completed.next()).await {
             Ok(Some(msg)) => match msg.body().deserialize::<(bool, OwnedValue)>() {
-                Ok((false, _)) => Ok(()),
+                Ok((false, made)) => Ok(made),
                 _ => Err(StoreError::Locked),
             },
             _ => {
@@ -152,7 +157,7 @@ impl SecretServiceTokens {
             return Ok(());
         }
         if allow {
-            return self.complete_prompt(prompt.as_str()).await;
+            return self.complete_prompt(prompt.as_str()).await.map(|_| ());
         }
         let _ = call::<_, ()>(&self.conn, prompt.as_str(), PROMPT, "Dismiss", &()).await;
         Err(StoreError::Locked)
@@ -185,11 +190,28 @@ impl SecretServiceTokens {
         }))
     }
 
-    async fn set_async(&self, serial: &str, token: &Token, allow: bool) -> Result<(), StoreError> {
+    /// The keyring new items go in. A computer that has none yet (a login
+    /// without a password never makes one) gets one, as libsecret does: the
+    /// service asks the person for its password.
+    async fn default_collection(&self, allow: bool) -> Result<OwnedObjectPath, StoreError> {
         let collection: OwnedObjectPath = call(&self.conn, PATH, SERVICE, "ReadAlias", &("default",)).await?;
-        if collection.as_str() == "/" {
+        if collection.as_str() != "/" {
+            return Ok(collection);
+        }
+        if !allow {
             return Err(StoreError::Locked);
         }
+        let props = HashMap::from([("org.freedesktop.Secret.Collection.Label", Value::from("Default keyring"))]);
+        let (made, prompt): (OwnedObjectPath, OwnedObjectPath) = call(&self.conn, PATH, SERVICE, "CreateCollection", &(props, "default")).await?;
+        if made.as_str() != "/" {
+            return Ok(made);
+        }
+        let made = self.complete_prompt(prompt.as_str()).await?;
+        OwnedObjectPath::try_from(made).map_err(|e| StoreError::Unavailable(format!("CreateCollection: {e}")))
+    }
+
+    async fn set_async(&self, serial: &str, token: &Token, allow: bool) -> Result<(), StoreError> {
+        let collection = self.default_collection(allow).await?;
         let session = self.session().await?;
         let mut props: HashMap<&str, Value> = HashMap::new();
         props.insert("org.freedesktop.Secret.Item.Label", Value::from(format!("DSPi Wi-Fi access token ({})", serial.to_ascii_uppercase())));
@@ -246,6 +268,60 @@ impl TokenBackend for SecretServiceTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Secret Service with no keyring at all, on a private bus: storing a
+    /// token makes the default one, through the service's own prompt, but
+    /// only for an action a person started.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn a_computer_without_a_keyring_gets_one() {
+        use futures_util::StreamExt;
+        use std::sync::{Arc, Mutex};
+        let Some(bus) = crate::ble::mock_bluez::bus_or_skip("a_computer_without_a_keyring_gets_one", "") else { return };
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&log);
+        let address = bus.address.clone();
+        let store = run(async move {
+            let connect = || async { zbus::connection::Builder::address(address.as_str()).unwrap().build().await.unwrap() };
+            let conn = connect().await;
+            conn.request_name(BUS).await.unwrap();
+            let mut calls = zbus::MessageStream::from(&conn);
+            tokio::spawn(async move {
+                let path = |p: &str| OwnedObjectPath::try_from(p.to_string()).unwrap();
+                let mut made = false;
+                while let Some(Ok(m)) = calls.next().await {
+                    let h = m.header();
+                    if m.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    let member = h.member().unwrap().to_string();
+                    seen.lock().unwrap().push(member.clone());
+                    match member.as_str() {
+                        "OpenSession" => conn.reply(&h, &(Value::from(""), path("/s/1"))).await.unwrap(),
+                        "ReadAlias" => conn.reply(&h, &path(if made { "/c/1" } else { "/" })).await.unwrap(),
+                        "CreateCollection" => conn.reply(&h, &(path("/"), path("/p/1"))).await.unwrap(),
+                        "Prompt" => {
+                            conn.reply(&h, &()).await.unwrap();
+                            made = true;
+                            conn.emit_signal(None::<&str>, "/p/1", PROMPT, "Completed", &(false, Value::from(path("/c/1")))).await.unwrap();
+                        }
+                        "CreateItem" => {
+                            assert_eq!(h.path().unwrap().as_str(), "/c/1");
+                            conn.reply(&h, &(path("/i/1"), path("/"))).await.unwrap()
+                        }
+                        _ => conn.reply(&h, &()).await.unwrap(),
+                    }
+                }
+            });
+            SecretServiceTokens::on(connect().await).await
+        })
+        .unwrap();
+        assert_eq!(store.set("S1", &[1; 8]), Err(StoreError::Locked), "nobody asked: no prompt");
+        assert!(!log.lock().unwrap().iter().any(|m| m == "CreateCollection"));
+        run(store.set_async("S1", &[1; 8], true)).unwrap();
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|m| m == "Prompt") && log.iter().any(|m| m == "CreateItem"), "{log:?}");
+    }
 
     /// Read-only (connects, opens a session, searches a serial that does not
     /// exist): never writes to the keyring. Ignored by default; run by hand

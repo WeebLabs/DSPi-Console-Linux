@@ -23,6 +23,7 @@ re-applied locally (no echo). The master volume is changed and put back.
 
 import argparse
 import asyncio
+import base64
 import ctypes
 import json
 import os
@@ -36,6 +37,12 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 FAILURES = []
+
+
+def fixture(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../third_party/dspi-link/fixtures/device", name)
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def check(cond, what):
@@ -218,7 +225,7 @@ async def run(lib, core, port):
         r = await p.request("auth.token", token=token)
         check(r["t"] == "ok" and r["role"] == "control" and "token" not in r, "auth.token re-auth: ok, no new token")
         s, payload = await p.command(handle, SYS_PLATFORM, GET, 7)
-        check(s == OK and payload == bytes.fromhex("01011609010605"), "GET SYS.PLATFORM: fixture bytes")
+        check(s == OK and payload == fixture("platform.bin")[:7], "GET SYS.PLATFORM: fixture bytes")
         name = b"Peer Test".ljust(32, b"\0")
         s, _ = await p.command(handle, SYS_DEVICE_NAME, SET, payload=name)
         check(s == OK, "SET SYS.DEVICE_NAME: OK")
@@ -226,7 +233,7 @@ async def run(lib, core, port):
         check(s == OK and payload == name, "GET SYS.DEVICE_NAME reads the SET back")
         s, blob = await p.command(handle, STORE_ALL_PARAMS, GET, 8192)
         total = struct.unpack_from("<H", blob, 6)[0] if len(blob) >= 8 else -1
-        check(s == OK and len(blob) == 6136 and total == 6136, f"whole-blob bulk read: {len(blob)} B, header total {total}")
+        check(s == OK and len(blob) == total == len(fixture("bulk_v42.bin")), f"whole-blob bulk read: {len(blob)} B, header total {total}")
         s, payload = await p.command(handle, MEAS_LEVELS, GET, 9000)
         check(s != OK, "GET over max_payload refused")
         r = await p.request("poll.subscribe", handle=handle, polls=[{"slot": 1, "req": 0x10, "val": 0, "idx": 0x0902, "len": 41, "hz": 10}])
@@ -236,14 +243,15 @@ async def run(lib, core, port):
             m = await asyncio.wait_for(ws.recv(), 3)
             if isinstance(m, bytes):
                 f = parse(m)
-                if f[0] == "poll" and f[1] == handle and f[2] == 1 and len(f[3]) == 41:
+                if f[0] == "poll" and f[1] == handle and f[2] == 1 and len(f[3]) == len(fixture("levels.bin")):
                     polls += 1
         rate = polls / (time.monotonic() - t0)
         check(polls == 5 and rate < 15, f"POLL frames arrive at ~10 Hz ({rate:.1f}/s)")
         r = await p.request("poll.unsubscribe", handle=handle, slots=[1])
         check(r["t"] == "ok", "poll.unsubscribe: ok")
         r = await p.request("device.snapshot", handle=handle)
-        check(r["t"] == "ok" and r["wire_version"] == 32 and len(r["bulk_b64"]) > 8000, "device.snapshot: base64 blob, wire 32")
+        check(r["t"] == "ok" and r["wire_version"] == fixture("bulk_v42.bin")[0] and base64.b64decode(r["bulk_b64"]) == fixture("bulk_v42.bin"),
+              "device.snapshot: the fixture's blob and wire version")
         r = await p.request("lock.acquire", handle=handle, timeout_ms=5000)
         check(r["t"] == "ok" and r["timeout_ms"] == 5000, "lock.acquire: ok, timeout reported")
         r = await p.request("hub.stats")
@@ -405,6 +413,7 @@ async def run_board(lib, core, port, serial):
         check(r["t"] == "ok", "lock.acquire: ok")
         check(not lib.dspi_set_master_volume(core, ctypes.c_float(a)), "local write while the peer holds the lock: refused")
         check(not lib.dspi_fetch_all(core), "local read while the peer holds the lock: refused")
+        check(not lib.dspi_enter_bootloader(core), "restart into the bootloader while the peer holds the lock: refused, and says so")
         s, payload = await p.command(handle, ROUTE_MASTER_VOLUME, GET, 4)
         check(s == OK and struct.unpack("<f", payload)[0] == b, "the board kept the value (the refused write never went out)")
         r = await p.request("lock.release", handle=handle)
@@ -440,7 +449,7 @@ def main():
     lib.dspi_scan_devices.restype = ctypes.c_uint32
     lib.dspi_select_device.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.dspi_select_device.restype = ctypes.c_bool
-    for f in ("dspi_fetch_all", "dspi_is_connected"):
+    for f in ("dspi_enter_bootloader", "dspi_fetch_all", "dspi_is_connected"):
         getattr(lib, f).argtypes = [ctypes.c_void_p]
         getattr(lib, f).restype = ctypes.c_bool
     lib.dspi_set_master_volume.argtypes = [ctypes.c_void_p, ctypes.c_float]

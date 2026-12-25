@@ -1,0 +1,118 @@
+{
+  "controlInterfaces" : {
+    "i2c" : "0012134200000000",
+    "uart" : "0010110000c20100"
+  },
+  "controlSurfaces" : {
+    "automations" : [
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "automationsArmed" : true,
+    "bindings" : [
+      "010202000300000000ff0000000000000000000000000000"
+    ],
+    "capsVersion" : 28,
+    "displayPages" : [
+
+    ],
+    "irCommands" : [
+
+    ],
+    "macros" : [
+
+    ],
+    "names" : [
+      "Mute \/ dim"
+    ]
+  },
+  "device" : {
+    "activeSlot" : 1,
+    "dacHwMute" : {
+      "activeLow" : true,
+      "enabled" : false,
+      "holdMs" : 5,
+      "pin" : 11,
+      "releaseMs" : 0
+    },
+    "defaultSlot" : 0,
+    "inputSourceNames" : [
+      {
+        "name" : "Mac",
+        "source" : 0
+      },
+      {
+        "name" : "",
+        "source" : 1
+      }
+    ],
+    "lgSoundSyncEnabled" : false,
+    "masterVolumeDb" : -12.5,
+    "name" : "Salon é",
+    "outputConfig" : {
+      "io" : {
+
+      },
+      "limiters" : [
+        {
+          "enabled" : true,
+          "linkGroup" : 0,
+          "releaseMs" : 100,
+          "thresholdDb" : -0.1
+        }
+      ]
+    },
+    "outputLatencyId" : 2,
+    "savePolicy" : {
+      "atSilence" : true,
+      "seconds" : 10
+    },
+    "startupMode" : 1,
+    "startupVolume" : {
+      "db" : -30,
+      "fixed" : true
+    }
+  },
+  "meta" : {
+    "appVersion" : "1.1.7-beta4",
+    "deviceName" : "Salon é",
+    "firmwareVersion" : "1.1.7-beta4",
+    "platform" : "RP2350",
+    "savedUtc" : "2026-12-10T10:00:00Z",
+    "serial" : "E66164084319A82B",
+    "wireFormatVersion" : 42
+  },
+  "presets" : [
+    {
+      "document" : {
+        "channels" : [
+
+        ],
+        "global" : {
+          "masterVolumeDb" : -12.5,
+          "recall" : 3
+        },
+        "meta" : {
+          "name" : "Movies"
+        },
+        "schemaVersion" : 1
+      },
+      "name" : "Movies",
+      "slot" : 1
+    }
+  ],
+  "schema" : 2,
+  "wireless" : {
+    "bluetoothConfig" : 7,
+    "sources" : [
+      {
+        "settings" : 7,
+        "source" : 0
+      },
+      {
+        "settings" : 9,
+        "source" : 2
+      }
+    ],
+    "vbanStreamName" : "Stream1"
+  }
+}

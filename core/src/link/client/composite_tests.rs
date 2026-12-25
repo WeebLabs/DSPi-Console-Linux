@@ -17,7 +17,7 @@ use super::queue::SerialQueue;
 use super::tests::wait_until;
 use super::tokens::TokenStore;
 use crate::link::frames::{CmdRequest, CmdResponse, NotifyFrame, SessionId};
-use crate::link::messages::{DeviceInfo, DeviceProtocol, DeviceState, HubInfo, ProtoVersion, SnapshotBody};
+use crate::link::messages::{DeviceInfo, DeviceProtocol, DeviceState, HubInfo, LinkKind, ProtoVersion, SnapshotBody};
 use crate::link::policy::Role;
 use crate::link::status::LinkStatus;
 use crate::transport::{NotificationSink, Transport};
@@ -769,6 +769,9 @@ struct FakeWifi {
     entries: Mutex<Vec<DeviceEntry>>,
     busy: std::sync::atomic::AtomicBool,
     active: Mutex<Option<String>>,
+    link: Mutex<Option<LinkKind>>,
+    awaited: Mutex<Option<String>>,
+    unreachable: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<String>>,
 }
 
@@ -782,8 +785,22 @@ impl WifiRoutes for FakeWifi {
     fn active_serial(&self) -> Option<String> {
         self.active.lock().unwrap().clone()
     }
+    fn reachable(&self, _serial: &str) -> bool {
+        !self.unreachable.load(Ordering::SeqCst)
+    }
     fn select(&self, serial: &str) -> bool {
         self.calls.lock().unwrap().push(format!("select {serial}"));
+        if !self.reachable(serial) {
+            return false;
+        }
+        *self.active.lock().unwrap() = Some(serial.into());
+        true
+    }
+    fn take_control(&self, serial: &str) -> bool {
+        self.calls.lock().unwrap().push(format!("take {serial}"));
+        if !self.reachable(serial) {
+            return false;
+        }
         *self.active.lock().unwrap() = Some(serial.into());
         true
     }
@@ -791,15 +808,21 @@ impl WifiRoutes for FakeWifi {
         self.calls.lock().unwrap().push("release".into());
         *self.active.lock().unwrap() = None;
     }
+    fn active_link(&self) -> Option<LinkKind> {
+        self.link.lock().unwrap().clone()
+    }
+    fn awaited(&self) -> Option<String> {
+        self.awaited.lock().unwrap().clone()
+    }
 }
 
 fn wifi_entry(serial: &str) -> DeviceEntry {
     DeviceEntry { serial: serial.into(), hub: None, remote_name: None, link: Some(crate::link::messages::LinkKind::Wifi), reason: None, online: true, routes: vec![] }
 }
 
-/// Windows bug 5: a hub was auto-selected during a USB→Wi-Fi failover.
+/// Windows bug 5: a hub was auto-selected during a wireless connect.
 #[test]
-fn regression_bug05_no_hub_auto_select_during_a_wifi_failover() {
+fn regression_bug05_no_hub_auto_select_during_a_wireless_connect() {
     let r = rig();
     let wifi = Arc::new(FakeWifi::default());
     r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
@@ -807,7 +830,7 @@ fn regression_bug05_no_hub_auto_select_during_a_wifi_failover() {
     r.update(vec![open_bridge()]);
     wifi.busy.store(true, Ordering::SeqCst);
     r.local(&[], None);
-    assert!(!r.is_remote_active(), "the failover owns the slot");
+    assert!(!r.is_remote_active(), "the connect owns the slot");
     *wifi.active.lock().unwrap() = Some("LOCAL0000LOCAL00".into());
     wifi.busy.store(false, Ordering::SeqCst);
     r.update(vec![open_bridge()]);
@@ -833,4 +856,80 @@ fn wifi_routes_merge_and_select_through_the_wifi_side() {
     assert!(r.on(|c| c.select("LOCAL0000LOCAL00", Some(LOCAL_ROUTE))));
     assert_eq!(wifi.calls.lock().unwrap().last().unwrap(), "release");
     assert_eq!(r.attached().last().unwrap(), "local:LOCAL0000LOCAL00");
+}
+
+/// On a board behind a hub, picking or taking a wireless one: the hub's
+/// board leaves the core's slot first, or edits would go on reaching it.
+#[test]
+fn a_wireless_pick_lets_go_of_the_hubs_board_first() {
+    for take in [false, true] {
+        let r = rig();
+        let wifi = Arc::new(FakeWifi::default());
+        *wifi.entries.lock().unwrap() = vec![wifi_entry("WIFI00000000WIFI")];
+        r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
+        r.update(vec![open_bridge()]);
+        r.select_remote();
+        assert!(r.is_remote_active());
+        assert!(!r.attached().last().unwrap().starts_with("local"));
+        // No link to it: nothing changes.
+        wifi.unreachable.store(true, Ordering::SeqCst);
+        assert!(!r.on(move |c| c.pick_wireless("WIFI00000000WIFI", take)));
+        assert!(r.is_remote_active(), "the board in use stays");
+        wifi.unreachable.store(false, Ordering::SeqCst);
+        if take {
+            assert!(r.on(|c| c.pick_wireless("WIFI00000000WIFI", true)));
+        } else {
+            assert!(r.on(|c| c.select("WIFI00000000WIFI", Some(WIFI_ROUTE))));
+        }
+        assert!(!r.is_remote_active());
+        assert!(r.attached().last().unwrap().starts_with("local"), "{:?}", r.attached());
+        assert_eq!(*wifi.calls.lock().unwrap().last().unwrap(), format!("{} WIFI00000000WIFI", if take { "take" } else { "select" }));
+        assert!(!r.composite.remote_was_auto_selected());
+    }
+}
+
+/// One route for this computer's own wireless link, named by what it is now.
+#[test]
+fn a_bluetooth_route_is_this_computers_own() {
+    let r = rig();
+    let wifi = Arc::new(FakeWifi::default());
+    const SN: &str = "BLE000000000000B";
+    *wifi.entries.lock().unwrap() = vec![DeviceEntry { link: Some(LinkKind::Ble), ..wifi_entry(SN) }];
+    *wifi.link.lock().unwrap() = Some(LinkKind::Ble);
+    r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
+    r.local(&[], None);
+    let d = r.composite.devices();
+    assert_eq!((d.len(), d[0].route_label().as_str()), (1, "via Bluetooth"));
+    assert_eq!(d[0].route_id(), WIFI_ROUTE);
+    assert!(r.on(|c| c.select(SN, Some(WIFI_ROUTE))));
+    assert_eq!(*wifi.calls.lock().unwrap(), [format!("select {SN}")]);
+    let s = r.composite.selection_json();
+    assert_eq!((&s["route_id"], &s["link"]), (&serde_json::json!("wifi"), &serde_json::json!("ble")));
+    let j = r.composite.devices_json();
+    assert_eq!(j[0]["kind"], "ble");
+}
+
+/// A board expected back stays listed, and no hub is picked instead.
+#[test]
+fn an_awaited_board_stays_listed_and_blocks_the_automatic_pick() {
+    let r = rig();
+    let wifi = Arc::new(FakeWifi::default());
+    r.composite.set_wifi_routes(Some(wifi.clone() as Arc<dyn WifiRoutes>));
+    r.local(&["LOCAL0000LOCAL00"], Some("LOCAL0000LOCAL00"));
+    *wifi.awaited.lock().unwrap() = Some("LOCAL0000LOCAL00".into());
+    r.local(&[], None);
+    r.update(vec![open_bridge()]);
+    assert!(!r.is_remote_active());
+    let d = r.composite.devices();
+    assert!(d.iter().any(|d| d.serial == "LOCAL0000LOCAL00" && !d.online));
+    assert_eq!(r.composite.selection_json()["serial"], "LOCAL0000LOCAL00");
+    assert!(r.composite.devices_json().as_array().unwrap().iter().any(|d| d["serial"] == "LOCAL0000LOCAL00" && d["selected"] == true));
+    *wifi.awaited.lock().unwrap() = None;
+    r.composite.wifi_changed();
+    assert!(!r.composite.devices().iter().any(|d| d.serial == "LOCAL0000LOCAL00"));
+    assert!(r.is_remote_active(), "given up: the hub it is");
+    assert!(!r.composite.is_remote_picked());
+    // Its own device answers over the air: the hub picked by itself yields.
+    r.composite.local_took_over();
+    assert!(!r.is_remote_active());
 }

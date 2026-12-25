@@ -7,13 +7,16 @@ SettingsSliderRow 1.0 SettingsSliderRow.qml
 SettingsValueRow 1.0 SettingsValueRow.qml
 SettingsButtonRow 1.0 SettingsButtonRow.qml
 SettingsSidebarItem 1.0 SettingsSidebarItem.qml
-SettingsSaveBar 1.0 SettingsSaveBar.qml
+DeviceSaveBar 1.0 DeviceSaveBar.qml
 SettingsContext 1.0 SettingsContext.qml
 SettingsPinRow 1.0 SettingsPinRow.qml
+SettingsNumberRow 1.0 SettingsNumberRow.qml
 SettingsSegmentedRow 1.0 SettingsSegmentedRow.qml
 SettingsStatusLine 1.0 SettingsStatusLine.qml
 WiredOnlyCaption 1.0 WiredOnlyCaption.qml
 RadioPill 1.0 RadioPill.qml
 WiFiJoinSheet 1.0 WiFiJoinSheet.qml
 BluetoothInputSection 1.0 BluetoothInputSection.qml
+WiFiInputsSection 1.0 WiFiInputsSection.qml
 HelpButton 1.0 HelpButton.qml
+DevicePlaceholder 1.0 DevicePlaceholder.qml

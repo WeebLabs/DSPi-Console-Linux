@@ -1,5 +1,4 @@
 module qml
-singleton Theme 1.0 Theme.qml
 DeviceBackupFlow 1.0 DeviceBackupFlow.qml
 SoftwareUpdatePrompts 1.0 SoftwareUpdatePrompts.qml
 SoftwareUpdateWindow 1.0 SoftwareUpdateWindow.qml

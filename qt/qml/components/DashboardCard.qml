@@ -33,6 +33,38 @@ Item {
     function delayText(ms) { return String(Math.round(ms * 10000) / 10000) }
     height: 32 + 1 + (bandCount * 24)
 
+    component Num: Text {
+        textFormat: Text.PlainText
+        font.pixelSize: 10
+        font.family: root.monoFont
+        color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
+    }
+    component Unit: Text {
+        textFormat: Text.PlainText
+        font.pixelSize: 9
+        color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.7) : Qt.rgba(1, 1, 1, 0.45)
+    }
+    // An active band's frequency, the gain of a type that has one, and the Q
+    // of a peaking band; a dash for an off band
+    component BandValues: Row {
+        property int type: 0
+        property real freq: 0
+        property real gain: 0
+        property real q: 0
+        readonly property bool hasGain: [1, 2, 3, 9, 10].indexOf(type) >= 0
+        function trimmed(v, decimals) { return String(Number(v.toFixed(decimals))) }
+        spacing: 2
+        Num { visible: type <= 0; text: "—"; color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.2) : Qt.rgba(1, 1, 1, 0.2) }
+        Num { id: num; visible: type > 0; text: freq.toFixed(0) }
+        Unit { visible: type > 0; text: "Hz"; anchors.baseline: num.baseline }
+        Item { visible: hasGain; width: 4; height: 1 }
+        Num { visible: hasGain; text: (gain > 0 ? "+" : "") + trimmed(gain, 2) }
+        Unit { visible: hasGain; text: "dB"; anchors.baseline: num.baseline }
+        Item { visible: type === 1; width: 4; height: 1 }
+        Num { visible: type === 1; text: trimmed(q, 3) }
+        Unit { visible: type === 1; text: "Q"; anchors.baseline: num.baseline }
+    }
+
     // An off band shows a dash, as on macOS
     readonly property var typeShort: ["–", "PK", "LS", "HS", "HC", "LC", "NO", "AP", "AP1", "LS1", "HS1", "LT", "HC1", "LC1"]
 
@@ -83,6 +115,7 @@ Item {
 
                 // Left channel header
                 Row {
+                    id: leftHead
                     spacing: 6
                     width: isStereo ? parent.width / 2 - 4 : parent.width
                     anchors.verticalCenter: parent.verticalCenter
@@ -95,12 +128,17 @@ Item {
                     Text {
                         textFormat: Text.PlainText
                         text: leftName
+                        // Leaves room for the descriptor and the delay readout
+                        elide: Text.ElideRight
+                        width: Math.max(16, Math.min(implicitWidth, leftHead.width - 12 - 3 * leftHead.spacing - leftTag.width
+                                                     - (leftDelayText.visible ? leftDelayText.width : 0) - (isStereo ? 0 : cardRoot.gearSlot)))
                         font.pixelSize: 11
                         font.weight: Font.Bold
                         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.7)
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        id: leftTag
                         textFormat: Text.PlainText
                         text: leftDescriptor
                         font.pixelSize: 8
@@ -121,6 +159,7 @@ Item {
 
                 // Right channel header (stereo only)
                 Row {
+                    id: rightHead
                     visible: isStereo
                     spacing: 6
                     width: parent.width / 2 - 4
@@ -134,12 +173,17 @@ Item {
                     Text {
                         textFormat: Text.PlainText
                         text: rightName
+                        // Leaves room for the descriptor and the delay readout
+                        elide: Text.ElideRight
+                        width: Math.max(16, Math.min(implicitWidth, rightHead.width - 12 - 3 * rightHead.spacing - rightTag.width
+                                                     - (rightDelayText.visible ? rightDelayText.width : 0) - cardRoot.gearSlot))
                         font.pixelSize: 11
                         font.weight: Font.Bold
                         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.7)
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                        id: rightTag
                         textFormat: Text.PlainText
                         text: rightDescriptor
                         font.pixelSize: 8
@@ -151,6 +195,7 @@ Item {
             }
             // Delay readouts at the right of each half (output cards)
             Text {
+                id: leftDelayText
                 textFormat: Text.PlainText
                 visible: cardRoot.leftDelay >= 0
                 x: (isStereo ? parent.width / 2 : parent.width - cardRoot.gearSlot) - width - 10
@@ -162,6 +207,7 @@ Item {
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
             }
             Text {
+                id: rightDelayText
                 textFormat: Text.PlainText
                 visible: isStereo && cardRoot.rightDelay >= 0
                 x: parent.width - cardRoot.gearSlot - width - 10
@@ -221,42 +267,14 @@ Item {
                             horizontalAlignment: Text.AlignLeft
                         }
 
-                        Row {
+                        BandValues {
                             anchors.right: parent.right
-                            anchors.rightMargin: 24
+                            anchors.rightMargin: isStereo ? 20 : 12
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 8
-
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: cardRoot.ft(leftChannel, index) > 0
-                                text: cardRoot.ff(leftChannel, index).toFixed(1) + " Hz"
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: cardRoot.ft(leftChannel, index) > 0
-                                text: cardRoot.fg(leftChannel, index).toFixed(1) + " dB"
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: cardRoot.ft(leftChannel, index) > 0
-                                text: "Q " + cardRoot.fq(leftChannel, index).toFixed(3)
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                            type: cardRoot.ft(leftChannel, index)
+                            freq: cardRoot.ff(leftChannel, index)
+                            gain: cardRoot.fg(leftChannel, index)
+                            q: cardRoot.fq(leftChannel, index)
                         }
                     }
 
@@ -278,42 +296,14 @@ Item {
                             horizontalAlignment: Text.AlignLeft
                         }
 
-                        Row {
+                        BandValues {
                             anchors.right: parent.right
-                            anchors.rightMargin: 24
+                            anchors.rightMargin: 12
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 8
-
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
-                                text: cardRoot.ff(rightChannel, index).toFixed(1) + " Hz"
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
-                                text: cardRoot.fg(rightChannel, index).toFixed(1) + " dB"
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                textFormat: Text.PlainText
-                                visible: rightChannel >= 0 && cardRoot.ft(rightChannel, index) > 0
-                                text: "Q " + cardRoot.fq(rightChannel, index).toFixed(3)
-                                font.pixelSize: 10
-                                font.family: root.monoFont
-                                color: isMacOS ? MacColors.opacity(MacColors.label, 0.8) : Qt.rgba(1, 1, 1, 0.7)
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                            type: rightChannel >= 0 ? cardRoot.ft(rightChannel, index) : 0
+                            freq: cardRoot.ff(rightChannel, index)
+                            gain: cardRoot.fg(rightChannel, index)
+                            q: cardRoot.fq(rightChannel, index)
                         }
                     }
                 }

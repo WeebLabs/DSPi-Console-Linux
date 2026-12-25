@@ -3,11 +3,10 @@
 Copied from https://github.com/WeebLabs/DSPi-Link: `spec/`, `policy/`,
 `fixtures/` and `LICENSE` (MIT), unmodified.
 
-- Commit: `89811cbc396ed179f74d63a0623fd8e5af418f00` (2026-12-10, "Registry and
-  spec: follow firmware v1.1.7-beta3 (908d029)"), protocol spec 1.3, firmware
-  1.1.7-beta3. This is the commit the macOS and Windows Consoles' v1.1.7-beta3
-  releases follow (the repository has no matching tag; `git describe` gives
-  `bridge-v0.1.0-16-g89811cb`).
+- Commit: `2f3b7af` (2026-12-24, protocol spec following firmware `61fb265`,
+  wire V42), the commit the macOS Console's `release/v1.1.7` (eab86e7) follows.
+  Its registry copy differs from `core/protocol/` only in the text of
+  `RADIO.BLE_STATUS`.
 
 Used by the core's `link` module (`core/src/link/`):
 

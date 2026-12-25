@@ -84,6 +84,7 @@ public:
     // order (1 or 2)
     Q_INVOKABLE void setOrderSelection(int band, int order);
     Q_INVOKABLE void selectAll();
+    Q_INVOKABLE bool hasBands() const;
     Q_INVOKABLE void deselectAll();
     Q_INVOKABLE void selectBand(int band, bool toggle, bool range);
     // A click on a band's number in the list: toggle adds or removes it,
@@ -216,6 +217,7 @@ private:
     FilterParams m_bands[BANDS_PER_CHANNEL];
     FilterParams m_xover[MAX_XOVER_BANDS];
     int m_xoverCount = 0;
+    bool m_flat = false;                // Bypass Master EQ covers this channel
     float m_offset = 0.0f;
     double m_bandCurve[BANDS_PER_CHANNEL][MAGNITUDE_POINTS];
     double m_combined[MAGNITUDE_POINTS];
@@ -247,7 +249,7 @@ private:
     bool m_inDrag[BANDS_PER_CHANNEL] = {};
     FilterParams m_start[BANDS_PER_CHANNEL];
     QRectF m_marquee;
-    bool m_marqueeAdd = false;
+    bool m_marqueeBase[BANDS_PER_CHANNEL] = {};   // selected before the marquee
     bool m_editing = false;               // live values not yet committed
 
     // Live device writes

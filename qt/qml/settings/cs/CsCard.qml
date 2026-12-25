@@ -4,7 +4,8 @@ import "../../components"
 
 // One card on the Control pages: a header (disclosure chevron, badge, an
 // editable name over a one-line summary, trailing status, remove), the
-// body rows while expanded, and a footer (the Apply row).
+// notice (shown folded too), the body rows while expanded, and a footer (the
+// Apply row).
 Rectangle {
     id: card
     property bool expanded: false
@@ -12,12 +13,15 @@ Rectangle {
     property string placeholder: ""
     property bool nameEditable: true
     property string summary: ""
+    property int summaryLines: 1         // how many lines the summary may take
     property color summaryColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
     property bool removable: true
     property string removeTip: "Remove"
+    property bool removeEnabled: true
     default property alias body: bodyColumn.data
     property alias badge: badgeSlot.data
     property alias trailing: trailingRow.data
+    property alias notice: noticeColumn.data
     property alias footer: footerColumn.data
     signal toggle()
     signal nameEdited(string text)
@@ -36,8 +40,15 @@ Rectangle {
         Item {
             id: header
             width: parent.width
-            height: 48
+            height: Math.max(48, words.height + 11)
 
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 1
+                radius: card.radius - 1
+                color: !isMacOS && headerHover.hovered ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
+            }
+            HoverHandler { id: headerHover }
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
@@ -61,6 +72,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Column {
+                id: words
                 anchors.left: badgeSlot.right
                 anchors.leftMargin: 10
                 anchors.right: trailingRow.left
@@ -123,6 +135,8 @@ Rectangle {
                     textFormat: Text.PlainText
                     width: parent.width
                     elide: Text.ElideRight
+                    wrapMode: card.summaryLines > 1 ? Text.WordWrap : Text.NoWrap
+                    maximumLineCount: card.summaryLines
                     text: card.summary
                     font.pixelSize: 11
                     color: card.summaryColor
@@ -141,6 +155,7 @@ Rectangle {
                 bare: true
                 icon: "trash"
                 tip: card.removeTip
+                usable: card.removeEnabled
                 anchors.right: parent.right
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
@@ -148,6 +163,10 @@ Rectangle {
             }
         }
 
+        Column {
+            id: noticeColumn
+            width: parent.width
+        }
         Column {
             id: bodyColumn
             width: parent.width

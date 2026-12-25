@@ -9,6 +9,11 @@ Flickable {
     property string title: ""
     property string subtitle: ""
     property var ctx                       // SettingsContext, set by the window
+    // A page of pins and clocks: its controls wait while the device is busy
+    // with a preset, an import or a pin move (well under a second over USB),
+    // without greying out for it
+    property bool wiring: false
+    readonly property bool waits: wiring && ["", "fetch", "reload", "resync"].indexOf(bridge.operation || "") < 0
     default property alias content: body.data
 
     contentWidth: width
@@ -44,5 +49,11 @@ Flickable {
             width: parent.width
             spacing: isMacOS ? 11 : 18
         }
+    }
+    MouseArea {
+        objectName: "hold"
+        anchors.fill: column
+        visible: page.waits
+        hoverEnabled: true
     }
 }

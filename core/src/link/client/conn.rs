@@ -496,10 +496,12 @@ impl LinkClient {
     /// A write still waiting for a slot is dropped when a newer write to the
     /// same command and address arrives: during a drag only the latest value
     /// matters. The dropped write's completion then answers with the newer
-    /// one's status. Writes with no payload are actions, each of which
-    /// counts, so they are never dropped. Lock held.
+    /// one's status. Only plain values: actions and edits whose order matters
+    /// all go out ([`crate::registry::coalesces_repeats`]). Lock held.
     fn take_superseded_locked(g: &mut Inner, request: &CmdRequest) -> Option<PendingCmd> {
-        if request.direction != Direction::Set || request.payload.is_empty() {
+        if request.direction != Direction::Set
+            || !crate::registry::coalesces_repeats(request.command_id(), &request.payload)
+        {
             return None;
         }
         let index = g.unsent.iter().position(|q| {

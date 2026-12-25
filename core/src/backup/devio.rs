@@ -1,26 +1,25 @@
-//! What the backup asks of the device, with the waits the Windows Console's
-//! view model does for it (`MainViewModel.Backup.cs`): preset operations that
-//! return once the device and the core state agree, the directory polls,
-//! the link lock lease, cancellation and progress.
+//! What a backup and a restore ask of the device, with the waits they need:
+//! preset operations that return once the device and the core state agree, the
+//! device lock, cancellation and progress. The waits run with the core's lock
+//! released, so the UI keeps running.
 //!
-//! Windows waits on notifications (BULK_INVALIDATED, the input source
-//! switch). Here the GUI drains the notification queue, so the waits read
-//! the notification monitor log instead, which records every packet as it
-//! arrives whoever drains the queue.
+//! The GUI drains the notification queue, so a wait for one reads the
+//! notification monitor log instead, which records every packet as it arrives.
 
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::link::client::lock::{self, DeviceLockGuard};
-use crate::link::client::notices::lock_text;
+use crate::preset::wait_for_preset_save;
 use crate::protocol::*;
 use crate::registry::{vc, VendorCommand};
+use crate::cs::CsIo;
+use crate::saving::{read_save_state, wait_for_save_state, SAVE_PRESET_WIRING};
 use crate::transport::{Device, DeviceError, LegacyStatusFamily, LinkKind, Transport, VcStatus};
 use crate::types::{PresetDirectory, CHANNEL_NAME_LEN};
 
 use super::plan::Timing;
-use super::radio_plan::Link;
 use super::{Cancel, CoreAccess, Progress};
 
 pub const SLOT_COUNT: usize = 10;
@@ -29,8 +28,7 @@ pub const SLOT_COUNT: usize = 10;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stop {
     Cancelled,
-    /// A message already worded for the user (Windows `Describe` passes these
-    /// through).
+    /// The reason as a sentence for the user.
     Io(String),
 }
 
@@ -49,16 +47,7 @@ impl From<DeviceError> for Stop {
     }
 }
 
-impl Stop {
-    pub fn message(&self) -> String {
-        match self {
-            Stop::Cancelled => "The operation was cancelled.".into(),
-            Stop::Io(m) => m.clone(),
-        }
-    }
-}
-
-/// The link lock, renewed before a hub's 60 s limit (Windows `LockLease`).
+/// The device lock, renewed before a hub's 60 s limit.
 pub struct Lease {
     transport: Arc<dyn Transport>,
     reason: &'static str,
@@ -81,8 +70,7 @@ impl Lease {
         }
         // The holder's own acquire only extends the lock, and one release
         // clears it: take it again first, then forget the old guard without
-        // releasing, so no other console gets in between (Windows releases
-        // first; this closes that gap).
+        // releasing, so no other console gets in between.
         let again = lock::acquire(&self.transport, self.reason, LOCK_TIMEOUT);
         self.since = Instant::now();
         match again {
@@ -90,19 +78,10 @@ impl Lease {
             None => self.guard = None,
         }
         if self.guard.is_none() {
-            return Err(Stop::Io(format!("{}; another console took the device part way through.", lock::refusal_message())));
+            return Err(Stop::Io(format!("{}.", lock::refusal_message())));
         }
         Ok(())
     }
-}
-
-/// `LinkLockNotice.RetryHint`: nothing to retry when this console only views the device.
-pub fn retry_hint() -> &'static str {
-    if lock::refusal_message() == lock_text::DENIED { "" } else { "; try again in a moment" }
-}
-
-pub fn lock_refused_message(action: &str) -> String {
-    format!("Could not {action} the device: {}{}.", lock::refusal_message(), retry_hint())
 }
 
 /// One run: the core, its timing, the cancel flag, progress and the lock.
@@ -110,8 +89,11 @@ pub struct Ctx<'a, A: CoreAccess> {
     pub a: &'a A,
     pub timing: Timing,
     pub network: bool,
-    /// USB, a hub or Wi-Fi: which radio and control-interface writes may go.
-    pub link: Link,
+    /// The board's own USB port here: only then does it take changes to its
+    /// radio and its control interfaces.
+    pub local_usb: bool,
+    /// The connection the run started on.
+    generation: Option<u64>,
     pub cancel: &'a Cancel,
     pub progress: &'a Progress,
     pub lease: Option<Lease>,
@@ -121,13 +103,22 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
     pub fn new(a: &'a A, cancel: &'a Cancel, progress: &'a Progress) -> Self {
         let caps = a.with(|c| c.device_manager.transport().map(|t| t.caps())).unwrap_or_default();
         let network = caps.is_remote;
-        let link = match caps.link {
-            LinkKind::Usb if network => Link::Hub,
-            LinkKind::Usb => Link::Usb,
-            LinkKind::Hub => Link::Hub,
-            LinkKind::Wifi => Link::Wifi,
-        };
-        Ctx { a, timing: if network { Timing::NETWORK } else { Timing::USB }, network, link, cancel, progress, lease: None }
+        let generation = a.with(|c| c.dev().ok().map(|d| d.generation()));
+        Ctx {
+            a,
+            timing: if network { Timing::NETWORK } else { Timing::USB },
+            network,
+            local_usb: !network && caps.link == LinkKind::Usb,
+            generation,
+            cancel,
+            progress,
+            lease: None,
+        }
+    }
+
+    /// Still on the device the run started with.
+    pub fn same_device(&self) -> bool {
+        self.generation.is_some() && self.a.with(|c| c.dev().ok().map(|d| d.generation())) == self.generation
     }
 
     pub fn report(&self, fraction: f64, status: impl Into<String>) {
@@ -165,24 +156,10 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
         Duration::from_millis(if self.network { 100 } else { 25 })
     }
 
-    /// Apply a preset document within the run's lock (Windows
-    /// `PresetFileService.ApplyLockedAsync`): `import_preset` would take the
-    /// lock again and release it at its end, letting another console in
-    /// between this run's writes. Refused (no lease and the lock taken
-    /// elsewhere) is a failure, not an empty report.
+    /// Apply a preset document within the run's lock: `import_preset` would
+    /// release it at its end, letting another console in between.
     pub fn import(&self, doc: &serde_json::Value, options: u32) -> R<crate::presetfile::ImportReport> {
-        let held = self.lease.is_some();
-        let r = self.a.with(|c| if held { c.import_preset_unlocked(doc, options) } else { c.import_preset(doc, options) })?;
-        if r.locked_out {
-            return Err(Stop::Io(lock_refused_message("apply a configuration to")));
-        }
-        Ok(r)
-    }
-
-    /// STORE.OUTPUT_CONFIG_SAVE within the run's lock.
-    pub fn save_output_config(&self) -> crate::transport::Result<u8> {
-        let held = self.lease.is_some();
-        self.a.with(|c| if held { c.save_output_config_unlocked() } else { c.save_output_config() })
+        Ok(self.a.with(|c| c.import_preset_unlocked(doc, options))?)
     }
 
     pub fn keep_lock(&mut self) -> R<()> {
@@ -200,17 +177,13 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
         if self.connected() { Ok(()) } else { Err(Stop::Io("The device disconnected.".into())) }
     }
 
-    pub fn disconnected_or(&self, message: &str) -> String {
-        if self.connected() { message.into() } else { "The device disconnected.".into() }
-    }
-
     /// The command handle, for device I/O done without the core lock.
     pub fn dev(&self) -> R<Device> {
         self.a.with(|c| c.dev()).map_err(|_| Stop::Io("The device disconnected.".into()))
     }
 
-    /// The board has the command in that direction (the registry's answer
-    /// when the board sent no command bitmap), as Windows `Implements`.
+    /// The board has the command in that direction (the registry's
+    /// answer when the board sent no command bitmap).
     pub fn implements(&self, cmd: &VendorCommand, get: bool) -> bool {
         let Ok(dev) = self.dev() else { return false };
         let known = if get { dev.implements(cmd) } else { dev.implements_set(cmd) };
@@ -221,7 +194,7 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
         self.dev().ok()?.get_len(cmd, value, len).ok()
     }
 
-    /// A SET that waits for the device's verdict (Windows `SetAndWait`).
+    /// A SET that waits for the device's verdict.
     pub fn set(&self, cmd: &VendorCommand, value: u16, data: &[u8]) -> VcStatus {
         match self.dev() {
             Ok(d) => d.set(cmd, value, data, true),
@@ -335,8 +308,7 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
 
     /// Load a slot and return once the core shows it in full: the device's
     /// BULK_INVALIDATED(PRESET), the re-read, then up to `source_settle` for
-    /// the input source switch a load may make after it
-    /// (`LoadPresetSettledAsync`). Returns the device's PRESET_* status.
+    /// the input source switch a load may make after it. Returns the device's PRESET_* status.
     pub fn load_settled(&self, slot: usize, timeout: Duration, source_settle: Duration, cancellable: bool) -> R<u8> {
         if !self.connected() {
             return Err(Stop::Io("The device is not connected.".into()));
@@ -371,50 +343,88 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
             c.capture_baseline();
         });
         if source_settle > Duration::ZERO {
-            let switched = |t: &str| t.contains("input_config.input_source");
+            let switched = |t: &str| t.contains("input.source ");
             self.wait_notified(&mut mark, &switched, source_settle, cancellable)?;
             self.read_input_source();
         }
         Ok(status)
     }
 
-    /// STORE.FACTORY_RESET (no flash write, stored presets kept), returning
-    /// once the core shows the defaults; then up to `source_settle` for the
-    /// switch to USB it queues (`FactoryResetSettledAsync`). A FLASH_* status.
-    pub fn factory_reset_settled(&self, timeout: Duration, source_settle: Duration, cancellable: bool) -> R<u8> {
-        if !self.connected() {
-            return Err(Stop::Io("The device is not connected.".into()));
+    /// STORE.RESET_SOUND: the filters, mixer and effects to their defaults, in
+    /// RAM only; the device settings, the input and the volumes stay. Returns
+    /// once the core shows it. A FLASH_* status.
+    pub fn reset_sound(&self) -> R<u8> {
+        match self.a.with(|c| c.reset_sound()) {
+            Ok(s) => Ok(s),
+            Err(DeviceError::NotConnected) => Err(Stop::Io("The device disconnected.".into())),
+            Err(_) => Err(Stop::Io("The device's settings could not be read back after the reset.".into())),
         }
-        let what = "the reset to factory settings";
-        let mut mark = self.notify_mark();
-        let started = Instant::now();
-        let status = self.preset_action(&vc::STORE::FACTORY_RESET, 0, LegacyStatusFamily::Flash)?;
-        if status != FLASH_OK {
-            return Ok(status);
+    }
+
+    /// Sets what the active preset recalls and waits until the wiring has
+    /// followed (macOS `DeviceSteps.setRecall`). None when done, or why not.
+    pub fn set_recall(&self, recall: u8, cancellable: bool) -> R<Option<String>> {
+        if self.a.with(|c| c.state.preset_recall) == recall {
+            return Ok(None);
         }
-        let bulk = |t: &str| t.contains("v2.BulkInvalidated") && t.contains("source=FACTORY");
-        if !self.wait_notified(&mut mark, &bulk, timeout, cancellable)? {
-            return Err(Stop::Io(format!(
-                "The device did not confirm {what} within {} seconds.",
-                timeout.as_secs_f64().round()
-            )));
+        let dev = self.dev()?;
+        let status = dev.set(&vc::STORE::PRESET_RECALL, 0, &[recall], true);
+        if status != VcStatus::Ok {
+            self.ensure_connected()?;
+            return Ok(Some(status.reason().into()));
         }
-        self.refresh_until(started + timeout, what, cancellable)?;
+        let own = recall & PRESET_RECALL_WIRING != 0;
+        if wait_for_save_state(&dev, Duration::from_secs(5), |s| s.has(SAVE_PRESET_WIRING) == own).is_none() {
+            self.ensure_connected()?;
+            return Ok(Some("the device did not change the wiring".into()));
+        }
+        // The pins themselves follow on the device's main loop
+        self.sleep_or_cancel(Duration::from_millis(300), cancellable)?;
+        self.refresh_until(Instant::now() + Duration::from_secs(3), "the wiring change", cancellable)?;
+        Ok(None)
+    }
+
+    /// Run a Control Surfaces operation on a copy of its state, with the
+    /// core's lock released: a full read is ~180 round trips.
+    pub fn with_cs<T>(&self, f: impl FnOnce(&mut CsIo) -> T) -> R<T> {
+        let dev = self.dev()?;
+        let mut copy = self.a.with(|c| c.cs.clone());
+        let r = f(&mut CsIo { dev: &dev, cs: &mut copy });
         self.a.with(|c| {
-            // Outside the bulk image; the reset may have changed them.
-            let _ = c.fetch_dac_mute();
-            let _ = c.fetch_decode_config();
-            c.capture_baseline();
+            if c.dev().ok().map(|d| d.generation()) == Some(dev.generation()) {
+                copy.learn = c.cs.learn;
+                c.cs = copy;
+            }
         });
-        if self.a.with(|c| c.state.input_source) != INPUT_SOURCE_USB {
-            self.wait_for_source(INPUT_SOURCE_USB, source_settle, cancellable)?;
+        Ok(r)
+    }
+
+    /// Load a slot; None once the device plays it, or why not.
+    pub fn load(&self, slot: usize, cancellable: bool) -> R<Option<String>> {
+        match self.load_settled(slot, self.timing.reload, self.timing.source_settle, cancellable) {
+            Ok(PRESET_OK) if self.directory().is_some_and(|d| d.last_active as usize == slot) => Ok(None),
+            // A damaged slot leaves the live state as it was
+            Ok(PRESET_OK) => {
+                self.ensure_connected()?;
+                Ok(Some("the device did not stay on it".into()))
+            }
+            Ok(status) => {
+                self.ensure_connected()?;
+                Ok(Some(preset_failure(status)))
+            }
+            Err(Stop::Cancelled) => Err(Stop::Cancelled),
+            Err(Stop::Io(m)) => {
+                self.ensure_connected()?;
+                let mut why = m.trim_end_matches('.').to_string();
+                why[..1].make_ascii_lowercase();
+                Ok(Some(why))
+            }
         }
-        Ok(status)
     }
 
     /// Delete a slot and return once the directory shows it empty; when it
     /// was the active slot the device also resets its live state, which is
-    /// read back then (`DeletePresetSettledAsync`).
+    /// read back then.
     pub fn delete_settled(&self, slot: usize, timeout: Duration, source_settle: Duration, cancellable: bool) -> R<u8> {
         if !self.connected() {
             return Err(Stop::Io("The device is not connected.".into()));
@@ -451,20 +461,39 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
         Ok(status)
     }
 
-    /// Name a slot and save the live state to it, returning once the
-    /// directory shows the save (the slot occupied and active), then the name
-    /// read back (`SavePresetSettledAsync`). (status, name stored).
-    pub fn save_settled(&self, slot: usize, name: Option<&str>, timeout: Duration) -> R<(u8, bool)> {
+    /// Name a slot and save the live state to it, returning once the device
+    /// has stored it (STORE.SAVE_STATE) and the directory shows it, and the
+    /// name reads back. (status, name stored); the old name stays with a
+    /// preset that was not saved.
+    pub fn save_settled(&self, slot: usize, name: &str, timeout: Duration) -> R<(u8, bool)> {
         if !self.connected() {
             return Err(Stop::Io("The device is not connected.".into()));
         }
-        let stored = super::cs_wire::fit_name(name.unwrap_or(""));
+        let stored = super::cs_plan::fit_name(name);
+        // Named first: the save stores the name with the preset, which an early
+        // stop then keeps
+        let old = self.a.with(|c| c.state.preset_names[slot]);
         let name_sent = self.a.with(|c| c.set_preset_name(slot as u8, &stored).is_ok());
+        let put_name_back = || {
+            let len = old.iter().position(|&b| b == 0).unwrap_or(old.len());
+            let _ = self.a.with(|c| c.set_preset_name(slot as u8, &String::from_utf8_lossy(&old[..len])));
+        };
+        let dev = self.dev()?;
+        let before = read_save_state(&dev);
         let status = self.preset_action(&vc::STORE::PRESET_SAVE, slot as u8, LegacyStatusFamily::Preset)?;
         if status != PRESET_OK {
+            put_name_back();
             return Ok((status, false));
         }
         let bit = 1u16 << slot;
+        if let Some(before) = before {
+            let result = wait_for_preset_save(&dev, &before, timeout).0;
+            if result != PRESET_OK {
+                self.ensure_connected()?;
+                put_name_back();
+                return Ok((result, false));
+            }
+        }
         if !self.wait_directory(|d| d.occupied_mask & bit != 0 && d.last_active as usize == slot, timeout, true)? {
             return Err(Stop::Io(format!("The device did not confirm saving preset {}.", slot + 1)));
         }
@@ -501,7 +530,7 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
     // ── Device-global values ──
 
     /// The live master volume, written and waited for, so a save right after
-    /// stores it (`SetMasterVolumeNowAsync`; 0.1 dB, −128 mutes).
+    /// stores it (0.1 dB, −128 mutes).
     pub fn set_master_volume_now(&self, db: f32) -> bool {
         let send = master_volume_wire_value(db);
         let ok = self.set(&vc::ROUTE::MASTER_VOLUME, 0, &send.to_le_bytes()) == VcStatus::Ok;
@@ -511,58 +540,8 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
         ok
     }
 
-    pub fn saved_master_volume(&self) -> Option<f32> {
-        let d = self.read(&vc::ROUTE::MASTER_VOLUME_SAVED, 0, 4)?;
-        (d.len() >= 4).then(|| f32::from_le_bytes([d[0], d[1], d[2], d[3]]))
-    }
-
-    /// MASTER_VOLUME_SAVE, confirmed by reading the saved value back.
-    pub fn save_master_volume_settled(&self, expected: f32, timeout: Duration) -> R<bool> {
-        let status = self.a.with(|c| c.save_master_volume());
-        if !matches!(status, Ok(PRESET_OK)) {
-            return Ok(false);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.saved_master_volume().is_some_and(|s| (s - expected).abs() < 0.06) {
-                return Ok(true);
-            }
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            self.sleep(self.poll_interval())?;
-        }
-    }
-
-    pub fn read_user_mute(&self) -> Option<bool> {
-        if !self.implements(&vc::ROUTE::USER_MUTE, true) {
-            return None;
-        }
-        self.read(&vc::ROUTE::USER_MUTE, 0, 1)?.first().map(|&b| b != 0)
-    }
-
-    /// Put the user mute back as it was; the problem in words, or None.
-    pub fn restore_user_mute(&self, wanted: Option<bool>) -> Option<String> {
-        let mute = wanted?;
-        if !self.connected() {
-            return None;
-        }
-        if self.read_user_mute() == Some(mute) {
-            return None;
-        }
-        if self.set(&vc::ROUTE::USER_MUTE, 0, &[mute as u8]) == VcStatus::Ok {
-            self.a.with(|c| c.state.user_mute = mute);
-            return None;
-        }
-        Some(if mute {
-            "The device was muted before this ran, and could not be muted again.".into()
-        } else {
-            "The device was not muted before this ran, and could not be unmuted again.".into()
-        })
-    }
-
     /// Let the writes already made reach the device before the next step
-    /// depends on them (`QuiesceAsync`).
+    /// depends on them.
     pub fn quiesce(&self, settle: Duration, cancellable: bool) -> R<()> {
         self.a.with(|c| c.flush_band_writes());
         self.sleep_or_cancel(settle, cancellable)?;
@@ -575,4 +554,9 @@ impl<'a, A: CoreAccess> Ctx<'a, A> {
 /// The value the device stores for a master volume (−128 mutes; 0.1 dB).
 pub fn master_volume_wire_value(db: f32) -> f32 {
     if db <= -127.5 { -128.0 } else { (db * 10.0).round_ties_even() / 10.0 }
+}
+
+/// Why a preset operation failed (macOS `presetFailureText`).
+pub fn preset_failure(status: u8) -> String {
+    if status == PRESET_STATUS_LOCKED { lock::refusal_message() } else { format!("error {status}") }
 }

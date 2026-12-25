@@ -26,6 +26,7 @@ AppWindow {
     readonly property int pairCount: Math.max(1, Math.floor(bridge.numOutputChannels / 2))
 
     function pairNames() {
+        bridge.namesRevision
         var n = []
         for (var p = 0; p < pairCount; p++)
             n.push(bridge.channelName(2 * p + 2) + " / " + bridge.channelName(2 * p + 3))
@@ -147,7 +148,8 @@ AppWindow {
                                 ctx.fillText(marks[i][1], gx, h + 12)
                             }
                             ctx.textAlign = "right"
-                            for (var g = Math.ceil(dMin / 10) * 10; g <= dMax; g += 10) {
+                            var step = dMax - dMin > 40 ? 10 : 5
+                            for (var g = Math.ceil(dMin / step) * step; g <= dMax; g += step) {
                                 var gy = yOf(g)
                                 ctx.beginPath(); ctx.moveTo(left, gy); ctx.lineTo(left + w, gy); ctx.stroke()
                                 ctx.fillText(g, left - 5, gy + 3)
@@ -179,6 +181,7 @@ AppWindow {
 
                     // Legend
                     Rectangle {
+                        visible: bridge.crossfeedEnabled
                         anchors.top: parent.top
                         anchors.right: parent.right
                         anchors.margins: 14
@@ -280,7 +283,7 @@ AppWindow {
 
                     ParamRow {
                         id: freqRow
-                        label: "Cutoff Frequency"; unit: "Hz"; from: 500; to: 2000; stepSize: 10; decimals: 0
+                        label: "Cutoff Frequency"; unit: "Hz"; from: 500; to: 2000; stepSize: 0.1; decimals: 1; wheelStep: 10; defaultValue: 700
                         value: bridge.crossfeedFreq
                         caption: "Simulates head shadow lowpass cutoff. Lower = more bass crossfeed. Typical: 650–700 Hz."
                         onLiveChanged: bridge.setCrossfeedFreq(v, true)
@@ -292,7 +295,7 @@ AppWindow {
                     Divider {}
                     ParamRow {
                         id: feedRow
-                        label: "Feed Level"; unit: "dB"; from: 0; to: 15; stepSize: 0.1; decimals: 1
+                        label: "Feed Level"; unit: "dB"; from: 0; to: 15; stepSize: 0.1; decimals: 1; defaultValue: 4.5
                         value: bridge.crossfeedFeed
                         caption: "Crossfeed attenuation below the direct signal. Higher = more crossfeed. Typical: 4.5–9.5 dB."
                         onLiveChanged: bridge.setCrossfeedFeed(v, true)

@@ -1,7 +1,7 @@
 # Vendor protocol registry
 
 Verbatim copies of the firmware's `Documentation/protocol/` files
-(`WeebLabs/DSPi`, tag `v1.1.7-beta3`, commit `d66f9be`; identical to the
+(`WeebLabs/DSPi`, tag `v1.1.7-beta4`, commit `309cfdc`; identical to the
 macOS Console's `Protocol/`):
 
 - `dspi_commands.json`: every page and command of the paged protocol.

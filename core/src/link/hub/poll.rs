@@ -8,8 +8,8 @@
 //! tick neither speeds nor bursts a poll; rates cap at 20 Hz and a session's
 //! polls fit 200 kB/s together; three failures in a row send one
 //! `poll.error` per subscriber and halve the rate until a read succeeds.
-//! Reads go through the device's router as the hub (see `LinkHub`), so they
-//! queue with every other command and never split a chunk session.
+//! Reads go through the device's router as the hub (see `LinkHub`): over USB
+//! they queue with every other command, over a wireless link beside it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use super::clock::Clock;
 use super::SessionId;
 use crate::link::frames::{CmdRequest, CmdResponse, Direction};
+use crate::link::messages::LinkKind;
 use crate::link::policy::{CommandClass, Policy, Role};
 use crate::link::status::LinkStatus;
 
@@ -52,6 +53,20 @@ pub struct PollGrant {
 }
 
 pub const MAX_SLOT: i64 = 15;
+/// Reads per second for the polls of a device reached over Wi-Fi and over
+/// Bluetooth LE (macOS `WiFiTuning` / `BLETuning.maxPollRequestsPerSecond`).
+pub const WIFI_MAX_REQUESTS_PER_SECOND: f64 = 50.0;
+pub const BLE_MAX_REQUESTS_PER_SECOND: f64 = 8.0;
+
+/// The cap for a device reached over `link`.
+pub fn max_requests_over(link: &LinkKind) -> Option<f64> {
+    match link {
+        LinkKind::Wifi => Some(WIFI_MAX_REQUESTS_PER_SECOND),
+        LinkKind::Ble => Some(BLE_MAX_REQUESTS_PER_SECOND),
+        _ => None,
+    }
+}
+
 pub const FAILURES_BEFORE_ERROR: u32 = 3;
 
 pub type ExecuteFn = Arc<dyn Fn(CmdRequest) -> CmdResponse + Send + Sync>;
@@ -83,6 +98,8 @@ impl Default for PollConfig {
 struct Sub {
     id: u64,
     capped_hz: f64,
+    /// Within the session's byte budget.
+    budget_hz: f64,
     granted_hz: f64,
     deliver_acc: f64,
 }
@@ -107,6 +124,8 @@ struct State {
     specs: HashMap<PollSpec, SpecState>,
     session_slots: HashMap<SessionId, HashMap<u8, PollSpec>>,
     last_tick: Instant,
+    /// What the device's link takes, `None` without a limit (USB).
+    max_requests: Option<f64>,
     next_id: u64,
 }
 
@@ -141,7 +160,7 @@ impl PollScheduler {
         let now = clock.now();
         let drive = config.drive_with_thread;
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { specs: HashMap::new(), session_slots: HashMap::new(), last_tick: now, next_id: 0 }),
+            state: Mutex::new(State { specs: HashMap::new(), session_slots: HashMap::new(), last_tick: now, max_requests: None, next_id: 0 }),
             tick_gate: Mutex::new(()),
             stopped: AtomicBool::new(false),
             wake: Condvar::new(),
@@ -236,7 +255,7 @@ impl PollScheduler {
                 error_reported: false,
                 rate_factor: 1.0,
             });
-            state.subs.insert((session, slot), Sub { id: sub_id, capped_hz: capped, granted_hz: 0.0, deliver_acc: 0.0 });
+            state.subs.insert((session, slot), Sub { id: sub_id, capped_hz: capped, budget_hz: 0.0, granted_hz: 0.0, deliver_acc: 0.0 });
             st.session_slots.entry(session).or_default().insert(slot, r.spec);
         }
         self.rescale_locked(&mut st, session);
@@ -263,6 +282,15 @@ impl PollScheduler {
         self.rescale_locked(&mut st, session);
     }
 
+    /// Reads per second the device's link takes over all sessions (a
+    /// wireless one shares the air with the audio), `None` without a limit.
+    /// Rates already granted change with it.
+    pub fn set_max_requests_per_second(&self, max: Option<f64>) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.max_requests = max;
+        fit_to_link_locked(&mut st);
+    }
+
     pub fn unsubscribe_all(&self, session: SessionId) {
         let mut st = self.inner.state.lock().unwrap();
         let Some(slots) = st.session_slots.get(&session) else { return };
@@ -271,6 +299,7 @@ impl PollScheduler {
             remove_slot_locked(&mut st, session, slot);
         }
         st.session_slots.remove(&session);
+        fit_to_link_locked(&mut st);
     }
 
     // ── Queries ──
@@ -473,9 +502,26 @@ impl PollScheduler {
         let scale = if total > budget && total > 0.0 { budget / total } else { 1.0 };
         for (slot, spec) in slots {
             if let Some(sub) = st.specs.get_mut(&spec).and_then(|s| s.subs.get_mut(&(session, slot))) {
-                sub.granted_hz = sub.capped_hz * scale;
+                sub.budget_hz = sub.capped_hz * scale;
             }
         }
+        fit_to_link_locked(st);
+    }
+}
+
+/// Every grant from its budgeted rate, scaled by one common factor when the
+/// executed reads (each spec runs at its fastest reader's rate) would pass
+/// what the link takes.
+fn fit_to_link_locked(st: &mut State) {
+    let factor = match st.max_requests {
+        Some(cap) => {
+            let total: f64 = st.specs.values().map(|s| s.subs.values().map(|s| s.budget_hz).fold(0.0, f64::max)).sum();
+            if total > cap { cap / total } else { 1.0 }
+        }
+        None => 1.0,
+    };
+    for sub in st.specs.values_mut().flat_map(|s| s.subs.values_mut()) {
+        sub.granted_hz = sub.budget_hz * factor;
     }
 }
 
@@ -604,6 +650,28 @@ mod tests {
         assert!((g[1].hz - 12.5).abs() < 1e-9);
         // Dropping one gives the other its full rate back.
         r.sched.unsubscribe(2, &[1]);
+        assert_eq!(r.sched.granted_hz(2, 0), Some(20.0));
+    }
+
+    /// macOS BLEPollCapTests / WiFiLinkHubTests: what a wireless link takes
+    /// is shared by all sessions, and a move back to USB lifts it.
+    #[test]
+    fn a_wireless_link_caps_the_reads_of_all_sessions() {
+        let r = rig();
+        let other = PollSpec { w_value: 1, ..LEVELS };
+        r.sched.subscribe(2, Role::Viewer, &[req(0, LEVELS, 20.0)]);
+        r.sched.subscribe(3, Role::Viewer, &[req(0, LEVELS, 20.0), req(1, other, 20.0)]);
+        r.sched.set_max_requests_per_second(max_requests_over(&LinkKind::Ble));
+        // Two specs at 20 Hz (the shared one runs once) are 40/s: a fifth of it.
+        for (session, slot) in [(2, 0), (3, 0), (3, 1)] {
+            assert!((r.sched.granted_hz(session, slot).unwrap() - 4.0).abs() < 1e-9);
+        }
+        run(&r, 5000);
+        let n = r.reads.lock().unwrap().len();
+        assert!((38..=40).contains(&n), "{n}");
+        r.sched.set_max_requests_per_second(max_requests_over(&LinkKind::Wifi));
+        assert_eq!(r.sched.granted_hz(3, 1), Some(20.0), "40/s fit into 50");
+        r.sched.set_max_requests_per_second(max_requests_over(&LinkKind::Usb));
         assert_eq!(r.sched.granted_hz(2, 0), Some(20.0));
     }
 

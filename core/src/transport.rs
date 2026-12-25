@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::protocol::parse_platform;
 use crate::registry::{vc, VendorCommand};
@@ -170,6 +170,14 @@ impl DeviceError {
             _ => None,
         }
     }
+
+    /// Plain words, as `VcStatus::reason`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            DeviceError::NotConnected => "not connected",
+            e => e.status().map_or("reason unknown", VcStatus::reason),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, DeviceError>;
@@ -276,6 +284,19 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"DSPi";
 
 /// Delays before each probe attempt after opening a board (about 1.5 s in all).
 pub const OPEN_PROBE_DELAYS_MS: [u64; 5] = [0, 100, 200, 400, 800];
+
+/// Wait `ms`, but no longer than the board is there. False when it is not.
+pub fn pause_while_open(t: &dyn Transport, ms: u64) -> bool {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while t.is_connected() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+    false
+}
 
 /// Run the probe through `get`, which performs one raw GET. Sends the probe
 /// and, only after a STALL, the old GET_PLATFORM. Never anything else.
@@ -464,6 +485,7 @@ pub const USB_SESSION: SessionId = 1;
 pub const PARAM_SRC_HOST_SET: u8 = 1;
 pub const PARAM_SRC_BULK_SET: u8 = 2;
 pub const PARAM_SRC_UDP: u8 = 10;
+pub const PARAM_SRC_BLE: u8 = 11;
 
 /// Where an event keeps its ParamSource byte, for the events that carry one.
 pub fn attribution_source(packet: &[u8]) -> Option<u8> {
@@ -504,6 +526,8 @@ pub trait NotificationSink: Send + Sync {
     fn deliver(&self, packet: &[u8], origin: SessionId);
     /// Every packet but keep-alives, for the Interrupt Monitor (v1 included).
     fn record(&self, packet: &[u8]);
+    /// The endpoint can't be read (None: it can again), for the Interrupt Monitor.
+    fn reader_error(&self, _error: Option<&str>) {}
 }
 
 /// What the local UI's direct command to a shared board may do (the hub
@@ -563,6 +587,8 @@ pub enum LinkKind {
     Hub,
     /// The board's own Wi-Fi control service.
     Wifi,
+    /// The board's own Bluetooth LE control service.
+    Ble,
 }
 
 /// What a transport can do beyond the basics.
@@ -665,6 +691,11 @@ pub trait Transport: Send + Sync {
         self.exec(req)
     }
 
+    /// [`Transport::exec_poll`] for a hub session (no local-UI checks).
+    fn exec_poll_as(&self, req: &CmdRequest, session: SessionId) -> std::result::Result<Vec<u8>, VcStatus> {
+        self.exec_as(req, session)
+    }
+
     /// Whether `exec_queued` takes writes without blocking the caller (the
     /// Wi-Fi link, whose resends of a lost write take up to ~2.25 s).
     fn queues_writes(&self) -> bool {
@@ -743,6 +774,8 @@ unsafe impl Send for Waker {}
 #[derive(Default)]
 pub struct RefusalQueue {
     queue: Mutex<VecDeque<VendorRefusal>>,
+    /// Where they go instead while a restore collects them for its result.
+    collected: Mutex<Option<Vec<VendorRefusal>>>,
     waker: Mutex<Option<Waker>>,
 }
 
@@ -755,6 +788,10 @@ impl RefusalQueue {
             return;
         }
         log::warn!("[VENDOR] {} wValue {} refused: {}", crate::registry::name_of(r.command), r.value, r.status.reason());
+        if let Some(list) = self.collected.lock().unwrap().as_mut() {
+            list.push(r);
+            return;
+        }
         {
             let mut q = self.queue.lock().unwrap();
             if q.len() >= Self::LIMIT {
@@ -769,6 +806,15 @@ impl RefusalQueue {
 
     pub fn take(&self) -> Option<VendorRefusal> {
         self.queue.lock().unwrap().pop_front()
+    }
+
+    /// Keep refusals back for `take_collected`, or stop doing so.
+    pub fn collect(&self, on: bool) {
+        *self.collected.lock().unwrap() = on.then(Vec::new);
+    }
+
+    pub fn take_collected(&self) -> Vec<VendorRefusal> {
+        self.collected.lock().unwrap().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub fn set_waker(&self, cb: Option<extern "C" fn(*mut c_void)>, user: *mut c_void) {
@@ -1045,6 +1091,8 @@ pub(crate) mod mock {
         pub lock: Mutex<(bool, u32, u32)>,
         /// Take writes like the Wi-Fi link (queued, verdict later)
         pub queues: std::sync::atomic::AtomicBool,
+        /// Plugged in
+        pub connected: std::sync::atomic::AtomicBool,
     }
 
     impl MockTransport {
@@ -1059,6 +1107,7 @@ pub(crate) mod mock {
                 caps: Mutex::new(TransportCaps::default()),
                 lock: Mutex::new((true, 0, 0)),
                 queues: std::sync::atomic::AtomicBool::new(false),
+                connected: std::sync::atomic::AtomicBool::new(true),
             })
         }
 
@@ -1088,9 +1137,12 @@ pub(crate) mod mock {
             self.generation
         }
         fn is_connected(&self) -> bool {
-            true
+            self.connected.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn exec(&self, req: &CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> {
+            if !self.is_connected() {
+                return Err(VcStatus::NoDevice);
+            }
             self.log.lock().unwrap().push(req.clone());
             let state = *self.state.lock().unwrap();
             if !gate_admits(req, &state) {
@@ -1101,8 +1153,16 @@ pub(crate) mod mock {
         fn read_bulk(&self, _len: usize) -> std::result::Result<Vec<u8>, VcStatus> {
             Ok(self.bulk.lock().unwrap().clone())
         }
+        /// As the firmware: without WIRE_FLAG_DEVICE only the sound changes.
         fn write_bulk(&self, blob: &[u8]) -> VcStatus {
-            *self.bulk.lock().unwrap() = blob.to_vec();
+            use crate::protocol::{BULK_PARAMS_SIZE, OFF_FLAGS, OFF_PRESET_OPTIONS, WIRE_FLAG_DEVICE};
+            let mut bulk = self.bulk.lock().unwrap();
+            let sound_only = blob.len() == BULK_PARAMS_SIZE && bulk.len() == blob.len() && blob[OFF_FLAGS] as u32 & WIRE_FLAG_DEVICE == 0;
+            if sound_only {
+                bulk[..OFF_PRESET_OPTIONS].copy_from_slice(&blob[..OFF_PRESET_OPTIONS]);
+            } else {
+                *bulk = blob.to_vec();
+            }
             VcStatus::Ok
         }
         fn protocol(&self) -> ProtocolState {
@@ -1170,7 +1230,7 @@ mod tests {
         let paged = ProtocolState::Paged { major: 1, minor: 0 };
         let probe = CmdRequest::get(&vc::SYS::PROTOCOL_INFO, 0, 16);
         let platform = CmdRequest::get(&vc::SYS::PLATFORM, 0, 7);
-        let reset = CmdRequest::set(&vc::STORE::FACTORY_RESET, 0, &[]);
+        let reset = CmdRequest::set(&vc::STORE::RESET_SOUND, 0, &[]);
         let old_platform = CmdRequest::legacy_get(0x7F, 7);
         let old_boot = CmdRequest::legacy_get(0xF0, 1);
         let old_other = CmdRequest::legacy_get(0x53, 1); // 1.1.6 FACTORY_RESET

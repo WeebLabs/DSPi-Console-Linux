@@ -27,6 +27,9 @@ include = [
     "BufferStats",
     "SpdifRxStatus",
     "DspiProtocolInfo",
+    "ChannelLink",
+    "WirelessSource",
+    "SavingState",
 ]
 # The test-only Wi-Fi fake device (core/src/wifi/fake, cfg(test)): its
 # C glue is not part of the API.

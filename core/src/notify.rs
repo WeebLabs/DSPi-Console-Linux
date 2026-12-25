@@ -50,8 +50,14 @@ const EVT_PIN_MAP_CHANGED: u8 = 0x11;
 const EVT_RADIO: u8 = 0x12;
 const EVT_BT_STATE: u8 = 0x13;
 const EVT_BT_NOW_PLAYING: u8 = 0x14;
+const EVT_BT_AAC: u8 = 0x15;
+const EVT_INPUT_SOURCES: u8 = 0x16;
+const EVT_CS_AUTOMATION: u8 = 0x17;
+pub(crate) const EVT_SAVE_STATE: u8 = 0x18;
 const SRC_PRESET: u8 = 3;
+/// STORE.RESET_SOUND.
 const SRC_FACTORY: u8 = 4;
+const SRC_AUTOMATION: u8 = 12;
 
 /// `NotifyResult.flags`: some parameter changed; re-read the state.
 pub const NOTIFY_STATE: u32 = 1 << 0;
@@ -100,6 +106,26 @@ pub const NOTIFY_BT_STATE: u32 = 1 << 16;
 /// The Bluetooth now-playing text changed (BT_NOW_PLAYING, 0x14). Only the
 /// device's own display shows it, so nothing in the Console re-reads it.
 pub const NOTIFY_BT_NOW_PLAYING: u32 = 1 << 17;
+/// The Bluetooth AAC decoder's figures changed (BT_AAC, 0x15).
+pub const NOTIFY_BT_AAC: u32 = 1 << 18;
+/// Which inputs can be chosen changed (INPUT_SOURCES, 0x16).
+pub const NOTIFY_INPUT_SOURCES: u32 = 1 << 19;
+/// An automation started, was stopped or refused (CS_AUTOMATION, 0x17):
+/// read `autoStatus` again.
+pub const NOTIFY_CS_AUTOMATION: u32 = 1 << 20;
+/// What the device does with its settings changed (`dspi_saving_get`). Not a
+/// parameter change: comes without NOTIFY_STATE unless the sound became
+/// unsaved or was saved.
+pub const NOTIFY_SAVING: u32 = 1 << 21;
+/// The main output count or switch was accepted and lands a moment later:
+/// `dspi_fetch_output_block` until it returns true.
+pub const NOTIFY_OUTPUT_BLOCK: u32 = 1 << 22;
+/// Changes of linked channels wait for a local edit to end: process again in
+/// 200 ms, and when a drag ends.
+pub const NOTIFY_HELD: u32 = 1 << 23;
+/// Everything must be read again: run a `reload` job (`dspi_job_start`). Only
+/// after `dspi_reload_by_job`; else it was read here, `NOTIFY_REFRESHED`.
+pub const NOTIFY_RELOAD: u32 = 1 << 24;
 
 /// What a batch of notifications changed.
 #[repr(C)]
@@ -171,6 +197,11 @@ impl NotifyHub {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn deliver_for_test(&self, packet: &[u8]) {
+        self.push(packet.to_vec(), 0);
+    }
+
     pub(crate) fn drain(&self) -> (Vec<Notification>, bool) {
         let packets = self.queue.lock().unwrap().drain(..).collect();
         (packets, self.overflow.swap(false, Ordering::SeqCst))
@@ -192,6 +223,10 @@ impl NotificationSink for NotifyHub {
 
     fn record(&self, packet: &[u8]) {
         self.monitor.record(packet);
+    }
+
+    fn reader_error(&self, error: Option<&str>) {
+        self.monitor.set_error(error);
     }
 }
 
@@ -219,12 +254,28 @@ impl DspiCore {
         let hub = self.device_manager.notify_hub();
         let (packets, overflow) = hub.drain();
         let mut refresh = overflow;
-        let mut rebaseline = false;
         let usable = self.state.bulk_valid && self.state.compat == COMPAT_OK;
         // The patched image starts from the state, not the last raw image:
         // the setters change the state only, and decoding a stale image
         // would undo them.
         let mut image: Option<Vec<u8>> = None;
+        // Where this call put a value of someone else's (offset, size), and
+        // the state as it was before the first of them
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+        let mut local: Vec<u8> = Vec::new();
+
+        // What waited for a local edit to end is older than these packets
+        for (off, value) in self.link_hold.release() {
+            if usable {
+                let img = image.get_or_insert_with(|| encode_bulk(&self.state));
+                if local.is_empty() {
+                    local.clone_from(img);
+                }
+                img[off..off + value.len()].copy_from_slice(&value);
+                taken.push((off, value.len()));
+                r.flags |= NOTIFY_STATE | classify(off, self.state.num_input_channels, &mut r.filter_channels);
+            }
+        }
 
         // Echoes of our own writes are already in the state.
         let session = self.device_manager.session();
@@ -250,25 +301,48 @@ impl DspiCore {
                 EVT_PARAM_CHANGED if p.len() >= 12 => {
                     let off = read_u16_le(p, 4) as usize;
                     let size = read_u16_le(p, 6) as usize;
-                    if own || !usable || 12 + size > p.len() {
+                    if p[8] == SRC_AUTOMATION {
+                        self.note_automatic_change(off);
+                    }
+                    if own {
+                        // The device took our write after any value announced
+                        // before it (a partner moved by a link, another
+                        // console): what the state holds stands
+                        self.link_hold.supersede(off, size);
+                        let overlaps = |&(o, n): &(usize, usize)| o < off + size && off < o + n;
+                        if off + size <= BULK_PARAMS_SIZE && taken.iter().any(overlaps) {
+                            let img = image.get_or_insert_with(|| encode_bulk(&self.state));
+                            img[off..off + size].copy_from_slice(&local[off..off + size]);
+                        }
                         continue;
                     }
-                    if off < OFF_GLOBAL || off + size > BULK_PARAMS_SIZE {
+                    if !usable || 12 + size > p.len() {
+                        continue;
+                    }
+                    if off < OFF_BYPASS || off + size > BULK_PARAMS_SIZE {
                         refresh = true;
                         continue;
                     }
+                    if crate::links::is_linkable(off) && self.link_hold.active() {
+                        self.link_hold.hold(off, &p[12..12 + size]);
+                        continue;
+                    }
                     let img = image.get_or_insert_with(|| encode_bulk(&self.state));
+                if local.is_empty() {
+                    local.clone_from(img);
+                }
                     img[off..off + size].copy_from_slice(&p[12..12 + size]);
-                    r.flags |= NOTIFY_STATE | classify(off, &mut r.filter_channels);
+                    taken.push((off, size));
+                    r.flags |= NOTIFY_STATE | classify(off, self.state.num_input_channels, &mut r.filter_channels);
                 }
                 EVT_BULK_INVALIDATED => {
-                    // The first PRESET-sourced one after our own load, which
-                    // already re-read the state: no second read
-                    if own_load && !own_load_seen && p.len() > 4 && p[4] == SRC_PRESET {
+                    // The first one after our own load or reset, which already
+                    // re-read the state (and a load made it the baseline): no
+                    // second read
+                    if own_load && !own_load_seen && p.len() > 4 && matches!(p[4], SRC_PRESET | SRC_FACTORY) {
                         own_load_seen = true;
                         self.own_load_refreshed = None;
                         r.flags |= NOTIFY_PIN_RESYNC | NOTIFY_STATE;
-                        rebaseline = true;
                         continue;
                     }
                     refresh = true;
@@ -276,9 +350,9 @@ impl DspiCore {
                     if p.len() > 4 && p[4] != 0 {
                         r.flags |= NOTIFY_PIN_RESTORED;
                     }
-                    // A preset load or factory reset: the new state is the preset
-                    if p.len() > 4 && (p[4] == SRC_PRESET || p[4] == SRC_FACTORY) {
-                        rebaseline = true;
+                    // A preset load: the new state is the preset
+                    if p.len() > 4 && p[4] == SRC_PRESET && may_rebaseline {
+                        self.baseline_stale = true;
                     }
                 }
                 EVT_PRESET_LOADED if p.len() > 4 => {
@@ -356,48 +430,102 @@ impl DspiCore {
                 EVT_RADIO => r.flags |= NOTIFY_RADIO,
                 EVT_BT_STATE => r.flags |= NOTIFY_BT_STATE,
                 EVT_BT_NOW_PLAYING => r.flags |= NOTIFY_BT_NOW_PLAYING,
+                EVT_BT_AAC => r.flags |= NOTIFY_BT_AAC,
+                EVT_INPUT_SOURCES if p.len() >= 8 => {
+                    self.apply_input_sources(&p[4..8]);
+                    // A wireless input's switch is not in the bulk image
+                    if self.state.wireless_sources_supported {
+                        self.fetch_wireless_sources();
+                    }
+                    r.flags |= NOTIFY_STATE | NOTIFY_INPUT_SOURCES;
+                }
+                // It says that one ran, not what the queue and counts are now
+                EVT_CS_AUTOMATION => r.flags |= NOTIFY_CS_AUTOMATION,
+                EVT_SAVE_STATE => {
+                    let Some(s) = crate::saving::SaveReading::from_notification(p) else { continue };
+                    // In order: what was announced before a save is in it
+                    if let Some(img) = image.take() {
+                        self.apply_image(&img);
+                    }
+                    r.flags |= self.saving_announced(&s, may_rebaseline && !refresh);
+                }
                 _ => {}
             }
         }
 
-        let rebaseline = rebaseline && may_rebaseline;
-        if refresh && usable {
+        if refresh && usable && self.reload_by_job {
+            self.reload_rebaselines |= may_rebaseline;
+            r.flags |= NOTIFY_RELOAD;
+        } else if refresh && usable {
             // Supersedes any patches.
-            if self.refresh_params().is_ok() {
-                self.fetch_preset_directory_internal();
-                if rebaseline {
-                    self.capture_baseline();
-                }
-                r.flags |= NOTIFY_STATE | NOTIFY_CURVES | NOTIFY_REFRESHED;
+            if let Some(flags) = self.reload(may_rebaseline) {
+                r.flags |= flags;
             }
-        } else {
-            if let Some(img) = image {
-                if decode_bulk(&img, &mut self.state).is_err() {
-                    warn!("Could not apply a parameter notification");
-                }
-            }
-            // Our own load's state was read by the load; it is the preset
-            if rebaseline && usable && own_load_seen {
-                self.capture_baseline();
-            }
+        } else if let Some(img) = image {
+            self.apply_image(&img);
+        }
+        if self.link_hold.is_holding() {
+            r.flags |= NOTIFY_HELD;
         }
         r
+    }
+
+    /// Read everything again; `NOTIFY_*` flags of what that changed.
+    pub(crate) fn reload(&mut self, may_rebaseline: bool) -> Option<u32> {
+        self.refresh_params().ok()?;
+        self.fetch_preset_directory_internal();
+        let mut flags = NOTIFY_STATE | NOTIFY_CURVES | NOTIFY_REFRESHED;
+        if let Some(s) = self.dev().ok().and_then(|d| crate::saving::read_save_state(&d)) {
+            flags |= self.saving_announced(&s, false);
+        }
+        if may_rebaseline {
+            self.adopt_fetched_baseline();
+            self.baseline_stale = false;
+        }
+        Some(flags)
+    }
+
+    fn apply_image(&mut self, img: &[u8]) {
+        if decode_bulk(img, &mut self.state).is_err() {
+            warn!("Could not apply a parameter notification");
+        }
+    }
+
+    /// Take over one SAVE_STATE; `NOTIFY_*` flags of what it changed.
+    fn saving_announced(&mut self, s: &crate::saving::SaveReading, may_rebaseline: bool) -> u32 {
+        use crate::saving::{SAVE_SOUND_AUTOMATIC, SAVE_SOUND_CHANGED};
+        let old = self.saving;
+        let baseline = if may_rebaseline { None } else { self.baseline.clone() };
+        self.apply_save_state(s);
+        if !may_rebaseline {
+            self.baseline = baseline;
+        }
+        if let Ok(dev) = self.dev() {
+            self.read_temporary(&dev);
+        }
+        let mut flags = if self.saving != old { NOTIFY_SAVING } else { 0 };
+        if (self.saving.flags ^ old.flags) & (SAVE_SOUND_CHANGED | SAVE_SOUND_AUTOMATIC) != 0 {
+            flags |= NOTIFY_STATE;
+        }
+        flags
     }
 }
 
 /// Graph-affecting sections; marks the channel of a changed filter band.
-fn classify(off: usize, filter_channels: &mut u32) -> u32 {
-    const EQ_END: usize = OFF_EQ + MAX_CHANNELS * FIRMWARE_BANDS_PER_CHANNEL * BAND_SIZE;
-    const XOVER_END: usize = OFF_CROSSOVER + MAX_CHANNELS * MAX_XOVER_BANDS * BAND_SIZE;
-    if (OFF_EQ..EQ_END).contains(&off) {
+fn classify(off: usize, inputs: u8, filter_channels: &mut u32) -> u32 {
+    if (OFF_EQ..OFF_CROSSOVER).contains(&off) {
         *filter_channels |= 1 << ((off - OFF_EQ) / BAND_SIZE / FIRMWARE_BANDS_PER_CHANNEL);
         NOTIFY_CURVES
-    } else if (OFF_CROSSOVER..XOVER_END).contains(&off) {
-        *filter_channels |= 1 << ((off - OFF_CROSSOVER) / BAND_SIZE / MAX_XOVER_BANDS);
+    } else if (OFF_CROSSOVER..OFF_CHANNEL_NAMES).contains(&off) {
+        // By output
+        *filter_channels |= 1 << (inputs as usize + (off - OFF_CROSSOVER) / BAND_SIZE / MAX_XOVER_BANDS);
         NOTIFY_CURVES
-    } else if (OFF_GLOBAL..OFF_CROSSFEED).contains(&off)
-        || (OFF_OUTPUTS..OFF_PINS).contains(&off)
-        || (OFF_PREAMP..OFF_MASTER_VOLUME).contains(&off)
+    } else if off == OFF_WIRING + wiring::OUTPUT_BLOCK {
+        NOTIFY_OUTPUT_BLOCK
+    } else if (OFF_BYPASS..OFF_CROSSFEED).contains(&off)
+        || (OFF_OUTPUTS..OFF_DELAYS).contains(&off)
+        || (OFF_PREAMP..OFF_EQ).contains(&off)
+        || (OFF_TONE..OFF_PRESET_OPTIONS).contains(&off)
     {
         NOTIFY_CURVES
     } else {
@@ -411,7 +539,7 @@ mod tests {
     use crate::transport::{attributed_origin, PARAM_SRC_BULK_SET, USB_SESSION};
 
     fn core() -> DspiCore {
-        let d = crate::protocol::tests::v38_image();
+        let d = crate::protocol::tests::v42_image();
         let mut c = DspiCore::new();
         decode_bulk(&d, &mut c.state).unwrap();
         c.state.compat = COMPAT_OK;
@@ -501,7 +629,7 @@ mod tests {
     fn new_sections_are_patched_too() {
         let mut c = core();
         deliver(&c, param(1, OFF_SPATIAL, 5, &[1]));
-        deliver(&c, param(2, OFF_PINS + 5, 5, &[22]));
+        deliver(&c, param(2, OFF_WIRING + wiring::OUTPUT_PINS_R, 5, &[22]));
         c.process_notifications();
         assert!(c.state.spatial_enabled);
         assert_eq!(c.state.output_pins_r[0], 22);
@@ -578,7 +706,7 @@ mod tests {
         assert_eq!(r.flags & NOTIFY_SPDIF_FORMAT, NOTIFY_SPDIF_FORMAT);
         assert_eq!(c.state.bitstream.format, SPDIF_FORMAT_PCM);
         // A decode config change from another console patches the section
-        deliver(&c, param(4, OFF_DECODE, 3, &[1, 3, 1]));
+        deliver(&c, param(4, OFF_DECODE, 3, &[0, 2, 0]));
         c.process_notifications();
         assert_eq!(c.state.decode_config(), (false, DECODE_DRC_HALF, DECODE_DIALNORM_IGNORE));
     }
@@ -587,11 +715,11 @@ mod tests {
     fn upmix_profile_notifications_patch_both_profiles() {
         let mut c = core();
         // Profile 1's base (strength at +4) and its Back A route (ext +8 + 4*5)
-        let p1_base = OFF_UPMIX2 + 36;
-        let p1_ext = OFF_UPMIX2 + 36 + 44;
+        let p1_base = OFF_UPMIX + UPMIX_PROFILE_SIZE;
+        let p1_ext = p1_base + UPMIX_BASE_SIZE;
         deliver(&c, param(1, p1_base + 4, 5, &60.0f32.to_le_bytes()));
         deliver(&c, param(2, p1_ext + 8 + 20, 5, &[0x30, 0x00, 0xFA, 0x01]));
-        deliver(&c, param(3, OFF_UPMIX2, 5, &[4, 5]));
+        deliver(&c, param(3, OFF_UPMIX + UPMIX_BASE_SIZE, 5, &[4, 5]));
         let r = c.process_notifications();
         assert_ne!(r.flags & NOTIFY_STATE, 0);
         let p = crate::upmix::profiles(&c.state);
@@ -602,7 +730,18 @@ mod tests {
 
     /// A core on a mock board whose bulk image is `device`.
     fn core_on(device: &crate::state::DspState) -> (DspiCore, std::sync::Arc<crate::transport::mock::MockTransport>) {
-        let t = crate::transport::mock::MockTransport::new(|r| Ok(vec![0; r.w_length as usize]));
+        core_on_saving(device, 0)
+    }
+
+    /// The same, STORE.SAVE_STATE answering `flags`.
+    fn core_on_saving(device: &crate::state::DspState, flags: u16) -> (DspiCore, std::sync::Arc<crate::transport::mock::MockTransport>) {
+        let t = crate::transport::mock::MockTransport::new(move |r| {
+            let mut d = vec![0; r.w_length as usize];
+            if r.id() == crate::registry::vc::STORE::SAVE_STATE.id {
+                d[..2].copy_from_slice(&flags.to_le_bytes());
+            }
+            Ok(d)
+        });
         *t.bulk.lock().unwrap() = encode_bulk(device);
         let mut c = core();
         c.device_manager.attach_for_test(t.clone());
@@ -623,7 +762,7 @@ mod tests {
         let saved = core().state;
         let mut live = saved.clone();
         live.filters[0][0].gain = 6.0;
-        let (mut c, _t) = core_on(&live);
+        let (mut c, _t) = core_on_saving(&live, crate::saving::SAVE_SOUND_CHANGED);
         c.state = saved.clone();
         c.capture_baseline();
         c.state = live.clone();
@@ -634,10 +773,123 @@ mod tests {
         assert_eq!(c.state.filters[0][0].gain, 6.0);
         assert!(!c.preset_changes().is_empty(), "the unsaved changes must stay unsaved");
 
+        // Missed packets with unsaved changes: the baseline still holds
+        deliver(&c, bulk_invalidated(2, 0));
+        c.process_notifications();
+        assert!(!c.preset_changes().is_empty());
+
         // A live preset load (someone else's, or a knob) is the preset
-        deliver(&c, bulk_invalidated(2, SRC_PRESET));
+        deliver(&c, bulk_invalidated(3, SRC_PRESET));
         c.process_notifications();
         assert!(c.preset_changes().is_empty());
+    }
+
+    /// The device says when the sound is saved: that is the baseline, with
+    /// what was announced before it and without what came after.
+    #[test]
+    fn a_save_is_the_baseline_in_order() {
+        let mut c = core();
+        c.capture_baseline();
+        let save = |seq: u8, flags: u16| vec![0x02, EVT_SAVE_STATE, 0, seq, flags as u8, (flags >> 8) as u8, 0, 0];
+        deliver(&c, param(1, OFF_OUTPUTS + 4, 5, &(-3.0f32).to_le_bytes()));
+        deliver(&c, save(2, crate::saving::SAVE_SOUND_CHANGED));
+        let r = c.process_notifications();
+        assert_eq!(r.flags & (NOTIFY_SAVING | NOTIFY_STATE), NOTIFY_SAVING | NOTIFY_STATE);
+        assert_eq!(c.preset_changes().len(), 1);
+        // Only the countdown moved: nothing for the state
+        let r = {
+            deliver(&c, vec![0x02, EVT_SAVE_STATE, 0, 3, 1, 0, 4, 0]);
+            c.process_notifications()
+        };
+        assert_eq!(r.flags, NOTIFY_SAVING);
+        deliver(&c, param(4, OFF_OUTPUTS + 16, 5, &(-6.0f32).to_le_bytes()));
+        deliver(&c, save(5, 0));
+        deliver(&c, param(6, OFF_OUTPUTS + 28, 5, &(-9.0f32).to_le_bytes()));
+        c.process_notifications();
+        let lines = c.preset_changes();
+        assert!(lines.len() == 1 && lines[0].ends_with("-9.0 dB"), "{lines:?}");
+    }
+
+    /// Partners of a linked channel follow on the device and are announced;
+    /// during a local edit they wait, so an older step never shows.
+    #[test]
+    fn partner_changes_wait_for_a_local_edit() {
+        let mut c = core();
+        c.state.links[0] = ChannelLink { channels: 0b11, settings: LINK_S_GAIN, ..Default::default() };
+        c.note_link_drag(true);
+        c.store_gain(0, -5.0);
+        assert_eq!(c.state.input_preamp_db[1], -5.0);
+        deliver(&c, param(1, OFF_PREAMP + 4, 6, &(-4.0f32).to_le_bytes()));
+        let r = c.process_notifications();
+        assert_eq!((r.flags, c.state.input_preamp_db[1]), (NOTIFY_HELD, -5.0));
+        deliver(&c, param(2, OFF_PREAMP + 4, 6, &(-5.0f32).to_le_bytes()));
+        c.process_notifications();
+        c.note_link_drag(false);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let r = c.process_notifications();
+        assert_eq!(r.flags & (NOTIFY_HELD | NOTIFY_STATE), NOTIFY_STATE);
+        assert_eq!(c.state.input_preamp_db[1], -5.0);
+    }
+
+    /// Output 1 moves its partner, then the partner is set itself: the
+    /// partner's announced step is older than our write, which stays, both in
+    /// one batch (also with a save between them) and when it was held.
+    #[test]
+    fn our_later_write_outlasts_a_partners_older_step() {
+        let gain = OFF_OUTPUTS + 12 + 4;
+        let step = |seq, db: f32| param(seq, gain, 6, &db.to_le_bytes());
+        let own = |seq, db: f32| param(seq, gain, 1, &db.to_le_bytes());
+        let mut c = core();
+        c.state.output_gain_db[1] = -5.0;
+        deliver(&c, step(1, -6.5));
+        deliver(&c, own(2, -5.0));
+        c.process_notifications();
+        assert_eq!(c.state.output_gain_db[1], -5.0);
+
+        let saved = crate::saving::SAVE_SOUND_CHANGED;
+        deliver(&c, step(3, -6.5));
+        deliver(&c, vec![0x02, EVT_SAVE_STATE, 0, 4, saved as u8, (saved >> 8) as u8, 0, 0]);
+        deliver(&c, vec![0x02, EVT_SAVE_STATE, 0, 5, 0, 0, 0, 0]);
+        deliver(&c, own(6, -5.0));
+        c.process_notifications();
+        assert_eq!(c.state.output_gain_db[1], -5.0);
+
+        // One that comes after our write is newer
+        deliver(&c, own(7, -5.0));
+        deliver(&c, step(8, -7.0));
+        c.process_notifications();
+        assert_eq!(c.state.output_gain_db[1], -7.0);
+
+        c.note_link_drag(true);
+        c.state.output_gain_db[1] = -5.0;
+        deliver(&c, step(9, -6.5));
+        assert_eq!(c.process_notifications().flags, NOTIFY_HELD);
+        deliver(&c, own(10, -5.0));
+        c.process_notifications();
+        c.note_link_drag(false);
+        c.process_notifications();
+        assert_eq!(c.state.output_gain_db[1], -5.0);
+    }
+
+    #[test]
+    fn new_beta4_events_have_their_flags() {
+        let mut c = core();
+        deliver(&c, vec![0x02, EVT_INPUT_SOURCES, 0, 1, 0xFF, 0x00, 0x03, 0x01]);
+        assert_eq!(c.process_notifications().flags, NOTIFY_STATE | NOTIFY_INPUT_SOURCES);
+        assert_eq!((c.state.input_sources_valid, c.state.input_sources_selectable), (0x00FF, 0x0003));
+        assert!(c.input_source_selectable(1) && !c.input_source_selectable(2));
+        deliver(&c, vec![0x02, EVT_CS_AUTOMATION, 0, 2, 3, 1, 0xFF, 0]);
+        assert_eq!(c.process_notifications().flags, NOTIFY_CS_AUTOMATION);
+        deliver(&c, vec![0x02, EVT_BT_AAC, 0, 3, 0, 0, 0, 0]);
+        assert_eq!(c.process_notifications().flags, NOTIFY_BT_AAC);
+        deliver(&c, param(4, OFF_WIRING + wiring::OUTPUT_BLOCK, 5, &[3]));
+        assert_eq!(c.process_notifications().flags, NOTIFY_STATE | NOTIFY_OUTPUT_BLOCK);
+        assert!(c.state.output_slot_count == 3 && c.state.output_block_pending());
+        // A crossover band is addressed by output, its channel comes after the inputs
+        let xover = OFF_CROSSOVER + (3 * MAX_XOVER_BANDS + 1) * BAND_SIZE;
+        deliver(&c, param(5, xover, 5, &[0; 16]));
+        let ch = c.state.num_input_channels + 3;
+        assert_eq!(c.process_notifications().filter_channels, 1 << ch);
     }
 
     /// Our own load already re-read the state: its BULK_INVALIDATED(PRESET)
@@ -647,6 +899,7 @@ mod tests {
         let loaded = core().state;
         let (mut c, t) = core_on(&loaded);
         c.state = loaded.clone();
+        c.adopt_fetched_baseline();
         c.own_load_refreshed = Some(std::time::Instant::now());
         // Were the device read again, this would show
         let mut later = loaded.clone();

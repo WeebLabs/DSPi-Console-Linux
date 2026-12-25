@@ -63,9 +63,9 @@ AppWindow {
             // isRemoteBoard)
             if (bridge.isRemote) return { icon: "network", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
                 text: "This board is connected to " + (bridge.remoteHubName !== "" ? "\"" + bridge.remoteHubName + "\"" : "another computer") + " and can only be updated over USB. Update it with DSPi Console on the computer it is plugged into, or plug it into this computer." }
-            // Over Wi-Fi the bootloader request could only travel the radio
+            // Over the air the bootloader request could only travel the radio
             // (macOS firmwareInstallAvailable)
-            if (bridge.onWifi) return { icon: "wifi", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
+            if (bridge.onWireless) return { icon: bridge.onBluetooth ? "bluetooth" : "wifi", tint: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5), title: "Update over USB",
                 text: wifi.strings.firmware_over_wifi_help || "Connect the device over USB to install firmware." }
             if (connected) return { icon: "check-circle", tint: isMacOS ? MacColors.accent : "#3a96ff", title: "Ready when you are",
                 text: "Click " + primaryTitle + " to begin. The device will restart into bootloader mode, and audio will stop until the update finishes. Nothing is written without this click." }
@@ -94,9 +94,9 @@ AppWindow {
     }
     readonly property bool showBootselHint: ((phase === "idle" || phase === "waitingForBoard") && (confirmed || !connected))
                                             || (phase === "failed" && firmware.noBoardFailure)
-    // Not over Wi-Fi: the bootloader request is wired-only (macOS
+    // Not over the air: the bootloader request is wired-only (macOS
     // showManualBootloaderHint, firmwareInstallAvailable)
-    readonly property bool showManualHint: connected && !confirmed && !bridge.onWifi && (phase === "idle" || phase === "waitingForBoard")
+    readonly property bool showManualHint: connected && !confirmed && !bridge.onWireless && (phase === "idle" || phase === "waitingForBoard")
 
     component Panel: Rectangle {
         radius: 8
@@ -263,7 +263,7 @@ AppWindow {
                 // A UF2 write leaves presets alone, but a format change between
                 // versions can make them unreadable: offer a backup first
                 AppButton {
-                    visible: win.phase !== "verified" && win.connected && !win.confirmed
+                    visible: win.phase !== "verified" && bridge.connected && !win.confirmed
                     text: "Export Configuration…"
                     onClicked: win.exportRequested()
                 }
@@ -291,8 +291,8 @@ AppWindow {
                     primary: true
                     // A remote board can't be updated from here: arming would
                     // only wait for a local drive that never appears
-                    // Over Wi-Fi the status card above says why (macOS .help)
-                    enabled: !win.confirmed && !bridge.isRemote && !bridge.onWifi
+                    // Over the air the status card above says why (macOS .help)
+                    enabled: !win.confirmed && !bridge.isRemote && !bridge.onWireless
                     onClicked: win.start()
                 }
             }

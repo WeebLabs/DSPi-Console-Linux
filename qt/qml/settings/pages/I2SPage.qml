@@ -1,23 +1,42 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
+import QtQuick.Window 2.15
 import "../"
 import "../../components"
 
 // I2S clocking: bit clock pins, master clock and the master-mode sample rate.
 SettingsPage {
     id: page
+    wiring: true
     title: "I2S Configuration"
     subtitle: "Clock pins and the master clock for I2S outputs and the I2S input. Changes apply at once."
 
     readonly property var hw: bridge.hardware
     readonly property bool rp2350: hw.rp2350 === true
     readonly property bool anyI2sOutput: {
-        var t = hw.outputTypes || []
-        for (var i = 0; i < t.length; i++) if (t[i] === 1) return true
+        // Only the slots in use
+        var t = hw.outputTypes || [], used = hw.outputsInUse || []
+        for (var i = 0; i < t.length; i++) if (t[i] === 1 && used[i]) return true
         return false
     }
     readonly property bool slaveMode: hw.i2sClockMode === 1
     readonly property bool slaveActive: slaveMode && hw.inputSource === 2
+    // 256x would exceed the MCK limit at the rate the device runs at now,
+    // which the host or the source may have set (not the stored input rate)
+    readonly property bool mck256Blocked: bridge.runningRate >= 96000
+    Timer {
+        interval: 2000
+        repeat: true
+        triggeredOnStart: true
+        running: page.visible && bridge.connected && Window.visibility !== Window.Minimized
+        onTriggered: {
+            bridge.refreshRunningRate()
+            if (page.slaveActive) bridge.fetchInputLock(0, function (st) { page.detectedRate = st.state === 3 ? st.detectedRate : 0 })
+        }
+    }
+    // What the external master runs at, 0 while not locked
+    property int detectedRate: 0
+    onSlaveActiveChanged: detectedRate = 0
 
     property string status: ""
     property bool statusError: false
@@ -40,7 +59,7 @@ SettingsPage {
     function setBck(pin) {
         var code = bridge.setI2sBckPin(0, pin)
         if (code === 0) say("BCK pin set to GPIO " + pin + ", LRCLK = GPIO " + (pin + 1) + bridge.pinStoredNote(pin, 3, 0))
-        else if (code === 4) say("Switch the I2S outputs to S/PDIF before moving their clock pins", true)
+        else if (code === 4) say("Switch the I2S outputs to S/PDIF or take them out of use before moving their clock pins", true)
         else if (code === 2) {
             var who = []
             for (var p = pin; p <= pin + 1; p++) {
@@ -56,7 +75,7 @@ SettingsPage {
         if (code === 0) say(mode === 1 ? "Separate clock pins - slave uses GPIO " + h.bckPinSlave + "/" + (h.bckPinSlave + 1)
                                        : "Shared clock pins for master and slave")
         else if (code === 2) say("Slave clock pair GPIO " + h.bckPinSlave + "/" + (h.bckPinSlave + 1) + " conflicts with another function - move it first", true)
-        else if (code === 4) say("Switch I2S output slots to S/PDIF before changing clock pins", true)
+        else if (code === 4) say("Switch the I2S outputs to S/PDIF or take them out of use before changing clock pins", true)
         else say("Failed to change clock pins", true)
     }
     function setSlaveBck(pin) {
@@ -88,7 +107,7 @@ SettingsPage {
 
         SettingsPinRow {
             title: "BCK Pin"
-            readonly property string reason: page.stateReason("bck:0", "The I2S outputs run on these pins. Switch them to S/PDIF to move the pair.")
+            readonly property string reason: page.stateReason("bck:0", "The I2S outputs run on these pins. Switch them to S/PDIF or take them out of use to move the pair.")
             detail: "LRCLK: GPIO " + (page.hw.bckPin + 1) + " (BCK + 1)" + (reason !== "" ? "\n" + reason : "")
             key: "bck:0"
             fn: 3
@@ -123,10 +142,10 @@ SettingsPage {
 
         SettingsSwitchRow {
             title: "Master Clock (MCK)"
-            detail: page.slaveMode ? "Forced off in I2S slave mode: the external master supplies the clocks."
+            detail: page.slaveActive ? "Forced off in I2S slave mode: the external master supplies the clocks."
                                    : "Clock reference for external DACs."
-            enabled: !page.slaveMode
-            checked: page.hw.mckEnabled === true && !page.slaveMode
+            enabled: !page.slaveActive
+            checked: page.hw.mckEnabled === true && !page.slaveActive
             warning: { bridge.pinMap; return bridge.pinStartWarning("mck", 4, 0, page.hw.mckPin) }
             onToggled: page.setMck(checked)
         }
@@ -141,8 +160,8 @@ SettingsPage {
         }
         SettingsChoiceRow {
             title: "MCK Multiplier"
-            detail: page.hw.inputRate === 2 ? "Locked to 128x at 96 kHz." : "Use 256x for DACs that need a higher MCK rate."
-            enabled: !page.slaveMode && page.hw.inputRate !== 2
+            detail: page.mck256Blocked ? "Locked to 128x at " + (bridge.runningRate / 1000).toFixed(0) + " kHz." : "Use 256x for DACs that need a higher MCK rate."
+            enabled: !page.slaveActive && !page.mck256Blocked
             options: [{ text: "128x", value: 0 }, { text: "256x", value: 1 }]
             value: page.hw.mckMultiplier
             onChosen: page.report(bridge.setMckMultiplier(value), undefined, "")
@@ -155,8 +174,9 @@ SettingsPage {
         footnote: "Used when DSPi is the clock master for the I2S or ADAT input."
         SettingsChoiceRow {
             title: "Sample Rate"
-            detail: page.slaveMode ? "Rate used in master mode; in slave mode it follows the external clock." : ""
-            enabled: !page.slaveMode
+            detail: page.slaveActive ? "Rate used in master mode. In slave mode the external master sets the rate (detected: "
+                                         + (page.detectedRate > 0 ? (page.detectedRate / 1000).toFixed(1) + " kHz" : "-") + ")." : ""
+            enabled: !page.slaveActive
             options: [{ text: "44.1 kHz", value: 0 }, { text: "48 kHz", value: 1 }, { text: "96 kHz", value: 2 }]
             value: page.hw.inputRate
             onChosen: bridge.setInputRate(value)

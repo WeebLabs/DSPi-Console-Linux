@@ -1,34 +1,26 @@
-//! Device backup and restore (`.dspibackup`): a port of the Windows Console's
-//! `DeviceBackupService` (v1.1.7-beta3), which is the reference (the macOS
-//! Console has no backup).
+//! Device backup and restore (`.dspibackup`), after the macOS Console's
+//! `DeviceBackup*.swift`.
 //!
-//! A backup reads everything a board stores: every stored preset (by loading
-//! each in turn, then putting the board back as it was), the startup preset
-//! and the persistence modes, the board and input names and the output
-//! latency, the Control Surfaces tables, the control interfaces and the
-//! readable radio settings. A restore writes them back in the order
-//! `plan::build` gives, reporting what it could not do.
-//!
-//! The file is the Windows one, field for field (`document`), so a backup
-//! made by either Console restores on the other.
+//! A backup reads everything a board stores: every preset (by loading each in
+//! turn, then the first one again) and the device's own settings. A restore
+//! writes them back in the order `plan::steps` gives, and reports what it left
+//! out. The file is the macOS one (`document`); files of the older format,
+//! which the Windows Console writes too, are read (`old`).
 //!
 //! The work runs on a caller's thread and takes the core lock one step at a
-//! time ([`CoreAccess`]), so the UI keeps running. The waits between steps
-//! (preset load and save actions, directory and notification polls) run with
-//! the lock released; a step that changes the core's state (a re-read of the
-//! parameters, a document apply) holds it for its transfers, as the GUI's
-//! own calls do. The GUI holds its reads and notifications back while a run
-//! goes on (`DSPiBridge::deviceFlowRunning`). The C ABI is in `backup_ffi.rs`.
+//! time ([`CoreAccess`]), so the UI keeps running. The GUI holds its reads and
+//! notifications back while a run goes on (`DSPiBridge::deviceFlowRunning`).
+//! The C ABI is in `backup_ffi.rs`.
 
 pub mod cs_plan;
-pub mod cs_wire;
 pub mod document;
 pub mod plan;
-pub mod radio_plan;
 
+mod capture;
 mod devio;
-mod sections;
-mod service;
+mod old;
+mod restore;
+mod wireless;
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -37,21 +29,17 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod tests_engine;
 #[cfg(test)]
-mod tests_sections;
+mod tests_cs_plan;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::DspiCore;
 
-pub use document::{BackupDocument, FILE_EXTENSION, SCHEMA_VERSION};
+pub use capture::{blocked_by, capture, controls_unreadable, CaptureError, Captured};
+pub use document::BackupDocument;
 pub use plan::{RestoreOptions, RestoreReport};
-pub use service::{capture, firmware_text, restore, CaptureError, CaptureInput};
-
-/// `LinkLockNotice.RetryHint` ("" when this console may only view the device).
-pub fn devio_retry_hint() -> &'static str {
-    devio::retry_hint()
-}
+pub use restore::restore;
 
 /// How the backup reaches the core: one closure at a time, each holding the
 /// core's lock only while it runs.

@@ -11,6 +11,7 @@
 class DSPiBridge;
 
 struct ChannelCurve {
+    int channel = -1;           // app id
     QColor color;
     QVector<double> magnitudes; // 201 points
     bool visible = true;
@@ -101,6 +102,7 @@ signals:
 private:
     QVector<ChannelCurve> buildCurves() const;
     QVector<ChannelCurve> shownCurves() const;
+    int activeChannel() const { return m_followVisibility ? m_phaseChannel : -1; }
     void drawGrid(QPainter *painter, const QRectF &rect);
     QColor gridColor(int alpha) const;
     void drawCurves(QPainter *painter, const QRectF &rect);

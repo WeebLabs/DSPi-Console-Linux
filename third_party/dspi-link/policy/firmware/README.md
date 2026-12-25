@@ -1,8 +1,9 @@
 # Firmware command registry
 
-Copies of two files from the DSPi firmware repository, taken at tag
-`v1.1.7-beta3` (commit `908d029`, firmware 1.1.7 beta 3 with PWM outputs,
-the RADIO page, Wi-Fi control and Bluetooth audio, 2026-12-10):
+Copies of two files from the DSPi firmware repository, taken at commit
+`61fb265` on `release/v1.1.7` (firmware 1.1.7 after beta 3, with device
+settings that save themselves, preset undo, tone controls, channel links,
+automations and the output slot count, 2026-12-24; not yet tagged):
 
 | File | Firmware path | What it is |
 |------|---------------|------------|

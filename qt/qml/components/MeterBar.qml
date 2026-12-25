@@ -12,9 +12,11 @@ MeterItem {
 
     property real smoothedLevel: 0
 
+    // Over Bluetooth the device sends levels 4 times a second: glide from one
+    // to the next instead of stepping (macOS MeterBarNSView.slowGlide)
     Behavior on smoothedLevel {
         NumberAnimation {
-            duration: 60
+            duration: bridge.onBluetooth ? 250 : 60
             easing.type: Easing.Linear
         }
     }

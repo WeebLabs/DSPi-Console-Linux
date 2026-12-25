@@ -55,6 +55,9 @@ public:
     // Hide the main window to the tray (turns the tray icon on). Nothing about
     // the device or the network changes.
     Q_INVOKABLE void minimise();
+    // The desktop is logging out (X11): a window that refuses to close now
+    // cancels that
+    Q_INVOKABLE bool sessionEnding() const;
     // Show the main window in front
     Q_INVOKABLE void restore();
     Q_INVOKABLE void setStartsAtLogin(bool on);

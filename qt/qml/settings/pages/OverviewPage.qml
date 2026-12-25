@@ -58,16 +58,6 @@ SettingsPage {
 
     PinMapWatch {}
 
-    // ── Not connected ──
-    SettingsSection {
-        visible: !page.connected
-        title: "Pins"
-        SettingsRow {
-            title: "No Device Connected"
-            detail: "Pin assignments live on the device. Connect a DSPi to see which GPIOs are in use."
-        }
-    }
-
     // ── The device cannot report its pins ──
     SettingsSection {
         visible: page.connected && page.unavailable !== ""
@@ -161,7 +151,7 @@ SettingsPage {
     SettingsSection {
         visible: page.connected && page.unavailable === "" && page.owners.length > 0 && page.stored.length > 0
         title: "Stored, Not in Use"
-        footnote: "Pins kept for functions that are switched off. They hold nothing until the function is switched on."
+        footnote: "Pins kept for functions that are switched off and outputs that are not in use. They hold nothing until then."
         Repeater {
             model: page.stored
             SettingsValueRow {

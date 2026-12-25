@@ -110,11 +110,10 @@ ComboBox {
         highlighted: box.highlightedIndex === index && enabled
         contentItem: Row {
             spacing: 6
-            Text {
-                textFormat: Text.PlainText
+            Icon {
+                name: index === box.currentIndex ? "check" : ""
+                size: 13
                 width: 14
-                text: index === box.currentIndex ? "✓" : ""
-                font.pixelSize: 12
                 color: isMacOS ? (opt.highlighted ? "white" : MacColors.label) : "white"
                 opacity: opt.enabled ? 1 : 0.35
                 anchors.verticalCenter: parent.verticalCenter
@@ -166,7 +165,7 @@ ComboBox {
             model: box.popup.visible ? box.delegateModel : null
             currentIndex: box.highlightedIndex
             boundsBehavior: Flickable.StopAtBounds
-            ScrollIndicator.vertical: ScrollIndicator {}
+            ScrollBar.vertical: ScrollBar {}
         }
     }
 }

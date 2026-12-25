@@ -17,7 +17,8 @@
 //! macOS does) but takes the UI off it; selecting a USB board (here or with
 //! `dspi_select_device`) lets go of the remote one. After a
 //! `DSPI_LINK_REMOTE_EVENT_SELECTION`, reload the device state exactly as
-//! after `dspi_select_device`.
+//! after `dspi_select_device`; when `dspi_wanted_device` names a USB board,
+//! open that one (a `connect` job).
 //!
 //! Call `dspi_link_usb_changed` after every hotplug change and USB select,
 //! as for sharing: it also keeps this list's local entries current.
@@ -112,10 +113,7 @@ pub(crate) fn release_attached(core: *const FfiCore) {
 
 /// Forget the state of the previous device, as `dspi_select_device` does.
 pub(crate) fn reset_state(c: &mut crate::DspiCore) {
-    c.state = crate::state::DspState::default();
-    c.cs = crate::cs::CsState::default();
-    c.baseline = None;
-    c.state_epoch += 1;
+    c.forget_device();
 }
 
 /// Put what the composite chose into the core's device slot. Runs on the
@@ -140,11 +138,14 @@ fn attach(core: usize, a: Attach) {
                 p.set_sink(None);
             }
             with_core(ptr, |c| {
-                let was_remote = c.device_manager.detach_remote();
-                match reopen {
-                    Some(serial) if c.device_manager.select_device(&serial).is_ok() => reset_state(c),
-                    _ if was_remote => reset_state(c),
-                    _ => {}
+                // Kept open for sharing: it is in the slot at once. Another
+                // one the UI opens (`dspi_wanted_device`): that takes a while
+                let resumed = reopen.as_deref().is_some_and(|s| c.device_manager.resume_usb(s));
+                if c.device_manager.detach_remote() || resumed {
+                    reset_state(c);
+                }
+                if let Some(serial) = reopen.filter(|_| !resumed) {
+                    c.device_manager.want_usb(&serial);
                 }
             });
         }
@@ -161,9 +162,9 @@ pub(crate) fn local_changed(core: *mut FfiCore) {
         let mut devices: Vec<String> = dm.known_devices().iter().map(|d| d.serial_str().to_owned()).collect();
         devices.sort();
         // A USB board kept open for sharing while the UI is on a remote one
-        // is not the UI's selection.
+        // is not the UI's selection; one being opened for it is.
         let remote = dm.remote_serial().is_some();
-        let open = if remote { None } else { dm.usb_serial().map(str::to_owned) };
+        let open = if remote { None } else { dm.ui_usb_serial().map(str::to_owned) };
         (devices, open, remote)
     });
     if !remote {
@@ -262,14 +263,6 @@ pub extern "C" fn dspi_link_set_look_for_hubs(core: *mut FfiCore, on: bool) {
     }
 }
 
-/// Restart the search now (it also restarts on its own every 30 s).
-#[no_mangle]
-pub extern "C" fn dspi_link_refresh_hubs(core: *mut FfiCore) {
-    if let Some(s) = client(core) {
-        s.refresh();
-    }
-}
-
 /// `{look_for_hubs, browsing, backend, error, hubs: [{id, name, kind,
 /// auth, device_count, serials, host, port, address, tls, manual, is_self,
 /// paired, connected, error}]}`. `is_self` marks a typed address that is
@@ -295,22 +288,13 @@ pub extern "C" fn dspi_link_add_hub_address(core: *mut FfiCore, address: *const 
 #[no_mangle]
 pub extern "C" fn dspi_link_remove_hub_address(core: *mut FfiCore, address: *const c_char) -> bool {
     let (Some(s), Some(text)) = (client(core), c_str(address)) else { return false };
-    s.remove_manual(text)
+    crate::clean_bool(s.remove_manual(text))
 }
 
 /// Whether `text` would be accepted as a hub address.
 #[no_mangle]
 pub extern "C" fn dspi_link_is_valid_hub_address(text: *const c_char) -> bool {
     c_str(text).is_some_and(|t| super::client::addr::parse_address(t).is_some())
-}
-
-/// Forget this Console's pairing with a hub (its token); the next
-/// connection asks for a PIN again.
-#[no_mangle]
-pub extern "C" fn dspi_link_forget_hub(core: *mut FfiCore, hub_id: *const c_char) {
-    if let (Some(s), Some(id)) = (client(core), c_str(hub_id)) {
-        s.forget_hub(id);
-    }
 }
 
 // ── Devices ──
@@ -334,12 +318,6 @@ pub extern "C" fn dspi_link_selection_json(core: *const FfiCore, out_buf: *mut c
     write_json(client(core).map(|s| s.selection_json().to_string()), out_buf, buf_len)
 }
 
-/// False while the core is on a board reached through a hub.
-#[no_mangle]
-pub extern "C" fn dspi_link_can_update_firmware(core: *const FfiCore) -> bool {
-    client(core).is_none_or(|s| s.composite().active_remote().is_none())
-}
-
 /// Select `serial` on route `route_id` ("local" or a hub id; null: its
 /// default route). A remote route connects (and may ask for a PIN through
 /// `DSPI_LINK_REMOTE_EVENT_PAIRING`); the core's slot changes at once and
@@ -348,7 +326,7 @@ pub extern "C" fn dspi_link_can_update_firmware(core: *const FfiCore) -> bool {
 #[no_mangle]
 pub extern "C" fn dspi_link_select_route(core: *mut FfiCore, serial: *const c_char, route_id: *const c_char) -> bool {
     let (Some(s), Some(serial)) = (client(core), c_str(serial)) else { return false };
-    s.select(serial, c_str(route_id))
+    crate::clean_bool(s.select(serial, c_str(route_id)))
 }
 
 // ── Pairing ──
@@ -365,12 +343,12 @@ pub extern "C" fn dspi_link_pairing_prompts_json(core: *const FfiCore, out_buf: 
 #[no_mangle]
 pub extern "C" fn dspi_link_pairing_reply(core: *mut FfiCore, id: u64, pin: *const c_char) -> bool {
     let Some(s) = client(core) else { return false };
-    s.answer_pairing(id, c_str(pin))
+    crate::clean_bool(s.answer_pairing(id, c_str(pin)))
 }
 
 // ── Notices ──
 
-/// `{lock: {text, detail}|null, refusal: {text, detail}|null,
+/// `{lock: {text, detail}|null, refusal: {text, detail, seq}|null,
 /// last_refusal}`: the status row's notices while they are up.
 #[no_mangle]
 pub extern "C" fn dspi_link_notice_json(core: *const FfiCore, out_buf: *mut c_char, buf_len: u32) -> u32 {
@@ -468,7 +446,6 @@ mod tests {
         dspi_link_remote_set_event_callback(core, Some(on_event), std::ptr::null_mut());
         let hubs = json(|b, n| dspi_link_hubs_json(core, b, n));
         assert_eq!(hubs["look_for_hubs"], false, "off by default");
-        assert!(dspi_link_can_update_firmware(core));
 
         let addr = CString::new(format!("127.0.0.1:{}", rig.port)).unwrap();
         assert_eq!(dspi_link_add_hub_address(core, addr.as_ptr()), DSPI_LINK_ADDRESS_ADDED);
@@ -483,7 +460,6 @@ mod tests {
         assert_eq!(sel["remote"], true);
         assert_eq!(sel["serial"], FIXTURE_SERIAL);
         assert_eq!(sel["can_update_firmware"], false);
-        assert!(!dspi_link_can_update_firmware(core));
         // The client queue fills the core's slot, then announces it: the
         // event can come a moment after the core reports a device.
         assert!(wait_until(Duration::from_secs(10), || EVENTS.load(Ordering::SeqCst) & DSPI_LINK_REMOTE_EVENT_SELECTION != 0));

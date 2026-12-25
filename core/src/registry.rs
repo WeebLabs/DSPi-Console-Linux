@@ -150,6 +150,28 @@ pub fn lookup(id: u16) -> Option<&'static VendorCommand> {
     vc::ALL.iter().find(|c| c.id == id)
 }
 
+/// Whether a SET only says "hold this value", so that a newer one to the same
+/// command and address makes one still waiting pointless (Link spec 9.1.3).
+/// Pages of values only: structure, pins, storage, radio, measurement and
+/// diagnostics keep every write, and so do the LINK page's table edits, where
+/// the order matters. Writes with no payload are actions.
+pub fn coalesces_repeats(id: u16, payload: &[u8]) -> bool {
+    const VALUE_PAGES: [u8; 5] = [
+        vc::ROUTE::USER_VOLUME.page(),
+        vc::FILTER::BAND.page(),
+        vc::DYN::LIMITER_ENABLE.page(),
+        vc::FX::SUBHARM_SOLO.page(),
+        vc::CS::BINDING.page(),
+    ];
+    const KEEPS_EVERY: u8 = flags::BULK | flags::FLASH | flags::RESTART | flags::KEEPALIVE
+        | flags::USB_ONLY | flags::SET_USB_ONLY | flags::WIRED_ONLY;
+    !payload.is_empty()
+        && (VALUE_PAGES.contains(&((id >> 8) as u8))
+            || id == vc::LINK::CHANNEL_GAIN.id
+            || id == vc::LINK::CHANNEL_DELAY.id)
+        && lookup(id).is_some_and(|c| c.set && c.flags & KEEPS_EVERY == 0)
+}
+
 /// `PAGE.NAME` for an id, or its hex.
 pub fn name_of(id: u16) -> String {
     lookup(id).map(|c| c.qualified_name()).unwrap_or_else(|| format!("0x{id:04X}"))
@@ -158,6 +180,50 @@ pub fn name_of(id: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS `testControlSurfaceRecordRows`: the records changed their layout,
+    /// so they have new ids, and nothing may reach the old ones.
+    #[test]
+    fn control_surface_records_have_their_new_rows() {
+        let rows = [
+            (vc::CS::BINDING, 0x0A23, 24, 24),
+            (vc::CS::IR_CMD, 0x0A34, 16, 16),
+            (vc::CS::MACRO_HEADER, 0x0A51, 36, 36),
+            (vc::CS::MACRO, 0x0A53, 132, 0),
+            (vc::CS::MACRO_STEP, 0x0A54, 12, 12),
+            (vc::CS::DISPLAY_PAGE, 0x0A74, 24, 24),
+            (vc::CS::CAPS, 0x0A10, 51, 0),
+            (vc::CS::EXT_STATUS, 0x0A13, 12, 0),
+        ];
+        for (c, id, get, set) in rows {
+            assert_eq!((c.id, c.get_len, c.set_min, c.set_max), (id, GetLen::Fixed(get), set, set), "{c}");
+        }
+        for old in [0x0A20, 0x0A30, 0x0A40, 0x0A50, 0x0A52, 0x0A72] {
+            assert!(lookup(old).is_none(), "0x{old:04X}");
+        }
+    }
+
+    /// macOS `testActionsAndStructureKeepEveryWrite`.
+    #[test]
+    fn only_plain_values_coalesce() {
+        let p = [1u8, 0, 0, 0];
+        for c in [
+            vc::SYS::STATS_RESET,
+            vc::MEAS::SIGGEN_CONFIG,
+            vc::INPUT::SPDIF_RX_ENABLE,
+            vc::RADIO::BT_REMOTE,
+            vc::STORE::ALL_PARAMS_CHUNK,
+            vc::SYS::DEVICE_NAME,
+            vc::LINK::ENTRY,
+            vc::LINK::MATCH,
+        ] {
+            assert!(!coalesces_repeats(c.id, &p), "{c}");
+        }
+        for c in [vc::ROUTE::MASTER_VOLUME, vc::FILTER::BAND, vc::LINK::CHANNEL_GAIN, vc::LINK::CHANNEL_DELAY] {
+            assert!(coalesces_repeats(c.id, &p), "{c}");
+            assert!(!coalesces_repeats(c.id, &[]), "{c}: no payload is an action");
+        }
+    }
 
     /// The generated table must say exactly what the registry file says
     /// (the macOS `VendorCommandsTests` drift check).
@@ -201,8 +267,8 @@ mod tests {
             }
         }
         assert_eq!(n, vc::ALL.len());
-        assert_eq!(n, 307);
-        assert_eq!(vc::PAGES.len(), 14);
+        assert_eq!(n, 347);
+        assert_eq!(vc::PAGES.len(), 15);
     }
 
     #[test]
@@ -219,7 +285,7 @@ mod tests {
         assert_eq!(c.id, 0x0241);
         assert!(c.is_bulk() && c.has_flag(flags::USB_ONLY));
         assert_eq!(c.addr, AddrKind::Offset);
-        assert_eq!(vc::STORE::ALL_PARAMS.get_len, GetLen::Fixed(5920));
+        assert_eq!(vc::STORE::ALL_PARAMS.get_len, GetLen::Fixed(5692));
         assert_eq!(vc::SYS::ENTER_BOOTLOADER.id, 0x0130);
         assert_eq!(vc::SYS::LAST_RESULT.id, 0x0114);
         assert_eq!(vc::MEAS::LEVELS.get_len, GetLen::Var);    }

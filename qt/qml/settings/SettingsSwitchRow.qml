@@ -13,6 +13,12 @@ SettingsRow {
     ToggleSwitch {
         mini: true
         checked: row.checked
-        onToggled: row.toggled(checked)
+        // A click breaks the binding: made again first, so that a refused
+        // change shows as what the device holds
+        onToggled: {
+            var want = checked
+            checked = Qt.binding(function () { return row.checked })
+            row.toggled(want)
+        }
     }
 }

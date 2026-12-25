@@ -4,7 +4,8 @@ import "../../components"
 
 // A drop-down button: the current choice and a chevron; opens a ChoiceMenu
 // (options may carry section headers) or, with `categories`, a CascadeMenu
-// of families. Emits chosen(value).
+// of families. Emits chosen(value). With `ownMenu` it is only the button:
+// clicked() opens what its owner shows, and `held` keeps it lit meanwhile.
 Rectangle {
     id: picker
     property var options: []
@@ -16,13 +17,17 @@ Rectangle {
         return ""
     }
     property int maxWidth: 260
+    property bool ownMenu: false
+    property bool held: false
+    property string tip: ""
     signal chosen(var value)
+    signal clicked()
 
     width: Math.min(maxWidth, label.implicitWidth + 40)
     height: 28
     radius: 7
     opacity: enabled ? 1 : 0.45
-    readonly property bool menuOpen: menus.item !== null && (menus.item.flat.visible || menus.item.cascade.visible)
+    readonly property bool menuOpen: held || (menus.item !== null && (menus.item.flat.visible || menus.item.cascade.visible))
     color: isMacOS ? (!picker.categories ? "transparent" : mouse.pressed || menuOpen ? Qt.rgba(1, 1, 1, 0.36) : MacColors.control)
          : mouse.pressed || menuOpen ? Qt.rgba(1, 1, 1, 0.16)
          : mouse.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.08)
@@ -52,11 +57,16 @@ Rectangle {
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: {
+            if (picker.ownMenu) { picker.clicked(); return }
             menus.active = true
             if (picker.categories) menus.item.cascade.toggleAt(picker)
             else menus.item.flat.toggleAt(picker)
         }
     }
+
+    ToolTip.text: picker.tip
+    ToolTip.visible: picker.tip !== "" && mouse.containsMouse && !menuOpen
+    ToolTip.delay: 600
 
     // The menus are built the first time they're opened: a page holds many
     // pickers, and each menu has a row per option

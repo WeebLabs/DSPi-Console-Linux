@@ -1,9 +1,9 @@
 //! The device the router and poller hold for one attachment (macOS
 //! `HubLinkSlot`, spec 9.1.2 "One device, two links").
 //!
-//! The link under it can change, USB to Wi-Fi and back, with the handle,
+//! The link under it can change, Wi-Fi to Bluetooth and back or to USB, with the handle,
 //! router, polls and lock kept. Each change is a new generation, so a command
-//! queued for the old link answers NO_DEVICE; while a failover has taken the
+//! queued for the old link answers NO_DEVICE; while a move has taken the
 //! old link away and none replaced it the slot is empty and answers
 //! NO_DEVICE to everything.
 
@@ -34,7 +34,7 @@ impl HubLinkSlot {
         self.state.lock().unwrap().inner.clone()
     }
 
-    /// True while a failover has taken the old link away and none replaced it.
+    /// True while a move has taken the old link away and none replaced it.
     pub fn is_empty(&self) -> bool {
         self.state.lock().unwrap().inner.is_none()
     }
@@ -105,6 +105,13 @@ impl HubDevice for HubLinkSlot {
     fn execute_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
         match self.inner() {
             Some(d) => d.execute_as(request, session),
+            None => Self::no_device(request),
+        }
+    }
+
+    fn execute_poll_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
+        match self.inner() {
+            Some(d) => d.execute_poll_as(request, session),
             None => Self::no_device(request),
         }
     }

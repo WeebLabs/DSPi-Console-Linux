@@ -16,8 +16,8 @@
 //!   after 10 s) and notifications coming.
 //! - Notifications are delivered with the origin of our own writes (UDP 10,
 //!   BULK_SET 2) so the echo of an edit is dropped.
-//! - Each connection is a new generation, unless it continues a USB one
-//!   (failover) and adopts that generation.
+//! - Each connection is a new generation, unless it continues another
+//!   (a move between Wi-Fi and Bluetooth, a new address) and adopts that one.
 //! - **Shared through this Console's DSPi Link hub** (`set_link_tap`), it
 //!   records every write's session (the local UI's and each hub client's) as
 //!   it is queued to the device, in the order the device gets them, and
@@ -26,10 +26,12 @@
 //!   drives the Wi-Fi link and the local UI is its session 1). The hub's
 //!   lock and analyser arbitration apply to the local UI's commands.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::carrier::CarrierSource;
 use super::clock::{Clock, SystemClock};
 use super::engine::{Answer, Delivery, Identity, LinkEvent, Submit, Tuning};
 use super::link::{LinkSnapshot, Listener, UdpLink};
@@ -39,7 +41,7 @@ use crate::attribution::{WriterFifo, WriterToken, ATTRIBUTION_WINDOW};
 use crate::link::client::notices::{self, lock_text};
 use crate::link::hub::router::is_non_notifying_set;
 use crate::protocol::parse_platform;
-use crate::registry::vc;
+use crate::registry::{coalesces_repeats, vc};
 use crate::transport::{
     attributed_origin, attribution_source, next_generation, CmdRequest, CommandSet, Dir, LinkTap, LocalAdmission,
     NotificationSink, ProtocolState, SessionId, Transport, TransportCaps, VcStatus, PARAM_SRC_BULK_SET, PARAM_SRC_UDP,
@@ -72,7 +74,7 @@ pub struct ConnectOptions {
     /// A person pressed Take Control for this connection.
     pub take: bool,
     pub tuning: Tuning,
-    /// Continue this connection generation (USB→Wi-Fi failover).
+    /// Continue this connection generation (a move between Wi-Fi and BLE).
     pub generation: Option<u64>,
     pub sink: Option<Arc<dyn NotificationSink>>,
     pub events: Option<EventSink>,
@@ -80,6 +82,8 @@ pub struct ConnectOptions {
     /// The thread that must never wait long (the UI's): a request it makes
     /// waits [`UI_WAIT`] at most.
     pub ui_thread: Option<std::thread::ThreadId>,
+    /// Reach the device this way rather than at `host:port` (BLE).
+    pub via: Option<Arc<dyn CarrierSource>>,
 }
 
 /// Longest a UI-thread caller waits for a reply (macOS/Windows 1 s, as the
@@ -101,6 +105,7 @@ impl ConnectOptions {
             events: None,
             clock: Arc::new(SystemClock::new()),
             ui_thread: None,
+            via: None,
         }
     }
 }
@@ -144,8 +149,9 @@ pub struct WifiDeviceInfo {
 type SinkCell = Arc<Mutex<Option<Arc<dyn NotificationSink>>>>;
 
 /// This Console's hub sharing the device, and who wrote what while it does.
-#[derive(Default)]
 struct Share {
+    /// Sources the device gives our own writes on this link.
+    own: [u8; 2],
     tap: Mutex<Option<Arc<dyn LinkTap>>>,
     /// Held while a request is recorded and queued, so the queue's order is
     /// the order the link sends them in.
@@ -153,6 +159,10 @@ struct Share {
 }
 
 impl Share {
+    fn new(own: [u8; 2]) -> Share {
+        Share { own, tap: Mutex::default(), writers: Mutex::default() }
+    }
+
     fn tap(&self) -> Option<Arc<dyn LinkTap>> {
         self.tap.lock().unwrap().clone()
     }
@@ -161,10 +171,10 @@ impl Share {
     /// the local UI's; shared, the oldest writer within the window.
     fn origin(&self, p: &[u8], shared: bool) -> SessionId {
         if !shared {
-            return attributed_origin(p, USB_SESSION, &OWN_SOURCES);
+            return attributed_origin(p, USB_SESSION, &self.own);
         }
         match attribution_source(p) {
-            Some(src) if OWN_SOURCES.contains(&src) => self.writers.lock().unwrap().consume(Instant::now(), ATTRIBUTION_WINDOW),
+            Some(src) if self.own.contains(&src) => self.writers.lock().unwrap().consume(Instant::now(), ATTRIBUTION_WINDOW),
             _ => 0,
         }
     }
@@ -208,10 +218,112 @@ pub struct WifiTransport {
     ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
     ui_thread: Option<std::thread::ThreadId>,
     share: Arc<Share>,
+    /// The local UI's writes waiting for the link.
+    writes: Arc<WriteQueue>,
+    /// Another link is taking over: no polls, no keepalive.
+    held: Arc<AtomicBool>,
+    /// Out of reach, and given up on for now ([`WifiTransport::set_lost`]).
+    lost: AtomicBool,
     /// One bulk transfer at a time: the local UI's and a hub client's would
     /// share the device's one chunk session for this source.
     bulk: Mutex<()>,
+    via: Option<Arc<dyn CarrierSource>>,
+    chunk_size: usize,
+    poll_floor: Duration,
+    /// The last over-the-air answer per display poll, for `poll_floor`.
+    last_polls: Mutex<HashMap<(u16, u16), (Duration, u16, Vec<u8>)>>,
 }
+
+/// The local UI's queued writes. The link itself sends one request at a time
+/// in order, and what it holds is on its way; writes wait here instead, one
+/// out at a time, so that a drag's newer value replaces the one still
+/// waiting ([`coalesces_repeats`], the Link spec's 9.1.3 rule). Everything
+/// else that goes to the device flushes the queue first, so the order stays
+/// the order of the calls.
+struct WriteQueue {
+    link: Arc<UdpLink>,
+    share: Arc<Share>,
+    state: Mutex<WriteState>,
+}
+
+#[derive(Default)]
+struct WriteState {
+    waiting: VecDeque<QueuedWrite>,
+    /// Writes from here now in the link's hands.
+    out: usize,
+    /// The device is moving to another link: what waits goes there.
+    held: bool,
+    /// The link that replaced this one: writes made here go there.
+    moved_to: Option<Arc<WriteQueue>>,
+}
+
+struct QueuedWrite {
+    req: CmdRequest,
+    /// Its own, and those of the writes it replaced.
+    done: Vec<Box<dyn FnOnce(VcStatus) + Send>>,
+}
+
+impl WriteQueue {
+    fn push(self: &Arc<Self>, req: &CmdRequest, done: Box<dyn FnOnce(VcStatus) + Send>) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(next) = &st.moved_to {
+            return next.push(req, done);
+        }
+        let mut dones = Vec::new();
+        if coalesces_repeats(req.id(), &req.payload) {
+            let same = |w: &QueuedWrite| w.req.id() == req.id() && w.req.w_value == req.w_value;
+            if let Some(old) = st.waiting.iter().position(same).and_then(|i| st.waiting.remove(i)) {
+                dones = old.done;
+            }
+        }
+        dones.push(done);
+        st.waiting.push_back(QueuedWrite { req: req.clone(), done: dones });
+        if st.out == 0 && !st.held {
+            self.send_next(&mut st);
+        }
+    }
+
+    /// Hands everything waiting to the link: another request follows.
+    fn flush(self: &Arc<Self>) {
+        let mut st = self.state.lock().unwrap();
+        while !st.held && !st.waiting.is_empty() {
+            self.send_next(&mut st);
+        }
+    }
+
+    fn send_next(self: &Arc<Self>, st: &mut WriteState) {
+        let Some(QueuedWrite { req, done }) = st.waiting.pop_front() else { return };
+        st.out += 1;
+        let me = Arc::clone(self);
+        self.share.submit(&self.link, &req, USB_SESSION, submit_of(&req, Delivery::Reliable), move |token| {
+            Box::new(move |o| {
+                let status = match result_of(o) {
+                    Ok(_) => VcStatus::Ok,
+                    Err(s) => s,
+                };
+                if status != VcStatus::Ok {
+                    me.share.rollback(token);
+                }
+                {
+                    let mut st = me.state.lock().unwrap();
+                    st.out -= 1;
+                    if st.out == 0 && !st.held {
+                        me.send_next(&mut st);
+                    }
+                }
+                for d in done {
+                    d(status);
+                }
+            })
+        });
+    }
+}
+
+/// Longest [`WifiTransport::hold`] waits for a write already on its way.
+const HOLD_WAIT: Duration = Duration::from_secs(1);
+
+/// What a link that is not at an IP address answers as its peer.
+const NO_ADDRESS: std::net::SocketAddrV4 = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0);
 
 fn submit_of(req: &CmdRequest, delivery: Delivery) -> Submit {
     Submit {
@@ -249,7 +361,8 @@ impl WifiTransport {
         let telemetry = Arc::new(Mutex::new(Telemetry::new(opts.tuning.clone())));
         let serial_cell: Arc<Mutex<String>> = Arc::new(Mutex::new(opts.serial.clone().unwrap_or_default()));
         let sink_cell: SinkCell = Arc::new(Mutex::new(opts.sink.clone()));
-        let share = Arc::new(Share::default());
+        let own = opts.via.as_ref().map_or(OWN_SOURCES, |v| [v.own_source(), PARAM_SRC_BULK_SET]);
+        let share = Arc::new(Share::new(own));
         let listener: Listener = {
             let (tel, sink, events, clock, serial, share) = (
                 Arc::clone(&telemetry),
@@ -293,9 +406,13 @@ impl WifiTransport {
                 }
             })
         };
-        let link = UdpLink::open_with(&opts.host, opts.port, &opts.token, opts.identity.clone(), opts.tuning.clone(), listener,
-                                      Arc::clone(&opts.clock))
-            .map_err(ConnectError::Address)?;
+        let link = match &opts.via {
+            None => UdpLink::open_with(&opts.host, opts.port, &opts.token, opts.identity.clone(), opts.tuning.clone(), listener,
+                                       Arc::clone(&opts.clock)),
+            Some(v) => UdpLink::open_carrier(NO_ADDRESS, &v.name(), v.carrier(), &opts.token, opts.identity.clone(),
+                                             opts.tuning.clone(), listener, Arc::clone(&opts.clock)),
+        }
+        .map_err(ConnectError::Address)?;
         if opts.take {
             link.take_control();
         }
@@ -310,7 +427,14 @@ impl WifiTransport {
             result_of(link.round_trip(Submit::get(cmd.id, value, len, Delivery::Reliable)))
         };
         // Identity.
-        let info = get(&vc::SYS::PROTOCOL_INFO, 0, 16).map_err(|s| fail(&link, s))?;
+        // A path still coming up answers TIMEOUT; asked again until its window ends.
+        let give_up = Instant::now() + opts.via.as_ref().map_or(Duration::ZERO, |v| v.connect_window());
+        let info = loop {
+            match get(&vc::SYS::PROTOCOL_INFO, 0, 16) {
+                Err(VcStatus::Timeout) if Instant::now() < give_up && link.snapshot().access.is_none() => {}
+                r => break r.map_err(|s| fail(&link, s))?,
+            }
+        };
         if info.len() < 6 || info[..4] != PROTOCOL_MAGIC || info[4] != vc::PROTOCOL_MAJOR {
             link.stop();
             return Err(ConnectError::Unsupported);
@@ -333,6 +457,7 @@ impl WifiTransport {
         let commands = CommandSet::read(|page| get(&vc::SYS::PAGE_COMMANDS, page as u16, 64));
         let t = Arc::new(WifiTransport {
             info: WifiDeviceInfo { serial, name, platform, host: opts.host.clone(), port: link.peer().port() },
+            writes: Arc::new(WriteQueue { link: Arc::clone(&link), share: Arc::clone(&share), state: Mutex::default() }),
             link,
             sink: sink_cell,
             generation: opts.generation.unwrap_or_else(next_generation),
@@ -346,6 +471,12 @@ impl WifiTransport {
             ui_thread: opts.ui_thread,
             share,
             bulk: Mutex::new(()),
+            via: opts.via.clone(),
+            chunk_size: opts.tuning.chunk_size.clamp(1, wire::CHUNK_MAX),
+            poll_floor: opts.tuning.poll_floor,
+            last_polls: Mutex::default(),
+            held: Arc::default(),
+            lost: AtomicBool::new(false),
         });
         t.start_ticker(opts.tuning.clone(), opts.sink.is_some() || opts.identity.is_some());
         Ok(t)
@@ -357,6 +488,16 @@ impl WifiTransport {
 
     pub fn snapshot(&self) -> LinkSnapshot {
         self.link.snapshot()
+    }
+
+    /// The device went out of reach and nothing else reaches it: not
+    /// connected, though the link keeps asking, until the owner takes it back.
+    pub fn set_lost(&self, on: bool) {
+        self.lost.store(on, Ordering::SeqCst);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     pub fn link(&self) -> &Arc<UdpLink> {
@@ -382,6 +523,39 @@ impl WifiTransport {
         self.link.take_control();
     }
 
+    /// Another link to the device is about to take control (the same client:
+    /// silently): this one goes quiet, or its next request would win control
+    /// back. The local UI's writes wait, for [`WifiTransport::adopt_writes`]
+    /// or for `hold(false)`; one already on its way has a second to finish.
+    pub fn hold(&self, on: bool) {
+        self.held.store(on, Ordering::SeqCst);
+        if on {
+            self.writes.state.lock().unwrap().held = true;
+            let end = Instant::now() + HOLD_WAIT;
+            while self.writes.state.lock().unwrap().out > 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
+        self.link.prepare_to_connect();
+        let mut st = self.writes.state.lock().unwrap();
+        st.held = false;
+        if st.out == 0 {
+            self.writes.send_next(&mut st);
+        }
+    }
+
+    /// The writes that waited on `old`, which this link replaces, in order;
+    /// one still made there follows them.
+    pub fn adopt_writes(&self, old: &WifiTransport) {
+        let mut st = old.writes.state.lock().unwrap();
+        for w in std::mem::take(&mut st.waiting) {
+            let done = w.done;
+            self.writes.push(&w.req, Box::new(move |s| done.into_iter().for_each(|d| d(s))));
+        }
+        st.moved_to = Some(Arc::clone(&self.writes));
+    }
+
     /// Say BYE (when holding) and stop. Idempotent. The link stops first,
     /// so a ticker waiting on a telemetry round trip is answered at once
     /// rather than after its resend budget.
@@ -389,6 +563,7 @@ impl WifiTransport {
         self.stop.store(true, Ordering::SeqCst);
         self.link.stop();
         if let Some(t) = self.ticker.lock().unwrap().take() {
+            t.thread().unpark();
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
             }
@@ -405,12 +580,14 @@ impl WifiTransport {
         let generation = self.generation;
         let keepalive_out = Arc::new(AtomicBool::new(false));
         let last_traffic = Arc::clone(&self.last_traffic);
+        let held = Arc::clone(&self.held);
         let h = std::thread::Builder::new()
             .name(format!("wifi tick {}", self.info.serial))
             .spawn(move || {
                 let mut next_keepalive = clock.now() + tuning.hello_interval;
                 while !stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(tuning.telemetry_evaluate.min(Duration::from_millis(250)));
+                    // Until `close` ends the wait.
+                    std::thread::park_timeout(tuning.telemetry_evaluate.min(Duration::from_millis(250)));
                     if stop.load(Ordering::SeqCst) || weak.upgrade().is_none() {
                         return;
                     }
@@ -418,6 +595,9 @@ impl WifiTransport {
                     let snap = link.snapshot();
                     if !snap.running {
                         return;
+                    }
+                    if held.load(Ordering::SeqCst) {
+                        continue;
                     }
                     // Telemetry: at most one request per tick.
                     let holding = snap.holding && snap.access.is_none();
@@ -429,7 +609,14 @@ impl WifiTransport {
                     // Keepalive: one outstanding; nothing while refused.
                     if now >= next_keepalive && snap.access.as_ref().is_none_or(|a| !a.is_terminal()) {
                         next_keepalive = now + tuning.hello_interval;
-                        let quiet = now.as_millis() as u64 >= last_traffic.load(Ordering::Relaxed) + tuning.hello_interval.as_millis() as u64;
+                        let quiet_at = last_traffic.load(Ordering::Relaxed) + tuning.hello_interval.as_millis() as u64;
+                        let quiet = now.as_millis() as u64 >= quiet_at;
+                        // Any request keeps control; on a slow link (BLE) a
+                        // HELLO goes only once it has been quiet.
+                        if tuning.single_flight && !quiet {
+                            next_keepalive = Duration::from_millis(quiet_at);
+                            continue;
+                        }
                         if !keepalive_out.swap(true, Ordering::SeqCst) {
                             let k = Arc::clone(&keepalive_out);
                             let s = if hello_keepalive {
@@ -461,6 +648,12 @@ impl WifiTransport {
         (ui || crate::transport::reads_capped()).then_some(UI_WAIT)
     }
 
+    /// A SET longer than one message of this link holds: answered here, not
+    /// sent into silence. (A GET's answer the device cuts to fit.)
+    fn too_long(&self, req: &CmdRequest) -> bool {
+        req.dir == Dir::Set && self.via.as_ref().is_some_and(|v| req.payload.len() > v.max_set())
+    }
+
     fn note_traffic(&self) {
         self.last_traffic.store(self.clock.now().as_millis() as u64, Ordering::Relaxed);
     }
@@ -479,7 +672,11 @@ impl WifiTransport {
         if refused_over_wifi(req) {
             return Err(VcStatus::VcBlocked);
         }
+        if self.too_long(req) {
+            return Err(VcStatus::VcLength);
+        }
         self.note_traffic();
+        self.writes.flush();
         let mut token = None;
         let o = self.link.round_trip_submitted(submit_of(req, Delivery::Reliable), self.wait_limit(), |link, s, done| {
             self.share.submit(link, req, session, s, |t| {
@@ -502,14 +699,16 @@ impl WifiTransport {
             let mut out = Vec::with_capacity(len);
             while out.len() < len {
                 let off = out.len();
-                let n = wire::CHUNK_MAX.min(len - off);
+                let n = self.chunk_size.min(len - off);
                 match self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16)) {
-                    Ok((d, _)) if d.is_empty() => return Err(VcStatus::Error),
-                    Ok((d, _)) => out.extend_from_slice(&d),
+                    Ok((d, _)) if !d.is_empty() => out.extend_from_slice(&d),
                     Err(VcStatus::VcState) if restarts < 2 => {
                         restarts += 1;
                         continue 'again;
                     }
+                    // The end of another format's shorter image: its version says so
+                    _ if out.first().is_some_and(|&v| v != crate::protocol::WIRE_FORMAT_VERSION) => return Ok(out),
+                    Ok(_) => return Err(VcStatus::Error),
                     Err(s) => return Err(s),
                 }
             }
@@ -527,10 +726,22 @@ impl WifiTransport {
             self.share.writers.lock().unwrap().record(session, whole.id(), 0, Instant::now())
         });
         let cmd = vc::STORE::ALL_PARAMS_CHUNK;
-        for (i, part) in blob.chunks(wire::CHUNK_MAX).enumerate() {
-            if let Err(s) = self.chunk(&CmdRequest::set(&cmd, (i * wire::CHUNK_MAX) as u16, part)) {
-                self.share.rollback(token);
-                return s;
+        // Over BLE the device may drop a transfer's session under it (a link
+        // blip): the image starts over, twice at most.
+        let mut restarts = if self.via.is_some() { 2 } else { 0 };
+        let mut off = 0;
+        while off < blob.len() {
+            let part = &blob[off..blob.len().min(off + self.chunk_size)];
+            match self.chunk(&CmdRequest::set(&cmd, off as u16, part)) {
+                Ok(_) => off += part.len(),
+                Err(VcStatus::VcState) if restarts > 0 => {
+                    restarts -= 1;
+                    off = 0;
+                }
+                Err(s) => {
+                    self.share.rollback(token);
+                    return s;
+                }
             }
         }
         VcStatus::Ok
@@ -540,6 +751,7 @@ impl WifiTransport {
         let end = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             self.note_traffic();
+            self.writes.flush();
             let o = self.link.round_trip_within(submit_of(req, Delivery::Reliable), self.wait_limit());
             let sends = o.as_ref().map(|a| a.sends).unwrap_or(0);
             match result_of(o) {
@@ -581,7 +793,7 @@ impl Transport for WifiTransport {
 
     fn is_connected(&self) -> bool {
         let s = self.link.snapshot();
-        s.running && s.access.as_ref().is_none_or(|a| !a.is_terminal())
+        s.running && !self.is_lost() && s.access.as_ref().is_none_or(|a| !a.is_terminal())
     }
 
     /// The local UI's command. While the device is shared, the hub's lock
@@ -616,6 +828,19 @@ impl Transport for WifiTransport {
             notices::shared().post_lock(lock_text::LOCKED);
             return Err(VcStatus::Locked);
         }
+        self.exec_poll_as(req, USB_SESSION)
+    }
+
+    fn exec_poll_as(&self, req: &CmdRequest, session: SessionId) -> Result<Vec<u8>, VcStatus> {
+        if req.dir != Dir::Get {
+            return self.exec_as(req, session);
+        }
+        if refused_over_wifi(req) {
+            return Err(VcStatus::VcBlocked);
+        }
+        if self.held.load(Ordering::SeqCst) {
+            return Err(VcStatus::Busy);
+        }
         let now = self.clock.now();
         {
             let mut t = self.telemetry.lock().unwrap();
@@ -628,7 +853,23 @@ impl Transport for WifiTransport {
                 }
             }
         }
-        result_of(self.link.round_trip(submit_of(req, Delivery::Disposable)))
+        if self.poll_floor.is_zero() {
+            return result_of(self.link.round_trip(submit_of(req, Delivery::Disposable)));
+        }
+        // Slow link: a poll repeated too soon gets the last answer, and a
+        // poll waits behind the writes, so the UI thread's wait is bounded.
+        let key = (req.id(), req.w_value);
+        if let Some((at, asked, d)) = self.last_polls.lock().unwrap().get(&key) {
+            if now.saturating_sub(*at) < self.poll_floor && *asked >= req.w_length {
+                return Ok(d[..d.len().min(req.w_length as usize)].to_vec());
+            }
+        }
+        self.note_traffic();
+        let r = result_of(self.link.round_trip_within(submit_of(req, Delivery::Disposable), self.wait_limit()));
+        if let Ok(d) = &r {
+            self.last_polls.lock().unwrap().insert(key, (self.clock.now(), req.w_length, d.clone()));
+        }
+        r
     }
 
     fn queues_writes(&self) -> bool {
@@ -642,6 +883,7 @@ impl Transport for WifiTransport {
             return;
         }
         match self.admit_local(req) {
+            LocalAdmission::Run if self.too_long(req) => return done(VcStatus::VcLength),
             LocalAdmission::Run => {}
             LocalAdmission::AnswerOk => return done(VcStatus::Ok),
             LocalAdmission::Locked => {
@@ -650,19 +892,7 @@ impl Transport for WifiTransport {
             }
         }
         self.note_traffic();
-        let share = Arc::clone(&self.share);
-        self.share.submit(&self.link, req, USB_SESSION, submit_of(req, Delivery::Reliable), move |token| {
-            Box::new(move |o| {
-                let status = match result_of(o) {
-                    Ok(_) => VcStatus::Ok,
-                    Err(s) => s,
-                };
-                if status != VcStatus::Ok {
-                    share.rollback(token);
-                }
-                done(status)
-            })
-        });
+        self.writes.push(req, done);
     }
 
     /// STORE.ALL_PARAMS_CHUNK reads at increasing offsets. A chunk answered
@@ -742,7 +972,7 @@ impl Transport for WifiTransport {
     }
 
     fn caps(&self) -> TransportCaps {
-        TransportCaps { is_remote: true, retries_timed_out_reads: true, link: crate::transport::LinkKind::Wifi }
+        TransportCaps { is_remote: true, retries_timed_out_reads: true, link: self.via.as_ref().map_or(crate::transport::LinkKind::Wifi, |v| v.link_kind()) }
     }
 }
 
@@ -1040,6 +1270,41 @@ mod tests {
         wait_for("the whole one", || !sink.got.lock().unwrap().is_empty());
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(sink.got.lock().unwrap().clone(), vec![(param_from(5, 1), 0)]);
+    }
+
+    /// A drag's values: the newest one waiting replaces the older ones, in
+    /// its own place, and every write is answered once. Actions all go out,
+    /// and a read finds what was written before it.
+    #[test]
+    fn waiting_values_are_replaced_by_newer_ones() {
+        let dev = FakeDevice::start(Model::new(SERIAL), Some(TOKEN));
+        let t = WifiTransport::connect(opts(&dev)).unwrap();
+        dev.clear_received();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queue = |cmd: &crate::registry::VendorCommand, value: u16, data: &[u8]| {
+            let tx = tx.clone();
+            t.exec_queued(&CmdRequest::set(cmd, value, data), Box::new(move |s| tx.send(s).unwrap()));
+        };
+        let gain = |v: f32| v.to_le_bytes();
+        for i in 0..20 {
+            queue(&vc::ROUTE::OUTPUT_GAIN, 0, &gain(-(i as f32)));
+        }
+        queue(&vc::ROUTE::OUTPUT_GAIN, 1, &gain(-3.0));
+        for _ in 0..3 {
+            queue(&vc::SYS::STATS_RESET, 0, &[]);
+        }
+        let _ = t.exec(&CmdRequest::get(&vc::ROUTE::OUTPUT_GAIN, 0, 4));
+        for _ in 0..24 {
+            rx.recv_timeout(Duration::from_secs(5)).expect("every write is answered");
+        }
+        assert!(rx.try_recv().is_err(), "once");
+        let sent = dev.received();
+        let gains: Vec<_> = sent.iter().filter(|r| r.command_id() == vc::ROUTE::OUTPUT_GAIN.id).collect();
+        assert_eq!(gains.len(), 4, "the first, the newest, the other output's, and the read");
+        assert_eq!(gains[1].payload, gain(-19.0));
+        assert_eq!(gains[2].w_value, 1);
+        assert!(gains[3].payload.is_empty(), "the read comes after the writes");
+        assert_eq!(sent.iter().filter(|r| r.command_id() == vc::SYS::STATS_RESET.id).count(), 3);
     }
 
     /// m11: closing never waits out a round trip the ticker has in flight.

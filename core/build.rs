@@ -12,6 +12,11 @@ fn main() {
     // Cargo's default of rerunning on any change in the package)
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
+    // rust-lang/rust#163911: C++ reads some false results as true
+    let rustc = std::process::Command::new(env::var("RUSTC").unwrap()).arg("--version").output();
+    if rustc.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("rustc 1.99.0 ")) {
+        println!("cargo:warning=rustc 1.99.0 returns wrong bools to C++; update to 1.99.1 or newer (rustup update stable)");
+    }
     generate_vendor_commands(&crate_dir);
     build_fake_ctrl_wire(&crate_dir);
 
@@ -140,8 +145,8 @@ fn addr_kind(s: &str) -> &'static str {
     }
 }
 
-/// Compiles the firmware's UDP control framing (`ctrl_wire.c`, vendored
-/// unchanged) and the test shim around it into a static library that only the
+/// Compiles the firmware's UDP and BLE control framing (`ctrl_wire.c`, and
+/// `bt_le.c`, `bt_gatt.c` for the BLE link, vendored unchanged) and the test shim around it into a static library that only the
 /// test binary links (`core/src/wifi/fake`). Nothing is linked into the
 /// shipped library. Without a C compiler the fake-device tests are left out
 /// (cfg `dspi_no_fake_wire`) rather than failing the build.
@@ -151,6 +156,9 @@ fn build_fake_ctrl_wire(crate_dir: &str) {
     let built = cc::Build::new()
         .file(dir.join("ctrl_wire.c"))
         .file(dir.join("shim.c"))
+        .file(dir.join("bt_le.c"))
+        .file(dir.join("bt_gatt.c"))
+        .file(dir.join("ble_shim.c"))
         .include(&dir)
         .flag_if_supported("-std=c11")
         .warnings(false)

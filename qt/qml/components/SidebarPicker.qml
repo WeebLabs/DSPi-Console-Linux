@@ -16,7 +16,9 @@ Item {
 
     height: 26
     // Room the value may take: all but the label and a gap
-    readonly property real valueRoom: picker.width - labelText.implicitWidth - 12
+    readonly property real valueRoom: picker.width - labelText.implicitWidth - labelExtra - 12
+    readonly property real labelWidth: labelText.implicitWidth
+    property real labelExtra: 0       // room kept free after the label (a button there)
 
     MouseArea {
         anchors.fill: parent

@@ -19,3 +19,9 @@ CsEmptyState 1.0 CsEmptyState.qml
 CsControlsView 1.0 CsControlsView.qml
 CsDisplaySection 1.0 CsDisplaySection.qml
 CsRemoteButtons 1.0 CsRemoteButtons.qml
+CsAutomationCard 1.0 CsAutomationCard.qml
+CsChannelPicker 1.0 CsChannelPicker.qml
+CsChannelRows 1.0 CsChannelRows.qml
+CsItemHeader 1.0 CsItemHeader.qml
+CsPartHeading 1.0 CsPartHeading.qml
+CsTermRow 1.0 CsTermRow.qml

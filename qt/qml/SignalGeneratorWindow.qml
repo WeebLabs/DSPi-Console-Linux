@@ -17,7 +17,8 @@ AppWindow {
     minimumWidth: 720
     minimumHeight: 460 + titlebarHeight
 
-    onVisibleChanged: siggen.watching = visible
+    readonly property bool shown: visible && visibility !== Window.Minimized
+    onShownChanged: siggen.watching = shown
 
     readonly property var d: siggen.draft
     readonly property var info: (siggen.supported, siggen.typeInfo(d.type))
@@ -51,7 +52,7 @@ AppWindow {
     readonly property var stateColors: isMacOS ? [MacColors.secondaryLabel, MacColors.green, MacColors.green, MacColors.yellow, MacColors.orange] : [Qt.rgba(1, 1, 1, 0.4), "#32d74b", "#32d74b", "#ffd60a", "#ff9f0a"]
 
     readonly property int outputCount: siggen.outputChannels > 0 ? siggen.outputChannels : bridge.numOutputChannels
-    function outputName(o) { var n = bridge.channelName(o + 2); return n !== "" ? n : "Out " + (o + 1) }
+    function outputName(o) { bridge.namesRevision; var n = bridge.channelName(o + 2); return n !== "" ? n : "Out " + (o + 1) }
     function popcount(m) { var n = 0; while (m) { n += m & 1; m >>= 1 } return n }
 
     readonly property string blocker: !bridge.connected ? "No device connected"
@@ -70,8 +71,9 @@ AppWindow {
     function startOrStop() {
         if (siggen.running) { siggen.stop(); return }
         if (blocker !== "") return
-        if (!siggen.start()) rejectedDialog.open()
+        siggen.start()
     }
+    Connections { target: siggen; function onRefused() { if (win.visible) rejectedDialog.open() } }
     Shortcut { sequence: "Space"; enabled: !win.textFocused && win.active; onActivated: win.startOrStop() }
 
     component SectionLabel: Text {
@@ -100,6 +102,7 @@ AppWindow {
         property real value: 0
         property string suffix: ""
         property int decimals: 1
+        property int maxDecimals: decimals
         property real minValue: 0
         property real maxValue: 1e9
         property real wheelStep: 1
@@ -124,6 +127,7 @@ AppWindow {
             value: fr.value
             suffix: fr.suffix
             decimals: fr.decimals
+            maxDecimals: fr.maxDecimals
             minValue: fr.minValue
             maxValue: fr.maxValue
             wheelStep: fr.wheelStep
@@ -384,6 +388,7 @@ AppWindow {
                     from: -80; to: 0; stepSize: 0.5
                     value: win.d.levelDb
                     onMoved: siggen.setDraftValue("levelDb", value)
+                    MouseArea { anchors.fill: parent; acceptedButtons: Qt.RightButton; onClicked: siggen.setDraftValue("levelDb", -20) }
                 }
                 Caption { text: "Peak level in dBFS. Output trim, master volume and mute still apply downstream." }
             }
@@ -426,7 +431,7 @@ AppWindow {
                             readonly property int sem: modelData.semantic
                             label: (win.types[win.d.type].labels[index]) || "Value"
                             suffix: sem === 1 ? "Hz" : sem === 2 ? "ms" : sem === 3 ? "cyc" : sem === 5 ? "×" : ""
-                            decimals: sem === 3 || sem === 4 ? 0 : sem === 5 ? 2 : 1
+                            decimals: 0; maxDecimals: sem === 3 || sem === 4 ? 0 : sem === 5 ? 2 : 1
                             wheelStep: sem === 5 ? 0.1 : 1
                             minValue: modelData.min
                             maxValue: modelData.max > 0 ? modelData.max : 1e9
@@ -466,7 +471,7 @@ AppWindow {
                     FieldRow {
                         visible: win.timing === 1
                         label: "Sweep length"
-                        suffix: "s"; decimals: 2; wheelStep: 0.5; minValue: 0.01; maxValue: 3600
+                        suffix: "s"; decimals: 0; maxDecimals: 2; wheelStep: 0.5; minValue: 0.01; maxValue: 3600
                         value: win.d.durationMs / 1000
                         onEdited: siggen.setDraftValue("durationMs", Math.round(v * 1000))
                     }
@@ -493,7 +498,7 @@ AppWindow {
                         visible: win.timing === 0
                         label: win.walking ? "Dwell per channel" : "Duration"
                         caption: win.walking ? "0 = 2 s default" : "0 = play until stopped"
-                        suffix: "s"; decimals: 2; wheelStep: 0.5; minValue: 0; maxValue: 86400
+                        suffix: "s"; decimals: 0; maxDecimals: 2; wheelStep: 0.5; minValue: 0; maxValue: 86400
                         value: win.d.durationMs / 1000
                         onEdited: siggen.setDraftValue("durationMs", Math.round(v * 1000))
                     }

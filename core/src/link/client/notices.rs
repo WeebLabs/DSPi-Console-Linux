@@ -31,6 +31,8 @@ pub struct Notice {
 struct State {
     lock: Option<(Notice, Instant)>,
     refusal: Option<(Notice, Instant)>,
+    /// How many unknown-status refusals there were: which one shows.
+    refusals: u64,
     last_refusal: String,
 }
 
@@ -45,7 +47,7 @@ pub struct LinkNotices {
 impl Default for LinkNotices {
     fn default() -> Self {
         LinkNotices {
-            state: Mutex::new(State { lock: None, refusal: None, last_refusal: lock_text::LOCKED.into() }),
+            state: Mutex::new(State { lock: None, refusal: None, refusals: 0, last_refusal: lock_text::LOCKED.into() }),
             on_post: RwLock::new(None),
         }
     }
@@ -89,6 +91,7 @@ impl LinkNotices {
         log::warn!("[LINK] {name} wValue {w_value} refused with unknown status {code}");
         {
             let mut s = self.state.lock().unwrap();
+            s.refusals += 1;
             s.refusal = Some((
                 Notice {
                     text: format!("Device refused a request: status {code}"),
@@ -111,6 +114,11 @@ impl LinkNotices {
         s.lock.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(LOCK_NOTICE_SECONDS)).map(|(n, _)| n.clone())
     }
 
+    /// Tells one refusal from the next with the same words.
+    pub fn refusal_seq(&self) -> u64 {
+        self.state.lock().unwrap().refusals
+    }
+
     pub fn refusal_notice(&self) -> Option<Notice> {
         let s = self.state.lock().unwrap();
         s.refusal.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(REFUSAL_NOTICE_SECONDS)).map(|(n, _)| n.clone())
@@ -128,6 +136,16 @@ mod sink_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn the_same_refusal_again_is_another_one() {
+        let n = LinkNotices::default();
+        n.post_unknown_status(0x0230, 0, 0x7E);
+        let (first, seq) = (n.refusal_notice(), n.refusal_seq());
+        n.post_unknown_status(0x0230, 0, 0x7E);
+        assert_eq!(n.refusal_notice(), first);
+        assert_ne!(n.refusal_seq(), seq);
+    }
 
     /// Clearing the callback waits for a call already running: the GUI frees
     /// what it points at right after (review m7).

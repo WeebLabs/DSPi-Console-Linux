@@ -5,7 +5,7 @@ import "../../components"
 
 // The control cards (Control Surfaces page) or the aux output cards
 // (Auxiliary Outputs page): both are binding slots. Each card edits a draft;
-// Apply sends it, and the shared save bar keeps it across a restart. Adding
+// Apply sends it, and the device stores it by itself. Adding
 // applies at once with defaults, removing a live control clears its slot.
 Column {
     id: view
@@ -21,7 +21,10 @@ Column {
     property var irDrafts: []
     property var liveIr: []
     property var expanded: ({})
+    property var removing: ({})       // slot -> its removal is on its way: not shown
+    property var removingSubs: ({})
     property var messages: ({})       // slot -> failed apply text
+    property var applying: ({})       // slot -> an apply is on its way
     property var hints: ({})          // slot -> what to do before Apply
     property var subMessages: ({})    // remote button -> { text, error }
     property var expandedSubs: ({})
@@ -36,6 +39,9 @@ Column {
         liveIr = cs.copy(cs.irCommands)
         nameEdits = ({})
         messages = ({})
+        applying = ({})
+        removing = ({})
+        removingSubs = ({})
         hints = ({})
         subMessages = ({})
         displayStatus = 0
@@ -67,7 +73,11 @@ Column {
         function onReloaded() { view.cancelLearn(); view.seed() }
         function onLearnFinished(state, protocol, code) { view.finishLearn(state, protocol, code) }
     }
-    Component.onCompleted: { seed(); syncCsWatch() }
+    Component.onCompleted: {
+        seed()
+        syncCsWatch()
+        if (!auxPage) controlSurfaces.reread()
+    }
     Component.onDestruction: {
         cancelLearn(); controlSurfaces.watchDisplay = false
         for (var i = 0; i < csWatched.length; i++) bridge.watchCsPins(csWatched[i], false)
@@ -90,8 +100,13 @@ Column {
         csWatched = now.slice()
     }
 
-    function setDraft(slot, b) { var d = drafts.slice(); d[slot] = b; drafts = d }
-    function setIrDraft(sub, c) { var d = irDrafts.slice(); d[sub] = c; irDrafts = d }
+    function setDraft(slot, b) { var d = drafts.slice(); d[slot] = b; drafts = d; clearReason(slot) }
+    function setIrDraft(sub, c) {
+        var d = irDrafts.slice(); d[sub] = c; irDrafts = d
+        for (var s = 0; s < drafts.length; s++) if (drafts[s].type === cs.typeIr) clearReason(s)
+    }
+    // An edit answers the reason the last Apply was refused
+    function clearReason(slot) { if (messages[slot] !== undefined) setMap("messages", slot, undefined) }
     function setMap(name, key, v) {
         var o = Object.assign({}, view[name])
         if (v === undefined) delete o[key]; else o[key] = v
@@ -101,7 +116,7 @@ Column {
     // ── Slots ──
     function isAuxSlot(s) { return cs.isAuxType(drafts[s].type) || cs.isAuxType(live[s].type) }
     function slotShown(s) {
-        return s < drafts.length && (cs.isConfigured(drafts[s]) || cs.isConfigured(live[s])) && isAuxSlot(s) === auxPage
+        return s < drafts.length && !removing[s] && (cs.isConfigured(drafts[s]) || cs.isConfigured(live[s])) && isAuxSlot(s) === auxPage
     }
     readonly property var visibleSlots: {
         var list = []
@@ -124,6 +139,27 @@ Column {
             if (!cs.sameIr(d, l) && (cs.irConfigured(d) || cs.irConfigured(l))) return true
         }
         return false
+    }
+    // Why this card's Apply would be refused over its channels, or "". A
+    // receiver answers for the remote buttons its Apply would push
+    function slotProblem(s) {
+        var b = drafts[s]
+        if (b.type === cs.typeIr) {
+            for (var k = 0; k < Math.min(cs.irCount, irDrafts.length); k++) {
+                var c = irDrafts[k]
+                if (!cs.irConfigured(c) || cs.sameIr(c, liveIr[k])) continue
+                var p = cs.channelProblem(c)
+                if (p !== "") return "Remote button " + (k + 1) + ": " + p.charAt(0).toLowerCase() + p.substring(1)
+            }
+            return ""
+        }
+        // A rename alone does not write the binding
+        if (!hasFunction(b) || cs.sameBinding(b, live[s])) return ""
+        return cs.channelProblem(b)
+    }
+    // A control with a function of its own (not a receiver, display or output)
+    function hasFunction(b) {
+        return cs.isConfigured(b) && b.type !== cs.typeIr && b.type !== cs.typeDisplay && !cs.isAuxType(b.type)
     }
     function slotSelfDirty(s) { return !cs.sameBinding(drafts[s], live[s]) || stagedName(s) !== null }
     function slotDirty(s) { return slotSelfDirty(s) || (drafts[s].type === cs.typeIr && anyIrDirty) }
@@ -182,17 +218,23 @@ Column {
         if (bindingChanged) ops.push({ op: "binding", index: slot, binding: b })
         if (name !== null) ops.push({ op: "name", index: slot, name: name })
         for (var i = 0; i < subs.length; i++) ops.push({ op: "ir", index: subs[i].sub, command: subs[i].cmd })
-        if (ops.length === 0) { slotApplied(slot, subs, 0); return }
-        controlSurfaces.applySequence(ops, function (r) { view.slotApplied(slot, subs, view.result(r)) })
+        if (ops.length === 0) { slotApplied(slot, b, name, subs, 0); return }
+        setMap("applying", slot, true)
+        controlSurfaces.applySequence(ops, function (r) {
+            view.setMap("applying", slot, undefined)
+            view.slotApplied(slot, b, name, subs, view.result(r))
+        })
     }
-    function slotApplied(slot, subs, status) {
+    function slotApplied(slot, sent, name, subs, status) {
         if (status === 0) {
-            // Now live: the drafts follow the device again
-            setDraft(slot, cs.copy(cs.bindings[slot]))
-            setMap("nameEdits", slot, undefined)
+            // Now live: the drafts follow the device again, except one edited
+            // since it was sent
+            if (cs.sameBinding(drafts[slot], sent)) setDraft(slot, cs.copy(cs.bindings[slot]))
+            if (name === null || nameEdits[slot] === name) setMap("nameEdits", slot, undefined)
             for (var j = 0; j < subs.length; j++) {
-                setIrDraft(subs[j].sub, cs.copy(cs.irCommands[subs[j].sub]))
-                setMap("subMessages", subs[j].sub, undefined)
+                var k = subs[j].sub
+                if (cs.sameIr(irDrafts[k], subs[j].cmd)) setIrDraft(k, cs.copy(cs.irCommands[k]))
+                setMap("subMessages", k, undefined)
             }
             setMap("messages", slot, undefined)
             setMap("hints", slot, undefined)
@@ -236,8 +278,13 @@ Column {
         }
         var ops = [{ op: "binding", index: slot, binding: cs.emptyBinding() }]
         if (hadName) ops.push({ op: "name", index: slot, name: "" })
-        setDraft(slot, cs.emptyBinding())
-        controlSurfaces.applySequence(ops, function () { view.setDraft(slot, cs.copy(cs.bindings[slot])) })
+        setMap("removing", slot, true)
+        controlSurfaces.applySequence(ops, function (r) {
+            view.setDraft(slot, cs.copy(cs.bindings[slot]))
+            view.setMap("removing", slot, undefined)
+            var status = view.result(r)
+            if (status !== 0) view.setMap("messages", slot, cs.statusMessage(status))
+        })
     }
     function changeType(slot, type) {
         if (type !== drafts[slot].type) setDraft(slot, cs.makeBinding(type, slot))
@@ -245,6 +292,9 @@ Column {
 
     // ── Remote buttons ──
     function subOccupied(k) {
+        return !removingSubs[k] && subHeld(k)
+    }
+    function subHeld(k) {
         return (k < irDrafts.length && !cs.sameIr(irDrafts[k], cs.emptyIr())) || (k < liveIr.length && cs.irConfigured(liveIr[k]))
     }
     readonly property var visibleSubs: {
@@ -253,7 +303,7 @@ Column {
         return list
     }
     readonly property int firstFreeSub: {
-        for (var k = 0; k < Math.min(cs.irCount, irDrafts.length); k++) if (!subOccupied(k)) return k
+        for (var k = 0; k < Math.min(cs.irCount, irDrafts.length); k++) if (!subHeld(k)) return k
         return -1
     }
     function addIrCommand() {
@@ -267,8 +317,13 @@ Column {
         setMap("subMessages", k, undefined)
         setMap("expandedSubs", k, undefined)
         if (!cs.irConfigured(liveIr[k])) { setIrDraft(k, cs.emptyIr()); return }
-        setIrDraft(k, cs.emptyIr())
-        controlSurfaces.apply({ op: "ir", index: k, command: cs.emptyIr() }, function () { view.setIrDraft(k, cs.copy(cs.irCommands[k])) })
+        setMap("removingSubs", k, true)
+        controlSurfaces.apply({ op: "ir", index: k, command: cs.emptyIr() }, function (r) {
+            view.setIrDraft(k, cs.copy(cs.irCommands[k]))
+            view.setMap("removingSubs", k, undefined)
+            var status = view.result(r)
+            if (status !== 0) view.setMap("subMessages", k, { text: cs.statusMessage(status), error: true })
+        })
     }
     function startLearn(k) {
         setMap("subMessages", k, undefined)
@@ -321,8 +376,8 @@ Column {
     function driversOf(slot) {
         var list = []
         for (var s = 0; s < cs.slotCount; s++) {
-            var b = drafts[s]
-            if (cs.isConfigured(b) && b.target === slot && !(b.flags & cs.flagGroup)
+            var b = cs.bindings[s]
+            if (cs.isConfigured(b) && (b.targets >> slot) & 1
                 && (b.noun === cs.nounAux || b.noun === cs.nounAuxLevel)) list.push(s)
         }
         return list
@@ -331,18 +386,18 @@ Column {
         var remotes = 0, macros = []
         for (var k = 0; k < cs.irCount; k++) {
             var c = cs.irCommands[k]
-            if (cs.irConfigured(c) && c.target === slot && !(c.flags & cs.flagGroup)
+            if (cs.irConfigured(c) && (c.targets >> slot) & 1
                 && (c.noun === cs.nounAux || c.noun === cs.nounAuxLevel)) remotes++
         }
         for (var m = 0; m < cs.macroCount; m++) {
             var steps = cs.macros[m].steps
             for (var i = 0; i < steps.length; i++)
-                if (steps[i].target === slot && !(steps[i].flags & cs.flagGroup)
+                if ((steps[i].targets >> slot) & 1
                     && (steps[i].noun === cs.nounAux || steps[i].noun === cs.nounAuxLevel)) { macros.push(cs.macroName(m)); break }
         }
         var parts = []
         if (remotes > 0) parts.push(remotes + " remote key" + (remotes === 1 ? "" : "s"))
-        if (macros.length > 0) parts.push("the macro" + (macros.length === 1 ? " " : "s ") + macros.join(", "))
+        if (macros.length > 0) parts.push("the automation" + (macros.length === 1 ? " " : "s ") + macros.join(", "))
         return parts.length > 0 ? "Also driven by " + parts.join(" and ") + "." : ""
     }
 
@@ -442,7 +497,7 @@ Column {
             removeTip: "Remove this control"
             enabled: true
             onToggle: view.setMap("expanded", slot, !expanded ? true : undefined)
-            onNameEdited: view.setMap("nameEdits", slot, text)
+            onNameEdited: { view.setMap("nameEdits", slot, text); view.clearReason(slot) }
             onRemoveClicked: view.removeControl(slot)
 
             badge: Item {
@@ -467,9 +522,17 @@ Column {
 
             CsNote {
                 warning: true
-                text: cs.isConfigured(card.liveB) && !card.active
-                      ? "Not running: " + (cs.slotHealth(card.slot) ? cs.statusMessage(cs.slotHealth(card.slot)).toLowerCase() + "." : "it isn't running.")
+                text: cs.isConfigured(card.liveB) && !card.active && !(view.hasFunction(card.liveB) && cs.storedWithoutChannels(card.liveB))
+                      ? cs.slotHealth(card.slot) === 0x17
+                        ? "Not running: a selected channel is not available on this device. Choose other channels, then apply."
+                        : "Not running: " + (cs.slotHealth(card.slot) ? cs.statusMessage(cs.slotHealth(card.slot)).toLowerCase() + "." : "it isn't running.")
                         + " Reassign the conflicting pin, then apply." : ""
+            }
+
+            notice: CsNote {
+                warning: true
+                text: !card.expanded && view.hasFunction(card.b) && card.b.targets === 0 && cs.storedWithoutChannels(card.liveB)
+                      ? cs.noChannelsStored : ""
             }
 
             // A control: its function, target, action, pins, values and options
@@ -481,6 +544,7 @@ Column {
                     cs: view.cs
                     mode: "binding"
                     rec: card.b
+                    live: card.liveB
                     slot: card.slot
                     onEdited: view.setDraft(card.slot, rec)
                 }
@@ -635,18 +699,18 @@ Column {
                     }
                     CsNote {
                         text: card.b.onDelay !== 0 || card.b.offDelay !== 0
-                              ? "Applying, reverting, or rebooting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle." : ""
+                              ? "Applying, undoing, or restarting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle." : ""
                     }
                     CsPickerRow {
                         title: "At Power-On"
                         detail: "What this output does when the device starts up."
-                        options: [{ value: 0, text: "Fixed" }, { value: 1, text: "As Last Saved" }]
+                        options: [{ value: 0, text: "Fixed" }, { value: 1, text: "As You Left It" }]
                         value: (card.b.extras & cs.auxBootSaved) ? 1 : 0
                         onChosen: aux.setExtra(cs.auxBootSaved, value === 1)
                     }
                     CsNote {
                         text: (card.b.extras & cs.auxBootSaved)
-                              ? "Saving takes a copy of the switch and level as they are at that moment, and the output comes back that way after a restart. Changing them afterwards does not move the stored values until the next save." : ""
+                              ? "The output comes back with the switch and level a person last gave it. Changes made by an automation are not remembered." : ""
                     }
                     CsSwitchRow {
                         visible: !(card.b.extras & cs.auxBootSaved)
@@ -688,7 +752,7 @@ Column {
                     // What drives it: a new output does nothing until something points at it
                     CsRow {
                         title: "Driven By"
-                        detail: "Controls on the Control Surfaces page, remote keys and macros pointed at this output."
+                        detail: "Controls on the Control Surfaces page, remote keys and automations pointed at this output."
                     }
                     Column {
                         width: parent.width
@@ -704,7 +768,7 @@ Column {
                             Item {
                                 width: parent.width
                                 height: 22
-                                readonly property var d: view.drafts[modelData]
+                                readonly property var d: cs.bindings[modelData]
                                 Row {
                                     x: 14
                                     spacing: 6
@@ -734,6 +798,8 @@ Column {
             footer: CsApplyRow {
                 visible: card.expanded || card.dirty || view.messages[card.slot] !== undefined
                 dirty: card.dirty
+                busy: view.applying[card.slot] === true
+                problem: view.slotProblem(card.slot)
                 message: view.messages[card.slot] || ""
                 hint: view.hints[card.slot] || ""
                 onApply: view.applySlot(card.slot)

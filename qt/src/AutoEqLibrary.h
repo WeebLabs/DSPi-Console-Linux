@@ -121,6 +121,7 @@ private:
     QString m_error;
     QSet<QString> m_favorites;
     QVariantList m_favoriteList;
+    void readFavorites();
 
     // Rebuild from GitHub
     QNetworkAccessManager m_net;

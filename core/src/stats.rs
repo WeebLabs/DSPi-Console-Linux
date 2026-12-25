@@ -266,6 +266,11 @@ impl StatsSnapshot {
 /// the core's lock (a board reached over the network can take a while to
 /// answer, and the UI's getters must not wait for it).
 impl crate::transport::Device {
+    /// Start the buffer watermarks again from now.
+    pub fn reset_buffer_stats(&self) -> Result<()> {
+        self.send_ok(&vc::SYS::STATS_RESET, 0, &[0x01])
+    }
+
     /// Every counter of the Statistics window: one read of each struct.
     pub fn fetch_stats(&self) -> Result<StatsSnapshot> {
         let dev = self;
@@ -371,11 +376,6 @@ impl DspiCore {
 
     pub fn fetch_ring_health(&self) -> Result<Option<RingHealth>> {
         self.dev()?.fetch_ring_health()
-    }
-
-    /// Start the buffer watermarks again from now.
-    pub fn reset_buffer_stats(&self) -> Result<()> {
-        self.send(&vc::SYS::STATS_RESET, 0, &[0x01])
     }
 
     pub fn fetch_spdif_rx_status(&self) -> Result<SpdifRxStatus> {

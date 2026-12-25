@@ -1,17 +1,17 @@
 module components
 ValueField 1.0 ValueField.qml
 NameField 1.0 NameField.qml
-CustomSlider 1.0 CustomSlider.qml
 MeterBar 1.0 MeterBar.qml
 GraphLegend 1.0 GraphLegend.qml
 ChannelRow 1.0 ChannelRow.qml
 FilterRow 1.0 FilterRow.qml
 CpuSection 1.0 CpuSection.qml
-MatrixPoint 1.0 MatrixPoint.qml
 DashboardCard 1.0 DashboardCard.qml
-BorderlessComboBox 1.0 BorderlessComboBox.qml
 InputHeaderCard 1.0 InputHeaderCard.qml
 LimiterButton 1.0 LimiterButton.qml
+CardPopup 1.0 CardPopup.qml
+ChannelLinkButton 1.0 ChannelLinkButton.qml
+ChannelLinkPanel 1.0 ChannelLinkPanel.qml
 CrossoverRow 1.0 CrossoverRow.qml
 BypassDot 1.0 BypassDot.qml
 LinkwitzEditor 1.0 LinkwitzEditor.qml
@@ -60,3 +60,11 @@ singleton MacColors 1.0 MacColors.qml
 TextEntry 1.0 TextEntry.qml
 PairingDialog 1.0 PairingDialog.qml
 RtaFollowingRow 1.0 RtaFollowingRow.qml
+IconButton 1.0 IconButton.qml
+SaveStatus 1.0 SaveStatus.qml
+SmallButton 1.0 SmallButton.qml
+StatusNote 1.0 StatusNote.qml
+TemporaryChangesRow 1.0 TemporaryChangesRow.qml
+DeviceSaveReminder 1.0 DeviceSaveReminder.qml
+PresetOptionsPopup 1.0 PresetOptionsPopup.qml
+PresetActions 1.0 PresetActions.qml

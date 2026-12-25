@@ -174,7 +174,8 @@ SettingsPage {
                 anchors.rightMargin: 14
                 y: 12 + (headerRow.height - height) / 2
                 checked: page.st.enabled === true
-                onToggled: dspiLink.setSharing(checked)
+                // Follows what the core holds: sharing may fail to start
+                onToggled: { var on = checked; checked = Qt.binding(function () { return page.st.enabled === true }); dspiLink.setSharing(on) }
             }
             Row {
                 id: errorLine
@@ -206,7 +207,7 @@ SettingsPage {
         SettingsRow {
             title: "Name"
             TextEntry {
-                width: 150
+                width: 260
                 text: page.st.hub_name || ""
                 placeholder: "Hub name"
                 alignment: Text.AlignRight

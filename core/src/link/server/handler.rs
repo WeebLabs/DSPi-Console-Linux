@@ -33,7 +33,7 @@ use crate::link::hub::relay::RelayItem;
 use crate::link::hub::{HubSession, LinkHub, SessionCallbacks, MAX_LOCK_TIMEOUT};
 use crate::link::messages::{
     capability, AuthListBody, AuthMode, AuthOkBody, AuthPair, AuthToken, DeviceEvent, DeviceListBody,
-    DeviceRemoved, ErrReply, HelloHub, HubInfo, HubKind, HubStatsBody, Limits, LinkKind, Message, OkReply,
+    DeviceRemoved, ErrReply, HelloHub, HubInfo, HubKind, HubStatsBody, Limits, Message, OkReply,
     PolicyDescriptor, PollError, PollSubscribeBody, ProtoVersion, SnapshotBody,
 };
 use crate::link::policy::Role;
@@ -355,8 +355,8 @@ impl Inner {
             Message::AuthSetRole(m) => self.handle_auth_set_role(m.id, m.cid, m.role),
             Message::HubStats(m) => self.handle_hub_stats(m.id),
             Message::HubRename(m) => self.handle_hub_rename(m.id, &m.name),
-            Message::FwInstall(m) if self.is_wifi_device(m.handle) => {
-                // The firmware refuses bootloader entry over Wi-Fi (7.8).
+            Message::FwInstall(m) if self.is_wireless_device(m.handle) => {
+                // The firmware refuses bootloader entry from a wireless link (7.8).
                 self.send(err(Some(m.id), error_code::UNSUPPORTED, None));
             }
             other => {
@@ -688,10 +688,10 @@ impl Inner {
         );
     }
 
-    fn is_wifi_device(&self, handle: i64) -> bool {
+    fn is_wireless_device(&self, handle: i64) -> bool {
         device_handle(handle)
             .and_then(|h| self.hub.registry.device(h))
-            .is_some_and(|d| d.info.link == LinkKind::Wifi)
+            .is_some_and(|d| d.info.link.is_wireless())
     }
 
     // ── Polls (spec 7.6) ──

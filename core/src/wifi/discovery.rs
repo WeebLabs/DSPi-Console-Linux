@@ -1,15 +1,17 @@
 //! Finding Wi-Fi devices (macOS `WiFiDiscovery.swift`, Windows
 //! `WifiDiscovery.cs`).
 //!
-//! - **DISCOVER rounds** every 5 s, listening 1 s: to 255.255.255.255, to
+//! - **DISCOVER rounds** every 5 s, listening 1 s (every second, listening
+//!   0.8 s, while the Console has no device): to 255.255.255.255, to
 //!   every interface's directed broadcast (from `getifaddrs`, skipping
 //!   interfaces that are down, loopback, point-to-point (VPN tunnels), with
 //!   no mask, or /31 and /32), then unicast to every known host (a firewall
 //!   that drops broadcast replies still lets these through). The first reply
-//!   per host wins.
+//!   per host wins, and is listed as it arrives.
 //! - **mDNS** `_dspi._udp.local.` through `mdns-sd`, when the firmware
-//!   advertises; optional and injectable, so tests never open multicast.
-//! - **Sightings** expire after 3 missed rounds or 30 s, and merge by serial,
+//!   advertises; optional and injectable, so tests never open multicast. A
+//!   new advert is often a board that just booted: it is asked at once.
+//! - **Sightings** expire after 3 missed rounds and at least 10 s, or 30 s, and merge by serial,
 //!   else MAC, else host; the freshest wins field by field.
 //!
 //! Addresses are IPv4 literals from the replies themselves: nothing here
@@ -94,11 +96,12 @@ pub struct Destinations {
 
 /// One DISCOVER round: send, listen `listen`, first reply per host wins.
 pub fn discover_round(dest: &Destinations, listen: Duration) -> Vec<Advert> {
-    discover_round_until(dest, listen, &AtomicBool::new(false))
+    discover_round_until(dest, listen, &AtomicBool::new(false), &mut |_| {})
 }
 
-/// [`discover_round`] that ends early (within ~100 ms) once `stop` is set.
-pub fn discover_round_until(dest: &Destinations, listen: Duration, stop: &AtomicBool) -> Vec<Advert> {
+/// [`discover_round`] that ends early (within ~100 ms) once `stop` is set,
+/// telling `on_reply` of each device as it answers.
+pub fn discover_round_until(dest: &Destinations, listen: Duration, stop: &AtomicBool, on_reply: &mut dyn FnMut(&Advert)) -> Vec<Advert> {
     let only_loopback = !dest.broadcast && dest.hosts.iter().all(|h| h.ip().is_loopback());
     let bind = if only_loopback { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(bind, 0)) else { return Vec::new() };
@@ -136,6 +139,7 @@ pub fn discover_round_until(dest: &Destinations, listen: Duration, stop: &Atomic
                     continue;
                 }
                 if let Some(a) = wire::parse_discover_reply(&buf[..n], &host) {
+                    on_reply(&a);
                     out.push(a);
                 } else {
                     hosts.remove(&host);
@@ -213,6 +217,11 @@ pub struct Sightings {
 
 pub(crate) const EXPIRE_ROUNDS: u64 = 3;
 pub(crate) const EXPIRE_AFTER: Duration = Duration::from_secs(30);
+/// Missed rounds count only from this age, so quick rounds do not drop a
+/// device sooner than slow ones.
+pub(crate) const MISSED_AFTER: Duration = Duration::from_secs(10);
+/// The pace while the Console has no device.
+pub(crate) const FAST_ROUND_EVERY: Duration = Duration::from_secs(1);
 
 impl Sightings {
     /// A DISCOVER round finished.
@@ -231,6 +240,13 @@ impl Sightings {
         self.by_source.insert(k, Sighting { advert: a, at: now, round: self.round });
     }
 
+    /// True when the advert is new or says something else than before.
+    pub fn add_dns_sd(&mut self, now: Duration, a: Advert) -> bool {
+        let news = self.by_source.get(&(key_of(&a), true)).is_none_or(|s| s.advert != a);
+        self.add(now, a);
+        news
+    }
+
     pub fn remove_dns_sd(&mut self, instance: &str) {
         self.by_source.retain(|(_, dns), s| !(*dns && s.advert.instance.as_deref() == Some(instance)));
     }
@@ -238,9 +254,10 @@ impl Sightings {
     pub fn expire(&mut self, now: Duration) {
         let round = self.round;
         self.by_source.retain(|(_, dns), s| {
-            let old = now.saturating_sub(s.at) > EXPIRE_AFTER;
+            let age = now.saturating_sub(s.at);
+            let old = age > EXPIRE_AFTER;
             // DISCOVER sightings also go after three rounds without a reply.
-            let missed = !*dns && round.saturating_sub(s.round) >= EXPIRE_ROUNDS;
+            let missed = !*dns && round.saturating_sub(s.round) >= EXPIRE_ROUNDS && age >= MISSED_AFTER;
             !(old || missed)
         });
     }
@@ -381,6 +398,10 @@ pub struct Discovery {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     mdns: Mutex<Option<Box<dyn DnsSdSource>>>,
     origin: Instant,
+    fast: AtomicBool,
+    /// A round is wanted now.
+    refresh: Arc<AtomicBool>,
+    answered: Mutex<Option<Arc<dyn Fn(&Advert) + Send + Sync>>>,
 }
 
 impl Discovery {
@@ -392,7 +413,28 @@ impl Discovery {
             thread: Mutex::new(None),
             mdns: Mutex::new(None),
             origin: Instant::now(),
+            fast: AtomicBool::new(false),
+            refresh: Arc::default(),
+            answered: Mutex::new(None),
         })
+    }
+
+    /// Told of every reply to DISCOVER as it arrives, on the discovery thread.
+    pub fn on_answer(&self, f: Arc<dyn Fn(&Advert) + Send + Sync>) {
+        *self.answered.lock().unwrap() = Some(f);
+    }
+
+    /// A round every second while the Console has no device, the normal pace
+    /// otherwise.
+    pub fn set_fast(&self, on: bool) {
+        if self.fast.swap(on, Ordering::SeqCst) != on && on {
+            self.refresh.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fast(&self) -> bool {
+        self.fast.load(Ordering::SeqCst)
     }
 
     pub fn devices(&self) -> Vec<Found> {
@@ -401,6 +443,14 @@ impl Discovery {
 
     pub fn set_known_hosts(&self, hosts: Vec<SocketAddrV4>) {
         *self.known.lock().unwrap() = hosts;
+    }
+
+    fn every(&self, t: &DiscoveryTuning) -> Duration {
+        if self.fast.load(Ordering::SeqCst) {
+            t.round_every.min(FAST_ROUND_EVERY)
+        } else {
+            t.round_every
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -415,9 +465,12 @@ impl Discovery {
         if let Some(mut m) = mdns {
             let (s1, s2, o1) = (Arc::clone(&self.sightings), Arc::clone(&self.sightings), self.origin);
             let (c1, c2) = (Arc::clone(&changed), Arc::clone(&changed));
+            let refresh = Arc::clone(&self.refresh);
             let r = m.start(
                 Box::new(move |a| {
-                    s1.lock().unwrap().add(o1.elapsed(), a);
+                    if s1.lock().unwrap().add_dns_sd(o1.elapsed(), a) {
+                        refresh.store(true, Ordering::SeqCst);
+                    }
                     c1();
                 }),
                 Box::new(move |inst| {
@@ -435,19 +488,33 @@ impl Discovery {
             .name("wifi discovery".into())
             .spawn(move || {
                 while !me.stop.load(Ordering::SeqCst) {
+                    me.refresh.store(false, Ordering::SeqCst);
+                    let started = Instant::now();
                     let dest = Destinations { broadcast: tuning.broadcast, hosts: me.known.lock().unwrap().clone(), port: wire::DEFAULT_PORT };
-                    let found =
-                        if dest.broadcast || !dest.hosts.is_empty() { discover_round_until(&dest, tuning.listen, &me.stop) } else { Vec::new() };
-                    if me.stop.load(Ordering::SeqCst) {
-                        return;
+                    if dest.broadcast || !dest.hosts.is_empty() {
+                        let answered = me.answered.lock().unwrap().clone();
+                        let mut arrived = |a: &Advert| {
+                            let before = me.devices();
+                            me.sightings.lock().unwrap().add(me.origin.elapsed(), a.clone());
+                            if me.devices() != before {
+                                changed();
+                            }
+                            if let Some(f) = &answered {
+                                f(a);
+                            }
+                        };
+                        let listen = tuning.listen.min(me.every(&tuning) * 4 / 5);
+                        let found = discover_round_until(&dest, listen, &me.stop, &mut arrived);
+                        if me.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let before = me.devices();
+                        me.sightings.lock().unwrap().round(me.origin.elapsed(), found);
+                        if me.devices() != before {
+                            changed();
+                        }
                     }
-                    let before = me.devices();
-                    me.sightings.lock().unwrap().round(me.origin.elapsed(), found);
-                    if me.devices() != before {
-                        changed();
-                    }
-                    let end = Instant::now() + tuning.round_every.saturating_sub(tuning.listen);
-                    while Instant::now() < end && !me.stop.load(Ordering::SeqCst) {
+                    while started.elapsed() < me.every(&tuning) && !me.stop.load(Ordering::SeqCst) && !me.refresh.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 }
@@ -464,6 +531,11 @@ impl Discovery {
         if let Some(t) = self.thread.lock().unwrap().take() {
             let _ = t.join();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_all(&self) {
+        self.sightings.lock().unwrap().by_source.clear();
     }
 
     /// Test hook: a sighting as if heard now.
@@ -626,6 +698,66 @@ mod tests {
         let f = d.devices();
         assert_eq!(f[0].id, "sn:CCCC000000000003");
         assert!(f[0].via_dns_sd);
+    }
+
+    /// Quick rounds do not drop a device before it is 10 s old.
+    #[test]
+    fn missed_rounds_count_from_ten_seconds() {
+        let mut s = Sightings::default();
+        s.round(Duration::ZERO, vec![advert(Some("AAAA000000000001"), None, "10.0.0.2", AdvertSource::Discover, None)]);
+        for t in 1..10 {
+            s.round(Duration::from_secs(t), vec![]);
+        }
+        assert_eq!(s.devices().len(), 1);
+        s.round(Duration::from_secs(10), vec![]);
+        assert!(s.devices().is_empty());
+    }
+
+    /// A reply is listed and told before the listen ends; the quick pace
+    /// comes and goes with `set_fast`; a new advert starts a round at once.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn replies_are_told_as_they_arrive_and_the_pace_changes() {
+        use crate::wifi::fake::{FakeDevice, Model};
+        let a = FakeDevice::start(Model::new("AAAA000000000001"), Some([1; 8]));
+        let d = Discovery::new();
+        d.set_known_hosts(vec![a.addr()]);
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let n = Arc::clone(&answers);
+        d.on_answer(Arc::new(move |a| n.lock().unwrap().push((Instant::now(), a.serial.clone()))));
+        let count = || answers.lock().unwrap().len();
+        let until = |n: usize, by: Duration| {
+            let end = Instant::now() + by;
+            while count() < n && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            count() >= n
+        };
+        let started = Instant::now();
+        d.start(DiscoveryTuning { round_every: Duration::from_secs(60), listen: Duration::from_millis(700), broadcast: false }, None, Arc::new(|| {}));
+        assert!(until(1, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(600), "told before the listen ended");
+        assert_eq!(d.devices().len(), 1, "and listed");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count(), 1, "one round so far");
+        d.set_fast(true);
+        assert!(until(3, Duration::from_secs(4)), "a round each second");
+        d.set_fast(false);
+        std::thread::sleep(Duration::from_millis(1200));
+        let settled = count();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count(), settled, "the normal pace again");
+        d.stop();
+    }
+
+    #[test]
+    fn a_new_or_changed_advert_is_news_once() {
+        let mut s = Sightings::default();
+        let mut a = advert(Some("AAAA000000000001"), None, "10.0.0.2", AdvertSource::DnsSd, None);
+        assert!(s.add_dns_sd(Duration::from_secs(1), a.clone()));
+        assert!(!s.add_dns_sd(Duration::from_secs(2), a.clone()));
+        a.host = "10.0.0.9".into();
+        assert!(s.add_dns_sd(Duration::from_secs(3), a));
     }
 
     /// m11: stopping never waits out a DISCOVER round's listen.

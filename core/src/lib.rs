@@ -1,7 +1,7 @@
 //! DSPi Console — Shared Rust Core Library
 //!
-//! USB communication, state model and DSP math for DSPi firmware 1.1.6
-//! (wire format V32). Exposes a C ABI for the Qt front end.
+//! USB communication, state model and DSP math for DSPi firmware 1.1.7
+//! (wire format V42). Exposes a C ABI for the Qt front end.
 //!
 //! Channel arguments are firmware wire channel indices
 //! (`[ inputs ][ outputs ]`, see `types.rs`); output arguments are output
@@ -14,6 +14,8 @@ pub mod attribution;
 /// cbindgen:ignore
 pub mod backup;
 pub mod backup_ffi;
+/// cbindgen:ignore
+pub mod ble;
 pub mod bandwriter;
 pub mod pinio;
 pub mod pinmap;
@@ -21,7 +23,10 @@ pub mod upmix;
 #[cfg(test)]
 mod hwtest;
 pub mod commands;
+mod connect;
 pub mod device;
+mod device_ffi;
+mod settings_ffi;
 pub mod dsp_math;
 pub mod notify;
 pub mod preset;
@@ -35,15 +40,24 @@ pub mod presetfile;
 pub mod filterfile;
 pub mod cs;
 pub mod link;
+pub mod links;
+pub mod history;
+pub mod jobs;
+pub mod outputblock;
 pub mod presetdiff;
+pub mod saving;
 pub mod state;
+pub mod tone_response;
+mod tone_tables;
 pub mod transport;
 pub mod types;
 pub mod usb;
 pub mod wifi;
+pub mod wireless_stats;
 
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex};
 
 use crate::device::DeviceManager;
 use crate::dsp_math::MAGNITUDE_POINTS;
@@ -65,7 +79,7 @@ pub struct DspiCore {
     pub(crate) pin_map: pinmap::PinMapStore,
     /// Moves on whenever `state` is reset for another device or route, so
     /// the GUI can tell a new connection (read everything) from the same one
-    /// continuing on another link (a Wi-Fi failover keeps the state).
+    /// continuing on another link (a move between Wi-Fi and Bluetooth keeps the state).
     pub(crate) state_epoch: u64,
     /// The device lock held for an IR learn, from arm to its result
     /// (macOS dbbab79): another console cannot rewrite the IR setup mid-learn
@@ -75,7 +89,25 @@ pub struct DspiCore {
     /// `suppressDeviceResync`). Set by `load_preset`, taken by the first
     /// such notification, ignored once stale.
     pub(crate) own_load_refreshed: Option<std::time::Instant>,
+    /// What the device is doing with its settings.
+    pub(crate) saving: saving::SavingState,
+    /// A preset load replaced the sound: the next full read is the baseline
+    /// whatever SAVE_STATE said before it.
+    pub(crate) baseline_stale: bool,
+    /// What automations changed since the sound was last saved.
+    pub(crate) automatic_groups: Vec<&'static str>,
+    pub(crate) link_hold: links::LinkHold,
+    /// Undo for the Settings window.
+    pub(crate) history: history::SettingsHistory,
+    /// How far this job's operation is (`jobs.rs`), as f32 bits.
+    pub(crate) progress: Option<Arc<AtomicU32>>,
+    /// The GUI reads the state again with a job when a notification asks for
+    /// it (`NOTIFY_RELOAD`), and whether that reading may be the new baseline.
+    pub(crate) reload_by_job: bool,
+    pub(crate) reload_rebaselines: bool,
     hotplug_callback: Option<(DeviceEventCallback, *mut c_void)>,
+    /// Boards being opened on threads of the core's own (`connect.rs`).
+    pub(crate) openers: Vec<std::thread::JoinHandle<()>>,
 }
 
 // SAFETY: The FFI layer serializes all access through a Mutex.
@@ -83,6 +115,22 @@ pub struct DspiCore {
 unsafe impl Send for DspiCore {}
 
 impl DspiCore {
+    /// Nothing read from one board may pass for another's: a new device or
+    /// route starts from nothing. (Undo steps go by the board's serial, which
+    /// the GUI follows: `dspi_history_forget`.)
+    pub(crate) fn forget_device(&mut self) {
+        self.state = DspState::default();
+        self.cs = cs::CsState::default();
+        self.baseline = None;
+        self.baseline_stale = false;
+        self.own_load_refreshed = None;
+        self.saving = Default::default();
+        self.automatic_groups.clear();
+        self.link_hold = Default::default();
+        self.pin_map.reset();
+        self.state_epoch += 1;
+    }
+
     pub fn new() -> Self {
         Self {
             device_manager: DeviceManager::new(),
@@ -93,7 +141,16 @@ impl DspiCore {
             state_epoch: 0,
             ir_learn_lock: None,
             own_load_refreshed: None,
+            saving: Default::default(),
+            baseline_stale: false,
+            automatic_groups: Vec::new(),
+            link_hold: Default::default(),
+            history: Default::default(),
+            progress: None,
+            reload_by_job: false,
+            reload_rebaselines: false,
             hotplug_callback: None,
+            openers: Vec::new(),
         }
     }
 
@@ -150,6 +207,17 @@ fn device_of(core: *mut FfiCore) -> Option<transport::Device> {
     with_core(core, |c| c.dev().ok())
 }
 
+/// A read's value to the caller's struct; false without one (or without a struct).
+fn write_out<T>(out: *mut T, value: Option<T>) -> bool {
+    match (unsafe { out.as_mut() }, value) {
+        (Some(out), Some(v)) => {
+            *out = v;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn with_core_const<F, R>(ptr: *const FfiCore, f: F) -> R
 where
     F: FnOnce(&DspiCore) -> R,
@@ -174,7 +242,8 @@ fn copy_out(s: &str, out_buf: *mut c_char, buf_len: u32) -> bool {
         return false;
     }
     let bytes = s.as_bytes();
-    let n = bytes.len().min((buf_len - 1) as usize);
+    // Never half a character
+    let n = (0..=bytes.len().min((buf_len - 1) as usize)).rev().find(|&n| s.is_char_boundary(n)).unwrap_or(0);
     let out = unsafe { std::slice::from_raw_parts_mut(out_buf as *mut u8, buf_len as usize) };
     out[..n].copy_from_slice(&bytes[..n]);
     out[n] = 0;
@@ -196,6 +265,13 @@ pub extern "C" fn dspi_core_new() -> *mut FfiCore {
 #[no_mangle]
 pub extern "C" fn dspi_core_free(core: *mut FfiCore) {
     if !core.is_null() {
+        let openers = with_core(core, |c| {
+            c.device_manager.cancel_open();
+            std::mem::take(&mut c.openers)
+        });
+        for t in openers {
+            let _ = t.join();
+        }
         unsafe { drop(Box::from_raw(core)) };
     }
 }
@@ -325,11 +401,7 @@ pub extern "C" fn dspi_select_device(core: *mut FfiCore, serial: *const c_char) 
     with_core(core, |c| {
         let ok = c.device_manager.select_device(serial).is_ok();
         if ok {
-            c.state = DspState::default();
-            c.cs = cs::CsState::default();
-            c.baseline = None;
-            c.pin_map.reset();
-            c.state_epoch += 1;
+            c.forget_device();
         }
         ok
     })
@@ -337,7 +409,7 @@ pub extern "C" fn dspi_select_device(core: *mut FfiCore, serial: *const c_char) 
 
 /// Moves on each time the core forgets its device state (a device or route
 /// picked), never when one connection continues on another link (USB to
-/// Wi-Fi failover, back on USB): those keep the state and re-read it through
+/// Wi-Fi to Bluetooth or back, back on USB): those keep the state and re-read it through
 /// a BULK_INVALIDATED.
 #[no_mangle]
 pub extern "C" fn dspi_state_epoch(core: *const FfiCore) -> u64 {
@@ -365,30 +437,14 @@ pub extern "C" fn dspi_is_connected(core: *const FfiCore) -> bool {
 /// device could not be talked to; check `DspState.compat` for compatibility.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_all(core: *mut FfiCore) -> bool {
-    // A board behind a hub or on Wi-Fi: dozens of round trips at up to a
-    // second each, read into a copy of the state without the core's lock
-    // (the UI's getters would wait on every one), then swapped in unless
-    // another board was opened meanwhile
-    let reader = with_core(core, |c| {
-        let dm = c.device_manager.remote_reader()?;
-        let generation = c.device_manager.transport()?.generation();
-        let mut scratch = DspiCore::new();
-        scratch.device_manager = dm;
-        scratch.state = c.state.clone();
-        Some((scratch, generation))
-    });
-    let Some((mut scratch, generation)) = reader else {
+    // On a copy, as every operation this long (`jobs.rs`): the UI's getters
+    // would wait on each of its round trips
+    let Some(mut job) = with_core(core, |c| c.job(jobs::Op::Fetch)) else {
         return with_core(core, |c| c.fetch_all().is_ok());
     };
-    let r = scratch.fetch_all();
-    let state = std::mem::take(&mut scratch.state);
-    with_core(core, |c| {
-        if c.device_manager.transport().map(|t| t.generation()) != Some(generation) {
-            return false;
-        }
-        c.state = state;
-        r.is_ok()
-    })
+    job.run();
+    with_core(core, |c| c.finish_job(&mut job));
+    job.ok()
 }
 
 /// Let the calling thread's reads over a hub or Wi-Fi wait a second at most,
@@ -486,18 +542,6 @@ pub extern "C" fn dspi_set_bypass(core: *mut FfiCore, enabled: bool) -> bool {
 #[no_mangle]
 pub extern "C" fn dspi_set_master_volume(core: *mut FfiCore, db: f32) -> bool {
     with_core(core, |c| c.set_master_volume(db).is_ok())
-}
-
-/// 0 = master volume independent of presets, 1 = saved with presets.
-#[no_mangle]
-pub extern "C" fn dspi_set_master_volume_mode(core: *mut FfiCore, mode: u8) -> bool {
-    with_core(core, |c| c.set_master_volume_mode(mode).is_ok())
-}
-
-/// Persist the live master volume (independent mode). Returns a PRESET_* code, 0xFF on error.
-#[no_mangle]
-pub extern "C" fn dspi_save_master_volume(core: *mut FfiCore) -> u8 {
-    with_core(core, |c| c.save_master_volume().unwrap_or(0xFF))
 }
 
 #[no_mangle]
@@ -727,18 +771,6 @@ pub extern "C" fn dspi_fetch_output_pin(core: *mut FfiCore, slot: u8) -> u8 {
     with_core(core, |c| c.fetch_output_pin(slot).unwrap_or(0xFF))
 }
 
-/// 0 = output config stored independently, 1 = saved with presets.
-#[no_mangle]
-pub extern "C" fn dspi_set_output_config_mode(core: *mut FfiCore, mode: u8) -> bool {
-    with_core(core, |c| c.set_output_config_mode(mode).is_ok())
-}
-
-/// Persist the live output config (independent mode). PRESET_* code, 0xFF on error.
-#[no_mangle]
-pub extern "C" fn dspi_save_output_config(core: *mut FfiCore) -> u8 {
-    with_core(core, |c| c.save_output_config().unwrap_or(0xFF))
-}
-
 // ═══════════════════════════════════════════════════════════════════
 // FFI — Channel Names
 // ═══════════════════════════════════════════════════════════════════
@@ -761,31 +793,6 @@ pub extern "C" fn dspi_get_channel_name(core: *mut FfiCore, ch: u8, out_buf: *mu
 // ═══════════════════════════════════════════════════════════════════
 // FFI — Presets
 // ═══════════════════════════════════════════════════════════════════
-
-/// PRESET_* status (0 = success), 0xFF on communication error. Waits for the
-/// device to finish the (deferred) save.
-#[no_mangle]
-pub extern "C" fn dspi_save_preset(core: *mut FfiCore, slot: u8) -> u8 {
-    with_core(core, |c| c.save_preset(slot).unwrap_or(0xFF))
-}
-
-/// Load a preset and re-read every parameter.
-#[no_mangle]
-pub extern "C" fn dspi_load_preset(core: *mut FfiCore, slot: u8) -> u8 {
-    with_core(core, |c| c.load_preset(slot).unwrap_or(0xFF))
-}
-
-/// Copy the live state to `dest` and re-save it to `source` (which stays
-/// active). PRESET_* status of the first failing save, 0xFF on timeout.
-#[no_mangle]
-pub extern "C" fn dspi_copy_preset(core: *mut FfiCore, source: u8, dest: u8) -> u8 {
-    with_core(core, |c| c.copy_preset(source, dest).unwrap_or(0xFF))
-}
-
-#[no_mangle]
-pub extern "C" fn dspi_delete_preset(core: *mut FfiCore, slot: u8) -> u8 {
-    with_core(core, |c| c.delete_preset(slot).unwrap_or(0xFF))
-}
 
 #[no_mangle]
 pub extern "C" fn dspi_set_preset_name(core: *mut FfiCore, slot: u8, name: *const c_char) -> bool {
@@ -825,26 +832,16 @@ pub extern "C" fn dspi_set_preset_startup(core: *mut FfiCore, mode: u8, default_
 // FFI — Flash / System
 // ═══════════════════════════════════════════════════════════════════
 
-#[no_mangle]
-pub extern "C" fn dspi_save_params(core: *mut FfiCore) -> u8 {
-    with_core(core, |c| c.save_params().unwrap_or(FLASH_ERR_WRITE))
-}
-
-/// Revert to saved (reloads the active preset).
-#[no_mangle]
-pub extern "C" fn dspi_load_params(core: *mut FfiCore) -> u8 {
-    with_core(core, |c| c.load_params().unwrap_or(FLASH_ERR_WRITE))
-}
-
-#[no_mangle]
-pub extern "C" fn dspi_factory_reset(core: *mut FfiCore) -> u8 {
-    with_core(core, |c| c.factory_reset().unwrap_or(FLASH_ERR_WRITE))
-}
-
 /// Restart the device into its USB bootloader.
 #[no_mangle]
 pub extern "C" fn dspi_enter_bootloader(core: *mut FfiCore) -> bool {
-    with_core(core, |c| c.enter_bootloader().is_ok())
+    let (serial, sent) = with_core(core, |c| (c.device_manager.usb_serial().map(str::to_owned), c.enter_bootloader().is_ok()));
+    // The board drops to restart, and is waited for. (The hot-plug poll that
+    // sees it go runs on this thread too.)
+    if let (Some(serial), true) = (serial, sent) {
+        wifi::ffi::expect_return(core, &serial);
+    }
+    sent
 }
 
 /// Core 1 mode (0 = idle, 1 = PDM, 2 = EQ worker), −1 on error.
@@ -868,6 +865,19 @@ pub extern "C" fn dspi_clear_clips(core: *mut FfiCore) -> bool {
 // ═══════════════════════════════════════════════════════════════════
 // FFI — DSP Math (stateless, no device needed)
 // ═══════════════════════════════════════════════════════════════════
+
+/// Whether Bypass Master EQ switches off wire channel `ch`'s bands (inputs 1-2).
+#[no_mangle]
+pub extern "C" fn dspi_channel_eq_bypassed(core: *const FfiCore, ch: u8) -> bool {
+    with_core_const(core, |c| c.channel_eq_bypassed(ch))
+}
+
+/// The band as another type (macOS `retyped(to:)`): frequency, Q and gain are
+/// kept, except across a Linkwitz Transform, whose gain is a frequency.
+#[no_mangle]
+pub extern "C" fn dspi_retype_band(band: FilterParams, new_type: u8) -> FilterParams {
+    dsp_math::retype_band(band, new_type)
+}
 
 /// Magnitude in dB at one frequency for a chain of bands.
 #[no_mangle]
@@ -943,8 +953,8 @@ pub extern "C" fn dspi_set_hotplug_callback(
 /// for arrivals (event 0) and departures (event 1).
 #[no_mangle]
 pub extern "C" fn dspi_poll_hotplug(core: *mut FfiCore) {
-    with_core(core, |c| {
-        let (arrivals, departures) = c.device_manager.poll_changes();
+    let reopen = with_core(core, |c| {
+        let (arrivals, departures, reopen) = c.device_manager.poll_changes();
         if let Some((callback, user_data)) = c.hotplug_callback {
             for (event, serials) in [(0u8, &arrivals), (1u8, &departures)] {
                 for serial in serials {
@@ -954,7 +964,11 @@ pub extern "C" fn dspi_poll_hotplug(core: *mut FfiCore) {
                 }
             }
         }
+        reopen
     });
+    if let Some(open) = reopen {
+        connect::open_on_thread(core, open, |_, _| {});
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1217,20 +1231,9 @@ pub extern "C" fn dspi_set_i2s_input_enable(core: *mut FfiCore, enabled: bool) -
 
 /// Whether the device would accept `source` as the input source now: its
 /// input block is on (and, for S/PDIF, within the count; ADAT needs a pin).
-/// Read RADIO.PRESENCE and, on a board with a radio, RADIO.BT_CONFIG into
-/// `radio_present`, `bluetooth_supported` and `bluetooth_enabled` (after the
-/// Bluetooth switches were written, or a Bluetooth source was refused).
-#[no_mangle]
-pub extern "C" fn dspi_fetch_bluetooth_config(core: *mut FfiCore) -> bool {
-    with_core(core, |c| {
-        c.fetch_bluetooth_config();
-        c.state.bluetooth_supported
-    })
-}
-
 #[no_mangle]
 pub extern "C" fn dspi_input_source_selectable(core: *mut FfiCore, source: u8) -> bool {
-    with_core(core, |c| c.input_source_selectable(source))
+    clean_bool(with_core(core, |c| c.input_source_selectable(source)))
 }
 
 /// PWM right-channel pin of a slot. PIN_CONFIG_* status.
@@ -1258,18 +1261,18 @@ pub extern "C" fn dspi_fetch_decode_config(core: *mut FfiCore) -> bool {
     with_core(core, |c| c.fetch_decode_config().is_ok())
 }
 
-/// Read the S/PDIF bitstream view into the state (and `out`, when given).
+/// Read the S/PDIF bitstream view, from any thread; the state changes only
+/// with `dspi_adopt_bitstream_status`.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_bitstream_status(core: *mut FfiCore, out: *mut SpdifBitstreamStatus) -> bool {
-    with_core(core, |c| match c.fetch_bitstream_status() {
-        Ok(st) => {
-            if !out.is_null() {
-                unsafe { *out = st };
-            }
-            true
-        }
-        Err(_) => false,
-    })
+    write_out(out, device_of(core).and_then(|dev| commands::read_bitstream_status(&dev).ok()))
+}
+
+/// Put a read of the bitstream view into the state, on the UI thread; null
+/// when the read failed (the device has no such view).
+#[no_mangle]
+pub extern "C" fn dspi_adopt_bitstream_status(core: *mut FfiCore, status: *const SpdifBitstreamStatus) {
+    with_core(core, |c| c.adopt_bitstream_status(unsafe { status.as_ref() }));
 }
 
 /// ADAT input data pin; 0xFF clears it.
@@ -1302,36 +1305,17 @@ pub extern "C" fn dspi_set_i2s_clock_mode(core: *mut FfiCore, mode: u8) -> bool 
     with_core(core, |c| c.set_i2s_clock_mode(mode).is_ok())
 }
 
-/// `which`: 0 = I2S slave lock, 1 = ADAT input lock.
+/// `which`: 0 = I2S slave lock, 1 = ADAT input lock. From any thread.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_input_lock(core: *mut FfiCore, which: u8, out: *mut InputLockStatus) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    with_core(core, |c| {
-        let r = if which == 0 { c.fetch_i2s_slave_status() } else { c.fetch_adat_input_status() };
-        match r {
-            Ok(st) => {
-                unsafe { *out = st };
-                true
-            }
-            Err(_) => false,
-        }
-    })
+    let read = if which == 0 { commands::read_i2s_slave_status } else { commands::read_adat_input_status };
+    write_out(out, device_of(core).and_then(|dev| read(&dev).ok()))
 }
 
+/// From any thread.
 #[no_mangle]
 pub extern "C" fn dspi_fetch_adat_out_status(core: *mut FfiCore, out: *mut AdatOutStatus) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    with_core(core, |c| match c.fetch_adat_out_status() {
-        Ok(st) => {
-            unsafe { *out = st };
-            true
-        }
-        Err(_) => false,
-    })
+    write_out(out, device_of(core).and_then(|dev| commands::read_adat_out_status(&dev).ok()))
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1494,13 +1478,14 @@ pub extern "C" fn dspi_siggen_fetch_caps(core: *mut FfiCore, out: *mut siggen::S
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_siggen_caps() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_siggen_caps() {
         Ok(caps) => {
             unsafe { *out = caps };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// The config the generator runs (as the device sanitised it).
@@ -1509,13 +1494,14 @@ pub extern "C" fn dspi_siggen_get_config(core: *mut FfiCore, out: *mut siggen::S
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_siggen_config() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_siggen_config() {
         Ok(cfg) => {
             unsafe { *out = cfg };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 /// Stage a config; a running generator restarts with it. The device ACKs
@@ -1526,13 +1512,13 @@ pub extern "C" fn dspi_siggen_set_config(core: *mut FfiCore, cfg: *const siggen:
         return false;
     }
     let cfg = unsafe { *cfg };
-    with_core(core, |c| c.set_siggen_config(&cfg).is_ok())
+    device_of(core).is_some_and(|d| d.set_siggen_config(&cfg).is_ok())
 }
 
 /// SIGGEN_CTL_START / STOP (fade) / STOP_NOW. False if refused.
 #[no_mangle]
 pub extern "C" fn dspi_siggen_control(core: *mut FfiCore, action: u16) -> bool {
-    with_core(core, |c| c.siggen_control(action).is_ok())
+    device_of(core).is_some_and(|d| d.siggen_control(action).is_ok())
 }
 
 #[no_mangle]
@@ -1540,13 +1526,14 @@ pub extern "C" fn dspi_siggen_get_status(core: *mut FfiCore, out: *mut siggen::S
     if out.is_null() {
         return false;
     }
-    with_core(core, |c| match c.fetch_siggen_status() {
+    let Some(dev) = device_of(core) else { return false };
+    match dev.fetch_siggen_status() {
         Ok(s) => {
             unsafe { *out = s };
             true
         }
         Err(_) => false,
-    })
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1640,10 +1627,30 @@ pub extern "C" fn dspi_fetch_ring_health(core: *mut FfiCore, out: *mut stats::Ri
     }
 }
 
+/// System Statistics' section for a wireless input (`wireless_stats::read`)
+/// as JSON; `{}` for none. Returns its length with the NUL, 0 when a read
+/// timed out (keep what is shown). Reads the device: ask once, with room.
+#[no_mangle]
+pub extern "C" fn dspi_fetch_wireless_stats(core: *mut FfiCore, source: u8, out_buf: *mut c_char, buf_len: u32) -> u32 {
+    let Some(dev) = device_of(core) else { return 0 };
+    let Ok(section) = wireless_stats::read(&dev, source) else { return 0 };
+    let s = section.unwrap_or_else(|| serde_json::json!({})).to_string();
+    if s.len() >= buf_len as usize || !copy_out(&s, out_buf, buf_len) {
+        return 0;
+    }
+    (s.len() + 1) as u32
+}
+
+/// Set every VBAN counter back to zero (only while VBAN is the input).
+#[no_mangle]
+pub extern "C" fn dspi_clear_vban_stats(core: *mut FfiCore) -> bool {
+    device_of(core).is_some_and(|d| d.set(&registry::vc::RADIO::VBAN_STATUS, 0, &[1], false) == transport::VcStatus::Ok)
+}
+
 /// Restart the buffer watermarks.
 #[no_mangle]
 pub extern "C" fn dspi_reset_buffer_stats(core: *mut FfiCore) -> bool {
-    with_core(core, |c| c.reset_buffer_stats().is_ok())
+    device_of(core).is_some_and(|d| d.reset_buffer_stats().is_ok())
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1790,6 +1797,13 @@ pub extern "C" fn dspi_monitor_read(core: *mut FfiCore, after_id: u64, buf: *mut
     last
 }
 
+/// Why the board's notifications cannot be read ("" while they can).
+#[no_mangle]
+pub extern "C" fn dspi_monitor_error(core: *mut FfiCore, buf: *mut c_char, buf_len: u32) -> u32 {
+    let text = with_core(core, |c| c.device_manager.notify_hub()).monitor.error();
+    copy_text(&text, buf, buf_len)
+}
+
 /// Empty the notification log.
 #[no_mangle]
 pub extern "C" fn dspi_monitor_clear(core: *mut FfiCore) {
@@ -1810,12 +1824,11 @@ fn copy_text(s: &str, buf: *mut c_char, len: u32) -> u32 {
     needed
 }
 
-/// The device's configuration as a `.dspipreset` document. `links` = the
-/// app's input-pair link mask. Returns the length needed (see copy_text).
+/// The device's configuration as a `.dspipreset` document. Returns the length needed (see copy_text).
 #[no_mangle]
 pub extern "C" fn dspi_config_export(core: *mut FfiCore, name: *const c_char, app_version: *const c_char,
-                                     links: u8, buf: *mut c_char, len: u32) -> u32 {
-    let text = with_core(core, |c| presetfile::export(&c.state, c_str(name).unwrap_or(""), c_str(app_version).unwrap_or(""), links));
+                                     buf: *mut c_char, len: u32) -> u32 {
+    let text = with_core(core, |c| presetfile::export(&c.state, c_str(name).unwrap_or(""), c_str(app_version).unwrap_or("")));
     copy_text(&text, buf, len)
 }
 
@@ -1833,24 +1846,6 @@ pub extern "C" fn dspi_config_inspect(text: *const c_char, buf: *mut c_char, len
     copy_text(&out.to_string(), buf, len)
 }
 
-/// Apply a document (`options`: 1 = volumes, 2 = hardware I/O). Writes JSON
-/// {ok, error, lines, clean, links (or null), hardwareWritten}. Returns the
-/// length needed.
-#[no_mangle]
-pub extern "C" fn dspi_config_import(core: *mut FfiCore, text: *const c_char, options: u32, buf: *mut c_char, len: u32) -> u32 {
-    let out = match presetfile::parse(c_str(text).unwrap_or("")) {
-        Err(e) => serde_json::json!({ "ok": false, "error": e }),
-        Ok(v) => match with_core(core, |c| c.import_preset(&v, options)) {
-            Ok(r) if r.locked_out => serde_json::json!({ "ok": false, "lockedOut": true,
-                "error": format!("The configuration was not applied: {}.", link::client::lock::refusal_message()) }),
-            Ok(r) => serde_json::json!({ "ok": true, "lines": r.lines, "clean": r.clean, "links": r.links,
-                                         "hardwareWritten": r.hardware_written }),
-            Err(e) => serde_json::json!({ "ok": false, "error": format!("The device could not be written: {e}.") }),
-        },
-    };
-    copy_text(&out.to_string(), buf, len)
-}
-
 /// Every channel's filters as a text file (`inputs` = live inputs to write).
 #[no_mangle]
 pub extern "C" fn dspi_filters_export(core: *mut FfiCore, inputs: u8, buf: *mut c_char, len: u32) -> u32 {
@@ -1862,21 +1857,6 @@ pub extern "C" fn dspi_filters_export(core: *mut FfiCore, inputs: u8, buf: *mut 
 #[no_mangle]
 pub extern "C" fn dspi_filters_inspect(core: *mut FfiCore, text: *const c_char, inputs: u8, buf: *mut c_char, len: u32) -> u32 {
     let out = with_core(core, |c| filterfile::inspect(&c.state, c_str(text).unwrap_or(""), inputs as usize));
-    copy_text(&out.to_string(), buf, len)
-}
-
-/// Apply a filter file to the channels in `wires` (wire indices). Writes
-/// JSON {ok, error, lines}.
-#[no_mangle]
-pub extern "C" fn dspi_filters_import(core: *mut FfiCore, text: *const c_char, wires: *const u8, count: u32,
-                                      buf: *mut c_char, len: u32) -> u32 {
-    let chosen: Vec<usize> = if wires.is_null() { vec![] } else {
-        unsafe { std::slice::from_raw_parts(wires, count as usize) }.iter().map(|&w| w as usize).collect()
-    };
-    let out = match with_core(core, |c| c.import_filters(c_str(text).unwrap_or(""), &chosen)) {
-        Ok(lines) => serde_json::json!({ "ok": true, "lines": lines }),
-        Err(e) => serde_json::json!({ "ok": false, "error": format!("The device could not be written: {e}.") }),
-    };
     copy_text(&out.to_string(), buf, len)
 }
 
@@ -1909,7 +1889,7 @@ fn cs_detached(
         let (aux_state, aux_level) = (c.cs.aux_state, c.cs.aux_level);
         c.cs = copy;
         c.cs.learn = learn;
-        if !matches!(kind, "refresh" | "save" | "revert" | "binding" | "auxRead" | "auxState" | "auxLevel") {
+        if !matches!(kind, "refresh" | "binding" | "auxRead" | "auxState" | "auxLevel") {
             c.cs.aux_state = aux_state;
             c.cs.aux_level = aux_level;
         }
@@ -1984,10 +1964,12 @@ pub extern "C" fn dspi_pin_map_watch_cs(core: *mut FfiCore, slot: u8, on: bool) 
 /// Re-read the pin map if its generation moved (`force`: whatever the
 /// generation says). Returns `PINMAP_CHANGED`, `PINMAP_RETRY_SOON` (a BUSY
 /// answer: retry in 250 ms) and `PINMAP_RETRY_LATER` (a lock or timeout:
-/// retry in 2 s) bits.
+/// retry in 2 s) bits. From any thread, one at a time.
 #[no_mangle]
 pub extern "C" fn dspi_pin_map_refresh(core: *mut FfiCore, force: bool) -> u32 {
-    with_core(core, |c| c.refresh_pin_map(force))
+    let Some(read) = with_core(core, |c| c.pin_map_read(force)) else { return 0 };
+    let done = read.run();
+    with_core(core, |c| c.adopt_pin_map(done))
 }
 
 /// The pin map as JSON {support, unavailableReason, generation, swept, gpios,
@@ -2072,22 +2054,6 @@ pub extern "C" fn dspi_pin_substitutions(core: *mut FfiCore, buf: *mut c_char, l
     text.is_some_and(|t| copy_out(&t, buf, len))
 }
 
-/// Move output data pins through the pin I/O routine (swaps through a free
-/// pin, PWM slots parked while their pair moves). `pins[i]` is slot i's new
-/// pin, 0xFF to leave the slot alone; `reset_right` also restores every PWM
-/// right pin to its default (Reset Pins). Writes JSON {problems, notes}.
-/// Returns the length needed.
-#[no_mangle]
-pub extern "C" fn dspi_move_output_pins(core: *mut FfiCore, pins: *const u8, count: u32, reset_right: bool,
-                                        buf: *mut c_char, len: u32) -> u32 {
-    let list: Vec<(usize, u8)> = if pins.is_null() { vec![] } else {
-        unsafe { std::slice::from_raw_parts(pins, count as usize) }
-            .iter().enumerate().filter(|(_, &p)| p != 0xFF).map(|(i, &p)| (i, p)).collect()
-    };
-    let (problems, notes) = with_core(core, |c| c.move_output_pins(&list, reset_right));
-    copy_text(&serde_json::json!({ "problems": problems, "notes": notes }).to_string(), buf, len)
-}
-
 /// Boards in BOOTSEL (Raspberry Pi's ROM loader, not DSPi) on the USB bus:
 /// fills the RP2040 and RP2350 counts.
 #[no_mangle]
@@ -2113,16 +2079,26 @@ pub extern "C" fn dspi_bootloader_counts(rp2040: *mut u32, rp2350: *mut u32) {
 }
 
 /// The live state now matches the active preset (after connecting, loading
-/// a preset, saving to the active slot, reverting or a factory reset).
+/// a preset, saving to the active slot or reverting).
 #[no_mangle]
 pub extern "C" fn dspi_capture_baseline(core: *mut FfiCore) {
     with_core(core, |c| c.capture_baseline());
 }
 
-/// Whether the live state differs from the active preset.
+/// Whether the live sound differs from the active preset, by the device's
+/// own word where it gives one.
 #[no_mangle]
 pub extern "C" fn dspi_preset_dirty(core: *mut FfiCore) -> bool {
-    with_core(core, |c| !c.preset_changes().is_empty())
+    let dirty = with_core(core, |c| if c.saving.supported { c.sound_changed() } else { !c.preset_changes().is_empty() });
+    clean_bool(dirty)
+}
+
+/// rustc 1.99.0 (fixed in 1.99.1) returns a bool that is the tested low bit of
+/// a value over the C ABI without clearing the rest: C++ gets the whole byte
+/// and takes any bit for true. For the functions where that happens.
+#[inline(always)]
+pub(crate) fn clean_bool(b: bool) -> bool {
+    std::hint::black_box(b)
 }
 
 /// What differs from the active preset, as a JSON array of sentences.
@@ -2167,7 +2143,7 @@ mod ffi_lock_tests {
             Ok(vec![0; r.w_length as usize])
         });
         *t.caps.lock().unwrap() = TransportCaps { is_remote: true, ..TransportCaps::default() };
-        *t.bulk.lock().unwrap() = crate::protocol::tests::v38_image();
+        *t.bulk.lock().unwrap() = crate::protocol::tests::v42_image();
         let core = dspi_core_new();
         with_core(core, |c| c.device_manager.attach_remote(t.clone(), "TESTSERIAL"));
         let addr = core as usize;
@@ -2183,6 +2159,58 @@ mod ffi_lock_tests {
         assert!(worker.join().unwrap(), "the load read the board");
         assert!(slowest < Duration::from_millis(50), "a getter waited {slowest:?}");
         assert_eq!(with_core(core, |c| c.state.compat), crate::state::COMPAT_OK);
+        dspi_core_free(core);
+    }
+
+    /// Picking a board on a hub or over Wi-Fi forgets the last one as picking
+    /// one on USB does: its pin map, S/PDIF input limit and unsaved changes
+    /// were kept, and passed for the new board's.
+    #[test]
+    fn a_remote_pick_forgets_the_last_board() {
+        let core = dspi_core_new();
+        with_core(core, |c| {
+            c.pin_map.spdif_limit = Some(1);
+            c.pin_map.snapshot.support = pinmap::PinSupport::Supported;
+            c.saving.supported = true;
+            c.saving.flags = 1;
+            c.automatic_groups.push("the volume");
+            c.own_load_refreshed = Some(Instant::now());
+            let epoch = c.state_epoch;
+            link::client_ffi::reset_state(c);
+            assert_eq!(c.pin_spdif_limit(), 4);
+            assert!(c.pin_map.snapshot == Default::default());
+            assert!(!c.sound_changed() && c.automatic_changes_text().is_empty());
+            assert!(c.own_load_refreshed.is_none());
+            assert_eq!(c.state_epoch, epoch + 1);
+        });
+        dspi_core_free(core);
+    }
+
+    /// A text cut to the caller's buffer ends on a whole character.
+    #[test]
+    fn a_cut_text_keeps_whole_characters() {
+        let mut buf = [0x55 as c_char; 6];
+        assert!(copy_out("GPIO\u{2026}", buf.as_mut_ptr(), 6));
+        assert_eq!(c_str(buf.as_ptr()), Some("GPIO"));
+        assert!(copy_out("ab", buf.as_mut_ptr(), 6));
+        assert_eq!(c_str(buf.as_ptr()), Some("ab"));
+        assert!(!copy_out("ab", std::ptr::null_mut(), 6) && !copy_out("ab", buf.as_mut_ptr(), 0));
+    }
+
+    /// The byte C++ gets: a waiting save (0x0a) is not an unsaved preset.
+    #[test]
+    fn preset_dirty_is_a_clean_bool_for_cpp() {
+        let dirty: extern "C" fn(*mut FfiCore) -> bool = dspi_preset_dirty;
+        // As C++ calls it, which looks at the whole byte
+        let raw: extern "C" fn(*mut FfiCore) -> u8 = unsafe { std::mem::transmute(std::hint::black_box(dirty)) };
+        let core = dspi_core_new();
+        for (flags, want) in [(0u16, 0u8), (0x0a, 0), (0x400, 0), (1, 1), (0x0b, 1)] {
+            with_core(core, |c| {
+                c.saving.supported = true;
+                c.saving.flags = flags;
+            });
+            assert_eq!(raw(core), want, "flags {flags:#x}");
+        }
         dspi_core_free(core);
     }
 }

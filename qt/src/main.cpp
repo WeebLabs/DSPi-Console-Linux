@@ -30,6 +30,10 @@
 #include "PointerTracker.h"
 #include "SiggenController.h"
 #include "CsController.h"
+#include "ToneController.h"
+#include "ChannelLinksController.h"
+#include "DeviceSaving.h"
+#include "DeviceOperations.h"
 #include "FirmwareUpdater.h"
 #include "AutoEqLibrary.h"
 #include "StatsController.h"
@@ -325,7 +329,7 @@ int main(int argc, char *argv[])
             }
         }
     }
-    app.setApplicationVersion("1.1.7-beta3");   // firmware release this Console targets
+    app.setApplicationVersion("1.1.7-beta4");   // firmware release this Console targets
 
     const QString instanceName = instanceServerName();
     // Two launches at once (a double click, autostart and a click): the
@@ -371,7 +375,7 @@ int main(int argc, char *argv[])
     setPlatformDarkMode();
 
     // Fusion style — consistent dark look across platforms. The app's own
-    // style (qml/style) only replaces ToolTip and falls back to Fusion.
+    // style (qml/style) only replaces ToolTip and ScrollBar and falls back to Fusion.
     QQuickStyle::setStyle(QStringLiteral(":/qml/style"));
     QQuickStyle::setFallbackStyle(QStringLiteral("Fusion"));
 
@@ -508,6 +512,9 @@ int main(int argc, char *argv[])
     RtaController rta(&bridge);
     SiggenController siggen(&bridge);
     CsController controlSurfaces(&bridge);
+    ToneController tone(&bridge);
+    ChannelLinksController channelLinks(&bridge);
+    DeviceSaving deviceSaving(&bridge, &controlSurfaces);
     FirmwareUpdater firmware(&bridge);
     AutoEqLibrary autoeq(&bridge);
     StatsController stats(&bridge);
@@ -520,12 +527,15 @@ int main(int argc, char *argv[])
     // Wi-Fi devices: after the Link client (its device list merges the
     // Wi-Fi routes); discovery also runs while the Link side looks for hubs
     WifiController wifi(&bridge, QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
-    // Device backup and restore (File > Import / Export > Device Backup)
+    // Device backup and restore (File menu)
     BackupController backup(&bridge);
-    // A restore rewrote the Control Surfaces (the core re-read them): the
-    // editor's drafts go, or an Apply would write the old ones back
-    QObject::connect(&backup, &BackupController::finished, &controlSurfaces, [&controlSurfaces](const QVariantMap &r) {
-        if (r.value("kind").toString() == QLatin1String("restore")) controlSurfaces.resync();
+    // A restore rewrote the settings (the core re-read them): edits not yet
+    // applied go, or an Apply would write the old ones back
+    QObject::connect(&backup, &BackupController::finished, &controlSurfaces, [&controlSurfaces, &deviceSaving, &wifi](const QVariantMap &r) {
+        if (r.value("kind").toString() != QLatin1String("restore")) return;
+        wifi.setBluetoothEdits(-1);
+        controlSurfaces.resync();
+        deviceSaving.forgetUndo();
     });
     // Service mode: the tray icon, close to tray, start at login
     BackgroundMode background(&bridge, &link);
@@ -549,10 +559,14 @@ int main(int argc, char *argv[])
     });
 
     QQmlApplicationEngine engine;
+    bridge.setScriptEngine(&engine);
     engine.rootContext()->setContextProperty("bridge", &bridge);
     engine.rootContext()->setContextProperty("rta", &rta);
     engine.rootContext()->setContextProperty("siggen", &siggen);
     engine.rootContext()->setContextProperty("controlSurfaces", &controlSurfaces);
+    engine.rootContext()->setContextProperty("tone", &tone);
+    engine.rootContext()->setContextProperty("channelLinks", &channelLinks);
+    engine.rootContext()->setContextProperty("deviceSaving", &deviceSaving);
     controlSurfaces.setEngine(&engine);
     engine.rootContext()->setContextProperty("firmware", &firmware);
     engine.rootContext()->setContextProperty("autoeq", &autoeq);
@@ -611,8 +625,12 @@ int main(int argc, char *argv[])
     // waited for (it puts the board back), the Wi-Fi link is let go, sharing
     // stops (clients get 4003), and only then does the bridge free the core
     instanceServer.close();
+    // A board still being opened would hold the rest up for as long as it boots
+    dspi_cancel_connect(bridge.core());
     backup.shutdown();
+    bridge.operations()->shutdown();
     controlSurfaces.shutdown();
+    deviceSaving.shutdown();
     wifi.shutdown();
     link.shutdown();
     // Pool work (status, Stats, Control Surfaces, meter reads) posts back to

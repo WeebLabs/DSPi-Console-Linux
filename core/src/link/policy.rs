@@ -12,7 +12,9 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use super::frames::Direction;
+use super::frames::{CmdRequest, Direction};
+use crate::protocol::{OFF_FLAGS, WIRE_FLAG_DEVICE};
+use crate::registry::vc;
 
 /// What a session may do (spec 6.3), least to most privileged. The serde
 /// names are the wire strings.
@@ -121,6 +123,23 @@ impl std::fmt::Display for PolicyError {
 
 impl std::error::Error for PolicyError {}
 
+/// Bit 0 of the bulk header's flags, at block byte 12. A chunk starts at
+/// block offset wValue, and small chunks can split the header.
+fn carries_device_flag(request: &CmdRequest) -> bool {
+    if request.direction != Direction::Set {
+        return false;
+    }
+    let start = match request.command_id() {
+        id if id == vc::STORE::ALL_PARAMS.id => 0,
+        id if id == vc::STORE::ALL_PARAMS_CHUNK.id => request.w_value as usize,
+        _ => return false,
+    };
+    OFF_FLAGS
+        .checked_sub(start)
+        .and_then(|i| request.payload.get(i))
+        .is_some_and(|b| b & WIRE_FLAG_DEVICE as u8 != 0)
+}
+
 #[derive(Deserialize)]
 struct Document {
     spec_version: String,
@@ -220,6 +239,16 @@ impl Policy {
         role.permits(self.classify(id, direction))
     }
 
+    /// The class of one actual request (spec 9.3). A bulk SET whose header
+    /// has the device flag also applies the wiring, so that one is config.
+    pub fn classify_request(&self, request: &CmdRequest) -> CommandClass {
+        if carries_device_flag(request) {
+            CommandClass::Config
+        } else {
+            self.classify(request.command_id(), request.direction)
+        }
+    }
+
     /// Every listed `(id, direction)` this role may not use, sorted by id,
     /// GET before SET within an id: the auth `ok`'s `policy.denied_ids`
     /// (spec 7.3). Unlisted ids are not listed; the fail-safe rule denies
@@ -291,6 +320,21 @@ mod tests {
         assert_eq!(p.classify(0x0910, Get), CommandClass::Read);
         assert_eq!(p.classify(0x0910, Set), CommandClass::Config);
         assert!(!p.is_allowed(Role::Control, 0x0910, Set));
+    }
+
+    /// macOS `testControlSurfaceRecordsAreConfig`: what decides which pins a
+    /// board drives and what its controls do, under the ids of the new
+    /// layouts; the old ones are gone.
+    #[test]
+    fn control_surface_records_are_config() {
+        let p = policy();
+        for c in [vc::CS::BINDING, vc::CS::IR_CMD, vc::CS::MACRO_HEADER, vc::CS::MACRO_STEP, vc::CS::DISPLAY_PAGE] {
+            assert_eq!(p.classify(c.id, Set), CommandClass::Config, "{c}");
+        }
+        for old in [0x0A20, 0x0A30, 0x0A40, 0x0A50, 0x0A52, 0x0A72] {
+            assert!(p.entry(old).is_none(), "0x{old:04X}");
+            assert_eq!(p.classify(old, Get), CommandClass::Config);
+        }
     }
 
     #[test]
@@ -375,7 +419,7 @@ mod tests {
         assert!(control.iter().any(|&(id, _)| id == 0x0130));
         let wire = p.denied_ids(Role::Control);
         assert!(wire.contains(&[0x0130, 0]));
-        assert!(wire.contains(&[0x0230, 0]));
+        assert!(wire.contains(&[0x0231, 0]));
     }
 
     #[test]
@@ -418,6 +462,6 @@ mod tests {
         assert!(missing.is_empty(), "registry and table disagree: {missing:?}");
         let stray: Vec<_> = p.entries().iter().filter(|e| !known.contains(&e.id)).map(|e| e.name.clone()).collect();
         assert!(stray.is_empty(), "rows the registry lacks: {stray:?}");
-        assert_eq!(p.entries().len(), 307);
+        assert_eq!(p.entries().len(), 347);
     }
 }

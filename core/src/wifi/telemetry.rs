@@ -134,9 +134,10 @@ impl Sequencer {
         }
     }
 
-    /// The device's next seq is behind ours: it started over.
+    /// The device's next seq is behind the last one taken: it started over.
+    /// Equal is not: that push may have come between the read and now.
     pub fn restarted(&self, device_next: u16) -> bool {
-        self.next.is_some_and(|n| device_next != n && device_next.wrapping_sub(n) >= 0x8000)
+        self.next.is_some_and(|n| device_next.wrapping_sub(n.wrapping_sub(1)) >= 0x8000)
     }
 
     pub fn reset(&mut self) {
@@ -243,11 +244,11 @@ impl Telemetry {
         self.active
     }
 
-    /// Subscribed, and a push heard within the last second.
+    /// Subscribed, and a push heard lately (BLE pushes slower, so waits longer).
     pub fn is_live(&self, now: Duration) -> bool {
         self.active.is_some()
             && matches!(self.epoch, Epoch::Known(_))
-            && self.last_push.is_some_and(|t| now.saturating_sub(t) < Duration::from_secs(1))
+            && self.last_push.is_some_and(|t| now.saturating_sub(t) < self.tuning.telemetry_stall_after)
     }
 
     /// A display read of `id`/`w_value` was asked for. False when telemetry
@@ -276,7 +277,8 @@ impl Telemetry {
         let section = section_of(id)?;
         let key = (id, if section == RTA_BANDS { w_value } else { 0 });
         let e = self.cache.get(&key)?;
-        let max_age = Duration::from_secs(1) + if e.slow { self.tuning.telemetry_interval * 4 } else { Duration::ZERO };
+        let slow = self.tuning.telemetry_interval * self.tuning.telemetry_slow_divider as u32;
+        let max_age = self.tuning.telemetry_stall_after + if e.slow { slow } else { Duration::ZERO };
         if now.saturating_sub(e.at) > max_age {
             return None;
         }
@@ -300,6 +302,7 @@ impl Telemetry {
     pub fn on_claim(&mut self) {
         self.forget_subscription();
         self.retry_at = None;
+        self.backoff = 0;
     }
 
     fn wanted(&self) -> Option<Subscription> {
@@ -428,6 +431,11 @@ impl Telemetry {
             Step::Unsubscribe => {
                 if status == VcStatus::Ok {
                     self.forget_subscription();
+                } else if refused_for_good {
+                    self.support = Support::Unsupported;
+                    self.forget_subscription();
+                } else {
+                    self.back_off(now);
                 }
             }
             Step::ReadState => {
@@ -734,6 +742,31 @@ mod tests {
         assert!(!s.accept(0xFFFF));
         assert!(s.restarted(0x0001 + 0x9000));
         assert!(!s.restarted(1));
+        assert!(!s.restarted(0), "push 0 came after the read that named it next");
+        assert!(s.restarted(0xFFFF));
+    }
+
+    /// Bluetooth pushes every 250 ms and may pause over a second.
+    #[test]
+    fn a_push_stays_good_for_the_links_own_stall_time() {
+        let mut t = Telemetry::new(Tuning { telemetry_interval: ms(60), ..crate::ble::tuning() });
+        live(&mut t, ms(0));
+        t.on_push(ms(10), &push(0, 5, &[(1, vec![1])]));
+        assert_eq!(t.cached(ms(1400), true, levels(), 0), Some(vec![1]));
+        assert_eq!(t.cached(ms(1600), true, levels(), 0), None);
+    }
+
+    #[test]
+    fn a_lost_unsubscribe_waits_before_the_next() {
+        let mut t = Telemetry::new(Tuning::default());
+        live(&mut t, ms(0));
+        t.on_push(ms(50), &push(0, 5, &[(1, vec![1])]));
+        assert_eq!(t.evaluate(ms(1500), true, 1), Some(Step::Unsubscribe));
+        t.on_result(ms(1500), &Step::Unsubscribe, Err(VcStatus::Timeout));
+        assert_eq!(t.evaluate(ms(1750), true, 1), None);
+        assert_eq!(t.evaluate(ms(2000), true, 1), Some(Step::Unsubscribe));
+        t.on_result(ms(2000), &Step::Unsubscribe, Ok((VcStatus::VcUnknown, vec![])));
+        assert_eq!((t.active(), t.support()), (None, Support::Unsupported));
     }
 
     #[test]

@@ -75,7 +75,7 @@ Item {
                         Text {
                             textFormat: Text.PlainText
                             anchors.verticalCenter: parent.verticalCenter
-                            text: bridge.channelName(parent.parent.app)
+                            text: (bridge.namesRevision, bridge.channelName(parent.parent.app))
                             font.pixelSize: 11
                             font.weight: Font.DemiBold
                             color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)
@@ -121,6 +121,9 @@ Item {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: options.toggleBelow(gear)
+                ToolTip.visible: containsMouse && !options.visible
+                ToolTip.delay: 600
+                ToolTip.text: "Spectrum strip options"
             }
         }
 
@@ -210,6 +213,9 @@ Item {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: strip.app.rtaBarColumns = tile.cols
+                            ToolTip.visible: containsMouse
+                            ToolTip.delay: 600
+                            ToolTip.text: tile.cols === 1 ? "Stack the channels in one column" : "Lay the channels out in up to " + tile.cols + " columns"
                         }
                     }
                 }

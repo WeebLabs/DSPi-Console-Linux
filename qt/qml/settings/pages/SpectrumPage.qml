@@ -54,10 +54,19 @@ SettingsPage {
         SettingsSegmentedRow {
             title: "Transform Size"
             detail: "Larger transforms resolve lower bands but refresh each channel less often."
-            options: ["256", "512", "1024"]
-            controlWidth: 210
-            value: app ? app.rtaFftOrder - 8 : 2
-            onChosen: app.rtaFftOrder = index + 8
+            // The sizes this device takes (256 to 1024 until it has said); a
+            // stored size outside them shows as the nearest
+            readonly property bool known: rta.supported && rta.orderMax >= rta.orderMin && rta.orderMin > 0
+            readonly property int first: known ? rta.orderMin : 8
+            readonly property int last: known ? rta.orderMax : 10
+            options: {
+                var sizes = []
+                for (var o = first; o <= last; o++) sizes.push(String(1 << o))
+                return sizes
+            }
+            controlWidth: Math.max(1, options.length) * 70
+            value: Math.max(first, Math.min(last, app ? app.rtaFftOrder : 10)) - first
+            onChosen: app.rtaFftOrder = index + first
         }
         SettingsChoiceRow {
             title: "Averaging"

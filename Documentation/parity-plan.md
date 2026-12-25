@@ -1,5 +1,62 @@
 # DSPi Console Linux — Parity Plan
 
+## Update to v1.1.7 Beta 4 (started 2026-12-25)
+
+Goal: full parity with the macOS Console at `release/v1.1.7` (eab86e7) on
+firmware **v1.1.7-beta4** (wire format V42, `DSPi` 309cfdc), with DSPi Link
+2f3b7af. Requirements: `update-requirements.md`, binding. Gap analyses with
+file and line on both sides are in `gaps-1.1.7-beta4/`: `A-protocol-link.md`,
+`B-saving-presets-outputs.md`, `C-tone-links-automations.md`, `D-wireless.md`,
+`E-residual-ui.md`.
+
+Where Linux stood: it matched beta 3 (V38). Beta 4 renumbered and removed
+commands, reordered the bulk format and moved saving into the device, so the
+beta 3 build cannot complete its first read of a beta 4 board.
+
+| Phase | Scope | Depends on | State |
+|---|---|---|---|
+| 1 | **Core on V42.** Registry, bulk format, notifications 0x15-0x18, commands, preset directory, preset files, Control Surfaces records (caps v30) and nouns 94-115, backup and Link on the new ids; core API for tone, links, output count, saving, preset options and undo, erase, LED, source masks; the hub refuses a control client's bulk write that rewires the board; repeated writes coalesced; compatibility banners | - | Done; board tests pass |
+| 2 | **Saving, presets, outputs.** Settings save themselves (save bar, Keep / Discard, Undo, Save Now), Preset Options, Undo Save / Clear, Save Preset, Reset Sound, Erase Device, output count and switch, pin planner, number fields send only what was typed | 1 | Done; tried on the board |
+| 3 | **Tone and channel links.** Tone window (Standard, Quad 33, Quad 34), loudness bass-only, link pop-up on the channel page, moving one channel of a link alone, sidebar tint | 1 | Done; tried on the board |
+| 4 | **Control Surfaces and automations.** Channel checklist in place of groups, display page labels, new nouns; the Macros page becomes Automations with triggers, conditions, actions and the pause switch | 1, 3 | Done; tried on the board, without real buttons, remote or display |
+| 5 | **Wireless inputs.** Wi-Fi Inputs section (AirPlay, VBAN with stream name, Auto Switch), source masks in the picker, wireless statistics, codec names | 1 | Done; tried on the board except playing over AirPlay, VBAN or Bluetooth |
+| 6 | **Links to the board.** Bluetooth LE control over BlueZ; USB over Wi-Fi over Bluetooth; losing USB is a disconnect; the awaited board; auto-connect when idle; per-link timeouts and poll limits | 1, 5 | Done against a fake device and a stand-in for BlueZ; never on a real Bluetooth radio |
+| 7 | **Backup.** macOS `.dspibackup` schema 2 written, both formats read; preset options, own wiring, automations, wireless sources; a stopped restore puts things back | 2, 3, 4, 5 | Done; tried on the board, not with a file from a real macOS Console |
+| 8 | **Older gaps and look.** Everything in `E-residual-ui.md` | 2-6 | Done; tried on the board |
+| 9 | **Finish.** Independent review against macOS, renders of every changed screen, board sweep, What's New, README, packaging metadata | all | Done; the list below still needs hands or hardware |
+
+### Decisions
+
+- **Bluetooth LE** gets a real Linux transport (BlueZ over D-Bus, using the
+  `zbus` dependency the core already has), not only recognition in Link.
+- **USB to Wi-Fi failover is removed**, as macOS did: a board that drops off USB
+  has lost power.
+- **Backups** use the macOS schema so files move between the two Consoles. The
+  existing choice of which sections to restore stays: it is an addition, not a
+  difference in behaviour, and everything is ticked by default.
+- **aptX streams are named as aptX** in Statistics (macOS too, since b7bec47).
+- **BLE control during Wi-Fi audio** follows the firmware (849b339, it stays
+  on), not the older sentence in the Link specification.
+- **New Token** leaves Wi-Fi control off when only Bluetooth control is on (macOS
+  too, since 721c7a7).
+- The board LED mode and the AAC / aptX switches have no UI on macOS, so none
+  here; the core can set the LED.
+
+### Awaiting owner testing (beta 4)
+
+- Bluetooth: control over a real radio, and playing over it.
+- Playing over AirPlay and VBAN; Wi-Fi control of a real board.
+- A physical display, IR remote, buttons and knobs.
+- An RP2040 board, and a board still on 1.1.6.
+- Backup files exchanged with a real macOS Console.
+- On a real desktop: drags and animations with the GPU renderer, the tray, the
+  system keyring, sleep and wake.
+- DSPi Link between two machines.
+- The AppImage (built up to the packing step offline); the `.deb` and `.rpm`
+  build, install and start in their containers.
+
+---
+
 ## Update to v1.1.7 Beta 3 (started 2026-12-20)
 
 Goal: complete feature parity with the macOS and Windows Consoles at
@@ -95,7 +152,7 @@ References (cloned for comparison):
 | 7 | Settings: inputs (S/PDIF ×4, I2S multichannel, ADAT, clock modes), outputs (types, I2S/MCK, ADAT out), DAC hardware mute, LG Sound Sync, UART/I2C control | Pages Overview (GPIO map by role), Inputs (S/PDIF count/pins + LG Sound Sync, I2S input clock mode with confirm/lock status/channels/data pins, ADAT input with free-running warning and lock status), Outputs (slot type + pin, ADAT output with state), I2S Configuration (BCK, unified/split, slave BCK, MCK on/pin/multiplier, input rate), Global Parameters gains External Mute Control (staged, read back, test pulse), Control Interfaces (UART/I2C drafts with Apply, live/inactive pills). Pin pickers list only free pins (`pinOwners`). Hardware edits in independent mode raise the save bar (Save = Save Output Config). Done, untested on hardware |
 | 8 | Control Surfaces + IR remote; presets "Copy to…", "Save as default", preset files | Done, untested on hardware: preset right-click menu; File menu Import/Export Device Configuration (`.dspipreset`, shared with macOS/Windows; volume and hardware options) and Import/Export Filters (REW/AutoEQ text, channel picker); Control Surfaces (core `cs.rs`, `CsController`): Control Surfaces page (controls, IR remote with learn flow, display with dashboard pages), Channel Groups, Macros (run/stop), Auxiliary Outputs (live switch and level); Save/Revert on the Settings save bar; live CS pins in the pin map |
 | 9 | Firmware updater (bootloader + UF2 install), onboarding, What's New | Done, untested on hardware: Firmware Update window (bundled 1.1.6-beta4 UF2s; restart into BOOTSEL, udisks mount of the RPI-RP2/RP2350 drive, chunked synced write, version check on return), version-mismatch banner, Getting Started wizard (first launch for new users; Help), What's New (once after an update; Help), Help menu. The macOS basics tour and first-open hints are switched off in its 1.1.6 build, so they are not ported |
-| 10 | AutoEQ, and the gaps a README audit found | AutoEQ done (untested on hardware): browser (Ctrl+Shift+B), favourites in the menu, apply to inputs 1-2, Update Database (rebuild from GitHub, import, reset); app menu regrouped as Device / File / AutoEQ / Effects / Tools / Help submenus (Save Master Volume and Save Output Config always listed, as on macOS). Unsaved changes done (core `presetdiff.rs` baseline and diff, macOS wording; preset `*`; Save/Discard/Cancel before a preset switch, Copy to and closing the window); Commit / Revert / Factory Reset confirm and report as on macOS; empty preset slots selectable, failed loads reported. Device switching done in the existing footer status (layout kept): a menu of DSPis when several are attached, right-click to rescan and reconnect, the last connection error in the tooltip, "No Devices" in red; switching asks about unsaved Settings and preset changes. Dashboard: fixed output pairs, delays, dashes for unused bands, and the layout gear (Auto or 1-3 cards per row, remembered); cards refresh in place instead of being rebuilt. Window-opening shortcuts work from any window (Ctrl+Shift+M closes the Matrix from its own window); Ctrl+Q quits, and closing the main window quits, after the unsaved-changes prompt. On-graph PEQ editing is off while the XO tab is open. Not done by choice: separate C0/C1 CPU bars (the footer layout stays as it is). |
+| 10 | AutoEQ, and the gaps a README audit found | AutoEQ done (untested on hardware): browser (Ctrl+Shift+B), favourites in the menu, apply to inputs 1-2, Update Database (rebuild from GitHub, import, reset); app menu regrouped as Device / File / AutoEQ / Effects / Tools / Help submenus (Save Master Volume and Save Output Config always listed, as on macOS). Unsaved changes done (core `presetdiff.rs` baseline and diff, macOS wording; a save icon by the preset name where macOS shows `*`; Save/Discard/Cancel before a preset switch, Copy to and closing the window); Commit / Revert / Factory Reset confirm and report as on macOS; empty preset slots selectable, failed loads reported. Device switching done in the existing footer status (layout kept): a menu of DSPis when several are attached, right-click to rescan and reconnect, the last connection error in the tooltip, "No Devices" in red; switching asks about unsaved Settings and preset changes. Dashboard: fixed output pairs, delays, dashes for unused bands, and the layout gear (Auto or 1-3 cards per row, remembered); cards refresh in place instead of being rebuilt. Window-opening shortcuts work from any window (Ctrl+Shift+M closes the Matrix from its own window); Ctrl+Q quits, and closing the main window quits, after the unsaved-changes prompt. On-graph PEQ editing is off while the XO tab is open. Not done by choice: separate C0/C1 CPU bars (the footer layout stays as it is). |
 
 ## Notes
 

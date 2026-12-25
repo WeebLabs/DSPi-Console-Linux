@@ -164,7 +164,8 @@ void PeqEditorItem::reload() {
     if (!m_bridge->channelBands(m_channel, bands, xover, &nx)) return;
     float offset = m_bridge->channelGainOffset(m_channel);
     QColor color(m_bridge->channelColor(m_channel));
-    bool same = std::memcmp(bands, m_bands, sizeof(bands)) == 0 && nx == m_xoverCount
+    const bool flat = m_bridge->channelEqBypassed(m_channel);
+    bool same = flat == m_flat && std::memcmp(bands, m_bands, sizeof(bands)) == 0 && nx == m_xoverCount
                 && std::memcmp(xover, m_xover, sizeof(FilterParams) * nx) == 0
                 && offset == m_offset && color == m_channelColor;
     if (same) return;
@@ -173,6 +174,7 @@ void PeqEditorItem::reload() {
     m_xoverCount = nx;
     m_offset = offset;
     m_channelColor = color;
+    m_flat = flat;
     for (int b = 0; b < BANDS_PER_CHANNEL; b++) {
         recomputeBand(b);
         if (!isEditable(b) && m_selected[b]) { m_selected[b] = false; emit selectionChanged(); kickEase(); }
@@ -199,6 +201,10 @@ void PeqEditorItem::recomputeBand(int b) {
 }
 
 void PeqEditorItem::recomputeCombined() {
+    if (m_flat) {                        // Bypass Master EQ: no band acts
+        std::fill_n(m_combined, MAGNITUDE_POINTS, 0.0);
+        return;
+    }
     FilterParams all[BANDS_PER_CHANNEL + MAX_XOVER_BANDS];
     int n = 0;
     for (int b = 0; b < BANDS_PER_CHANNEL; b++) all[n++] = m_bands[b];
@@ -947,6 +953,11 @@ void PeqEditorItem::setListHovered(int band) {
     update();
 }
 
+bool PeqEditorItem::hasBands() const {
+    for (int b = 0; b < BANDS_PER_CHANNEL; b++) if (isEditable(b)) return true;
+    return false;
+}
+
 void PeqEditorItem::selectAll() {
     for (int b = 0; b < BANDS_PER_CHANNEL; b++) m_selected[b] = isEditable(b);
     emit selectionChanged();
@@ -1119,13 +1130,16 @@ void PeqEditorItem::mouseMoveEvent(QMouseEvent *e) {
     }
     if (m_mode == PressEmpty && QLineF(p, m_pressPos).length() > kDragSlop) {
         m_mode = Marquee;
-        m_marqueeAdd = (m_pressMods & Qt::ShiftModifier) != 0;
+        // Shift adds to what was selected as the drag began; a band the
+        // rectangle leaves again goes back to that
+        const bool add = (m_pressMods & Qt::ShiftModifier) != 0;
+        for (int b = 0; b < BANDS_PER_CHANNEL; b++) m_marqueeBase[b] = add && m_selected[b];
     }
     if (m_mode == Marquee) {
         m_marquee = QRectF(m_pressPos, p).normalized();
         bool before[BANDS_PER_CHANNEL];
         std::memcpy(before, m_selected, sizeof(before));
-        if (!m_marqueeAdd) std::memset(m_selected, 0, sizeof(m_selected));
+        std::memcpy(m_selected, m_marqueeBase, sizeof(m_selected));
         int first = -1;                   // the lowest in frequency inside becomes the anchor
         for (int b = 0; b < BANDS_PER_CHANNEL; b++)
             if (isEditable(b) && m_marquee.contains(dotPos(b))) {
@@ -1342,13 +1356,8 @@ void PeqEditorItem::keyPressEvent(QKeyEvent *e) {
 void PeqEditorItem::paint(QPainter *p) {
     if (!m_active || width() < 10 || height() < 10) return;
     p->setRenderHint(QPainter::Antialiasing);
-#ifdef Q_OS_MACOS
-    // Global EQ bypass dims the bands of input channels only (PeqGraphEditor
-    // dimAll; config.flat is set for inputs)
-    if (m_bridge->bypass() && m_bridge->isInputChannel(m_channel)) p->setOpacity(0.5);
-#else
-    if (m_bridge->bypass()) p->setOpacity(0.5);   // global EQ bypass
-#endif
+    // Bypass Master EQ dims the bands of the inputs it covers
+    if (m_flat) p->setOpacity(0.5);
 
     // Lobes and outlines: plain bands first, lit ones on top
     for (int pass = 0; pass < 2; pass++)
@@ -1358,7 +1367,9 @@ void PeqEditorItem::paint(QPainter *p) {
             if ((lift > 0.01f) == (pass == 1)) drawBand(p, b, lift);
         }
 
-    // The channel's combined curve (the graph leaves it out while editing)
+    // The channel's combined curve (the graph leaves it out while editing).
+    // No brush: a lobe's gradient, left set, would fill it to its chord.
+    p->setBrush(Qt::NoBrush);
     QPainterPath curve = curvePath(m_combined, m_offset);
     if (m_showGlow) {
         QColor g = m_channelColor;
@@ -1543,7 +1554,8 @@ void PeqEditorItem::drawReadouts(QPainter *p) {
         } else {
             if (m_showFreqReadout) bottomPill(freqText(freqForX(m_pointer.x())));
             if (m_showLevelReadout) {
-                QString t = QString::asprintf("%+.1f dB", dbForY(m_pointer.y()));
+                // The gain a new band takes here (its curve sits on the channel's gain)
+                QString t = QString::asprintf("%+.1f dB", clampf(dbForY(m_pointer.y()) - m_offset, -kMaxGain, kMaxGain));
                 qreal w = p->fontMetrics().horizontalAdvance(t) + 12;
                 pill(QRectF(2, qBound(2.0, m_pointer.y() - 8, height() - 18), w, 16), t);
             }

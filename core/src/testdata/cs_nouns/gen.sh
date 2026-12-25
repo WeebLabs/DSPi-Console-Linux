@@ -20,6 +20,9 @@ echo 'typedef unsigned int uint; typedef unsigned int absolute_time_t;' > "$WORK
 echo '#define PICO_AUDIO_SPDIF_RING_BYTES 1' > "$WORK/stubs/pico/audio_spdif.h"
 : > "$WORK/stubs/pico.h"
 : > "$WORK/stubs/vc_core.h"
+mkdir -p "$WORK/stubs/hardware"
+echo "int gpio_get(unsigned);" > "$WORK/stubs/hardware/gpio.h"
+echo "unsigned time_us_32(void);" > "$WORK/stubs/hardware/timer.h"
 
 gen() { # flags build
     gcc -E $1 -I"$WORK/stubs" -I"$FW" "$FW/control_surfaces_nouns.c" -o "$WORK/pre.c"

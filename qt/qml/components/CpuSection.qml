@@ -49,14 +49,15 @@ Item {
                                      || (deviceCount > 0 && !connected && linked)
     // A remote board the session is still reaching, or has lost
     readonly property bool remoteWaiting: bridge.isRemote && !connected
-    // Wi-Fi (macOS ConnectionStatusIndicator): the link's liveness and
-    // access problems are this computer's own link to the device
+    // Wi-Fi or Bluetooth (macOS ConnectionStatusIndicator): the link's
+    // liveness and access problems are this computer's own link to the device
     readonly property var wifiStatus: wifi.status
-    readonly property bool ownWifi: wifiStatus.link === "wifi"
+    readonly property bool ownWifi: wifiStatus.link === "wifi" || wifiStatus.link === "ble"
     readonly property bool wifiLost: ownWifi && ((wifiStatus.access_problem || "") !== "" || wifiStatus.liveness === "offline")
     readonly property bool wifiSlow: ownWifi && wifiStatus.liveness === "degraded"
-    // Reaching a board over Wi-Fi (a pick, or USB just left)
-    readonly property bool wifiWaiting: !connected && ((wifiStatus.connecting || "") !== "" || (wifiStatus.failing_over || "") !== "")
+    readonly property bool glyphShown: connected || ownWifi ? bridge.deviceLink !== "usb" : false
+    // Reaching a board over the air (a pick, or its other link)
+    readonly property bool wifiWaiting: !connected && ((wifiStatus.connecting || "") !== "" || wifiStatus.moving === true)
     readonly property string wifiHost: (wifiStatus.wifi_host || "").split(":")[0]
 
     // macOS deviceTitle: a board's own name once read, unless it is reached
@@ -96,7 +97,7 @@ Item {
             width: parent.width * Math.min(1, Math.max(0, cpuRoot.load / 100))
             height: parent.height
             radius: 2
-            color: isMacOS ? (cpuRoot.load > 90 ? MacColors.red : MacColors.blue) : cpuRoot.load > 80 ? "#ff9f0a" : "#0a7cff"
+            color: isMacOS ? (cpuRoot.load > 90 ? MacColors.red : MacColors.blue) : cpuRoot.load > 90 ? "#ff453a" : "#0a7cff"
         }
     }
 
@@ -150,14 +151,14 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             // The board's name, else the short name of the Windows Console:
             // "DSPi (last 8 of the serial)"; a long name is cut to fit
-            readonly property real room: cpuRoot.width - cpuRoot.fixedLeft - 28 - 18 - (cpuRoot.ownWifi ? 18 : 0)
+            readonly property real room: cpuRoot.width - cpuRoot.fixedLeft - 28 - 18 - (cpuRoot.glyphShown ? 18 : 0)
             width: Math.min(implicitWidth, Math.max(40, room))
             elide: Text.ElideRight
             text: {
                 if (cpuRoot.placeholder) return "Select Device"
                 if (cpuRoot.remoteWaiting)
                     return (cpuRoot.linkSelection.error || "") !== "" ? "Offline" : "Connecting…"
-                if (cpuRoot.wifiWaiting) return "Connecting…"
+                if (cpuRoot.wifiWaiting || bridge.connecting) return "Connecting…"
                 if (!cpuRoot.connected)
                     return cpuRoot.deviceCount > 0 ? "Disconnected"
                          : cpuRoot.noAccess ? "No Permission" : "No Devices"
@@ -169,12 +170,14 @@ Item {
                  : cpuRoot.deviceCount === 0 ? "#ff453a" : Qt.rgba(1, 1, 1, 0.45)
         }
 
-        // The board is reached over Wi-Fi (macOS linkGlyph): slashed when the
-        // link is lost, with a mark when it is slow
+        // The board is reached over Wi-Fi or Bluetooth, from here or from its
+        // hub (macOS linkGlyph): slashed when this computer's link is lost,
+        // with a mark when Wi-Fi is slow
         Icon {
-            visible: cpuRoot.ownWifi
+            visible: cpuRoot.glyphShown
             anchors.verticalCenter: parent.verticalCenter
-            name: cpuRoot.wifiLost ? "wifi-slash" : cpuRoot.wifiSlow ? "wifi-exclamation" : "wifi"
+            name: bridge.deviceLink === "ble" ? (cpuRoot.wifiLost ? "bluetooth-slash" : "bluetooth")
+                  : cpuRoot.wifiLost ? "wifi-slash" : cpuRoot.wifiSlow ? "wifi-exclamation" : "wifi"
             size: 12
             color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
         }
@@ -183,12 +186,13 @@ Item {
         ToolTip.delay: 500
         ToolTip.text: cpuRoot.ownWifi
                       ? ((wifiStatus.access_message || "") !== "" ? wifiStatus.access_message
-                         : wifiStatus.liveness === "offline" ? (wifi.strings.wifi_lost || "")
-                         : wifiStatus.liveness === "degraded" ? (wifi.strings.wifi_slow || "")
-                         : (cpuRoot.boardName !== "" ? cpuRoot.boardName + "\n" : "") + "Connected over Wi-Fi · Serial " + bridge.selectedSerial)
-                        + (cpuRoot.wifiHost !== "" ? "\nReached over Wi-Fi (" + cpuRoot.wifiHost + ")" : "\nReached over Wi-Fi")
+                         : (wifiStatus.liveness_message || "") !== "" ? wifiStatus.liveness_message
+                         : (cpuRoot.boardName !== "" ? cpuRoot.boardName + "\n" : "")
+                           + (bridge.onBluetooth ? "Connected over Bluetooth" : "Connected over Wi-Fi") + " · Serial " + bridge.selectedSerial)
+                        + (bridge.onBluetooth ? "\nReached over Bluetooth. Meters update 4 times a second."
+                           : cpuRoot.wifiHost !== "" ? "\nReached over Wi-Fi (" + cpuRoot.wifiHost + ")" : "\nReached over Wi-Fi")
                         + (cpuRoot.pickable ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
-                      : cpuRoot.wifiWaiting ? "Connecting over Wi-Fi…"
+                      : cpuRoot.wifiWaiting || bridge.connecting && !bridge.isRemote ? "Connecting…"
                       : cpuRoot.remoteWaiting
                       ? ((cpuRoot.linkSelection.error || "") !== "" ? cpuRoot.linkSelection.error
                          : "Connecting to " + (bridge.remoteHubName || "the hub") + "…")
@@ -198,6 +202,8 @@ Item {
                         // A board with several routes: say which one is in use (macOS "Reached …")
                         + (cpuRoot.linkEntry && (cpuRoot.linkEntry.routes || []).length > 1 ? "\nReached " + bridge.routeLabel
                            : bridge.isRemote ? "\nReached " + bridge.routeLabel : "")
+                        + (cpuRoot.glyphShown ? "\n" + (bridge.remoteHubName || "The hub") + " reaches this device over "
+                                                + (bridge.deviceLink === "ble" ? "Bluetooth" : "Wi-Fi") : "")
                         + (cpuRoot.pickable ? "\nClick to switch device. Right-click to reconnect." : "\nRight-click to reconnect.")
                       : cpuRoot.noAccess ? "A DSPi is connected, but this app isn't allowed to open it.\nClick to install its udev rule."
                       : (bridge.connectionError || wifiStatus.error || "Not connected. Right-click the device name to retry.")

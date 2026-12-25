@@ -6,11 +6,13 @@ import "components"
 import "settings"
 
 // Settings: a translucent sidebar of grouped pages, page content on the
-// right, Back/Forward history, search, and a save bar for draft changes.
+// right, Back/Forward history, search, and at the foot of the device pages
+// what the device is doing about the changes.
 //
 // To add a page: write settings/pages/<Name>Page.qml (a SettingsPage built
 // from SettingsSection and the Settings*Row components) and add one entry
-// to `groups` below.
+// to `groups` below (stored: its changes are stored on the device; wiring:
+// a preset with its own wiring holds them; noUndo: they have no undo step).
 AppWindow {
     id: settingsWindow
     title: "Settings"
@@ -44,7 +46,8 @@ AppWindow {
 
     // ── Page registry ──
     // id: stable key (history, deep links); icon: Icon name; tint: tile colour;
-    // keywords: extra search terms; needsDevice: hidden while disconnected.
+    // keywords: extra search terms; needsDevice: hidden while disconnected,
+    // unless `offline` says what the page would hold (shown instead of it).
     readonly property var groups: [
         { title: "Application", pages: [
             { id: "about", title: "About", icon: isMacOS ? "gear" : "info", tint: isMacOS ? "#646971" : "#8e8e93",
@@ -63,29 +66,32 @@ AppWindow {
               source: "settings/pages/SpectrumPage.qml", keywords: "rta fft spectrum analyser analyzer bars peak hold smoothing floor ceiling transform averaging decay" }
         ]},
         { title: "System", pages: [
-            { id: "overview", title: "Overview", icon: isMacOS ? "chip-fill" : "pins", tint: isMacOS ? "#627080" : "#636366", needsDevice: true,
+            { id: "overview", title: "Overview", icon: isMacOS ? "chip-fill" : "pins", tint: isMacOS ? "#627080" : "#636366", needsDevice: true, stored: true,
+              offline: "Pin assignments live on the device. Connect a DSPi to see which GPIOs are in use.",
               source: "settings/pages/OverviewPage.qml", keywords: "gpio pins map assignments in use free" },
-            { id: "inputs", title: "Inputs", icon: "input", tint: "#04856f", needsDevice: true,
-              source: "settings/pages/InputsPage.qml", keywords: "spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv source names rename label" },
-            { id: "outputs", title: "Outputs", icon: isMacOS ? "connector" : "output", tint: isMacOS ? "#0278c7" : "#34c759", needsDevice: true,
-              source: "settings/pages/OutputsPage.qml", keywords: "pins gpio spdif i2s pwm adat optical type reset" },
-            { id: "i2s", title: "I2S Configuration", icon: isMacOS ? "waveform" : "clock", tint: "#ba3822", needsDevice: true,
+            { id: "inputs", title: "Inputs", icon: "input", tint: "#04856f", needsDevice: true, stored: true, wiring: true,
+              source: "settings/pages/InputsPage.qml", keywords: "spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv source names rename label bluetooth airplay vban voicemeeter auto switch" },
+            { id: "outputs", title: "Outputs", icon: isMacOS ? "connector" : "output", tint: isMacOS ? "#0278c7" : "#34c759", needsDevice: true, stored: true, wiring: true,
+              offline: "Output types and pins are stored on the device. Connect a DSPi to view and change them.",
+              source: "settings/pages/OutputsPage.qml", keywords: "pins gpio spdif i2s pwm adat optical type reset count enable main" },
+            { id: "i2s", title: "I2S Configuration", icon: isMacOS ? "waveform" : "clock", tint: "#ba3822", needsDevice: true, stored: true, wiring: true,
+              offline: "I2S clocks and pins are stored on the device. Connect a DSPi to view and change them.",
               source: "settings/pages/I2SPage.qml", keywords: "bck lrclk bit clock mck master clock multiplier sample rate split unified" },
-            { id: "global", title: "Global Parameters", icon: isMacOS ? "drive" : "globe", tint: isMacOS ? "#807701" : "#ff9f0a", needsDevice: true,
-              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset master volume hardware independent dac mute amplifier pop device name board latency buffer delay target" }
+            { id: "global", title: "Global Parameters", icon: isMacOS ? "drive" : "globe", tint: isMacOS ? "#807701" : "#ff9f0a", needsDevice: true, stored: true,
+              offline: "Startup and volume settings are stored on the device. Connect a DSPi to view and change them.",
+              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset power on volume dac mute amplifier pop device name board latency buffer delay target saving save" }
         ]},
         { title: "Control", pages: [
-            { id: "surfaces", title: "Control Surfaces", icon: isMacOS ? "dial" : "cs-pot", tint: "#8354a0", needsDevice: true, needs: "cs",
+            { id: "automations", title: "Automations", icon: "bolt", tint: "#9e528d", needsDevice: true, stored: true, needs: "automations",
+              source: "settings/pages/AutomationsPage.qml", keywords: "automation macro sequence steps actions triggers conditions when if run delay control surfaces" },
+            { id: "wireless", title: "Wireless", icon: "wifi", tint: "#7e62a8", needsDevice: true, stored: true, noUndo: true, needs: "wireless",
+              source: "settings/pages/WirelessPage.qml", keywords: "wifi wi-fi wlan network ssid password join radio udp control token open mode port reset bluetooth ble country region" },
+            { id: "surfaces", title: "Control Surfaces", icon: isMacOS ? "dial" : "cs-pot", tint: "#8354a0", needsDevice: true, stored: true,
+              offline: "Control surfaces are stored on the device. Connect a DSPi to view and configure its wired controls.", needs: "cs",
               source: "settings/pages/ControlSurfacesPage.qml", keywords: "buttons switches knobs potentiometer fader encoder led ir remote receiver learn display oled lcd gpio bindings" },
-            { id: "control", title: "Control Interfaces", icon: "chip", tint: "#8f60ad", needsDevice: true,
+            { id: "control", title: "Control Interfaces", icon: "chip", tint: "#8f60ad", needsDevice: true, stored: true, noUndo: true,
               source: "settings/pages/ControlInterfacesPage.qml", keywords: "uart serial i2c target microcontroller baud address" },
-            { id: "wireless", title: "Wireless", icon: "wifi", tint: "#7e62a8", needsDevice: true, needs: "wireless",
-              source: "settings/pages/WirelessPage.qml", keywords: "wifi wi-fi wlan network ssid password join radio udp control token open mode port reset bluetooth" },
-            { id: "groups", title: "Channel Groups", icon: "group", tint: "#6c64b7", needsDevice: true, needs: "groups",
-              source: "settings/pages/ChannelGroupsPage.qml", keywords: "group zone stereo pair members control surfaces" },
-            { id: "macros", title: "Macros", icon: "list-number", tint: "#9e528d", needsDevice: true, needs: "macros",
-              source: "settings/pages/MacrosPage.qml", keywords: "macro sequence steps fire run delay control surfaces" },
-            { id: "aux", title: "Auxiliary Outputs", icon: "power", tint: "#7a5aac", needsDevice: true, needs: "aux",
+            { id: "aux", title: "Auxiliary Outputs", icon: "power", tint: "#7a5aac", needsDevice: true, stored: true, needs: "aux",
               source: "settings/pages/AuxOutputsPage.qml", keywords: "aux relay trigger amplifier lamp fan dimmer pwm gpio output" }
         ]}
     ]
@@ -100,11 +106,10 @@ AppWindow {
     function featureAvailable(need) {
         switch (need) {
         case "cs": return controlSurfaces.supported
-        case "groups": return controlSurfaces.hasGroups
-        case "macros": return controlSurfaces.hasMacros
+        case "automations": return controlSurfaces.hasAutomations
         case "aux": return controlSurfaces.hasAux
-        // A board with a radio, over USB or Wi-Fi (not through a hub)
-        case "wireless": return bridge.radioPresent && !bridge.isRemote
+        // A board with a radio, however it is reached (read-only off USB)
+        case "wireless": return bridge.radioPresent
         default: return true
         }
     }
@@ -112,6 +117,7 @@ AppWindow {
     // poll (the meters), and the sidebar shouldn't re-run with it
     readonly property bool deviceConnected: bridge.connected
     function pageAvailable(page) {
+        if (page && page.offline && !deviceConnected) return true
         return page && (!page.needsDevice || deviceConnected) && (!page.needs || featureAvailable(page.needs))
     }
     function matchesSearch(page) {
@@ -125,13 +131,13 @@ AppWindow {
     property int historyIndex: -1
     readonly property var currentPage: historyIndex >= 0 ? findPage(history[historyIndex]) : null
 
-    function navigate(id) {
+    function navigate(id, keepRemembered) {
         if (!findPage(id) || (currentPage && currentPage.id === id)) return
         var h = history.slice(0, historyIndex + 1)
         h.push(id)
         history = h
         historyIndex = h.length - 1
-        remembered.lastPage = id
+        if (!keepRemembered) remembered.lastPage = id
     }
     function goBack() { if (historyIndex > 0) { historyIndex--; remembered.lastPage = history[historyIndex] } }
     function goForward() { if (historyIndex < history.length - 1) { historyIndex++; remembered.lastPage = history[historyIndex] } }
@@ -144,7 +150,13 @@ AppWindow {
 
     // Reopen on the last page used; leave a device page if the device goes
     onVisibleChanged: {
-        if (visible && historyIndex < 0) navigate(remembered.lastPage)
+        if (visible && historyIndex < 0) {
+            // Macros became Automations
+            if (remembered.lastPage === "macros") remembered.lastPage = "automations"
+            // A page not there now (no device yet) stays the one remembered
+            if (pageAvailable(findPage(remembered.lastPage))) navigate(remembered.lastPage)
+            else navigate("about", true)
+        }
         if (visible) fitSidebar()
     }
 
@@ -164,7 +176,7 @@ AppWindow {
         target: bridge
         function onStatusChanged() {
             if (settingsWindow.currentPage && !settingsWindow.pageAvailable(settingsWindow.currentPage))
-                settingsWindow.navigate("about")
+                settingsWindow.navigate("about", true)
         }
     }
     Connections {
@@ -173,15 +185,9 @@ AppWindow {
             // Leave a Control page the new device doesn't have (once it has been read)
             if (controlSurfaces.loaded && settingsWindow.currentPage
                 && !settingsWindow.pageAvailable(settingsWindow.currentPage))
-                settingsWindow.navigate("about")
+                settingsWindow.navigate("about", true)
         }
     }
-
-    // Pending changes for the current device (asked about before a device switch)
-    readonly property bool hasPendingChanges: ctx.dirty || ctx.bluetoothDirty
-    function discardPending() { ctx.load(); ctx.clearNames(); ctx.btDraft = -1 }
-    // A rename from the sidebar supersedes any unsaved edit of that source
-    function dropSourceNameEdit(source) { ctx.dropSourceNameEdit(source) }
 
     SettingsContext {
         id: ctx
@@ -253,16 +259,15 @@ AppWindow {
                     }
                     Keys.onEscapePressed: text = ""
                 }
-                Text {
+                IconButton {
                     id: clearSearch
                     visible: search.text !== ""
                     anchors.right: parent.right
-                    anchors.rightMargin: 9
+                    anchors.rightMargin: 4
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "✕"
-                    font.pixelSize: 11
-                    color: Qt.rgba(1, 1, 1, 0.5)
-                    MouseArea { anchors.fill: parent; anchors.margins: -4; onClicked: search.text = "" }
+                    name: "win-close"
+                    size: 13
+                    onClicked: search.text = ""
                 }
             }
             Item { visible: !isMacOS; width: 1; height: isMacOS ? 0 : 8 }
@@ -354,28 +359,32 @@ AppWindow {
         Loader {
             id: pageLoader
             anchors.fill: parent
-            source: settingsWindow.currentPage ? settingsWindow.currentPage.source : ""
+            source: settingsWindow.currentPage && !offlinePage.visible ? settingsWindow.currentPage.source : ""
             onLoaded: item.ctx = ctx
+        }
+        DevicePlaceholder {
+            id: offlinePage
+            anchors.fill: parent
+            visible: !settingsWindow.deviceConnected && settingsWindow.currentPage !== null && !!settingsWindow.currentPage.offline
+            text: visible ? settingsWindow.currentPage.offline : ""
         }
     }
 
-    SettingsSaveBar {
+    PresetActions { id: presetActions }
+    // On the device pages only, while a device is there
+    readonly property bool barShown: currentPage !== null && currentPage.stored === true && deviceConnected && !offlinePage.visible
+    readonly property bool showsSaving: visible && barShown
+    DeviceSaveBar {
         id: saveBar
         anchors.left: sidebar.right
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: ctx.dirty ? 48 : 0
-        visible: height > 0
-        clip: true
-        Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-        canRevert: ctx.draftDirty || ctx.csDirty
-        onSave: ctx.save()
-        onRevert: ctx.revert()
-    }
-    Shortcut {
-        sequences: ["Return", "Enter"]
-        enabled: ctx.dirty && !search.activeFocus
-        onActivated: ctx.save()
+        anchors.bottomMargin: settingsWindow.barShown ? 0 : -height
+        visible: settingsWindow.barShown
+        offersUndo: !(settingsWindow.currentPage && settingsWindow.currentPage.noUndo)
+        wiringPage: !!settingsWindow.currentPage && settingsWindow.currentPage.wiring === true
+        presetTitle: presetActions.title(bridge.activePresetSlot)
+        onSavePresetRequested: presetActions.save()
     }
 
     // ── Titlebar (Linux draws its own) ──

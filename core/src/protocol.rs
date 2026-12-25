@@ -2,8 +2,8 @@
 //! encoding. The vendor commands themselves are in `registry` (generated
 //! from `protocol/dspi_commands.json`).
 //!
-//! Mirrors firmware `config.h` and `bulk_params.h` (wire format V38,
-//! firmware 1.1.7). All multi-byte fields are little-endian.
+//! Mirrors firmware `config.h` and `bulk_params.h` (wire format V42,
+//! firmware 1.1.7 beta 4). All multi-byte fields are little-endian.
 
 use crate::registry::{vc, VendorCommand};
 use crate::state::DspState;
@@ -236,54 +236,130 @@ pub const FLASH_ERR_CRC: u8 = 3;
 
 /// Wire format this core reads and writes. The firmware applies a bulk image
 /// only at its own version and full length.
-pub const WIRE_FORMAT_VERSION: u8 = 38;
+pub const WIRE_FORMAT_VERSION: u8 = 42;
+
+/// Header flag of a bulk SET: apply the preset options and the device sections
+/// (wiring, input, volumes, LG Sound Sync, DAC mute, limiter, decoding) too.
+/// Without it only the sound changes.
+pub const WIRE_FLAG_DEVICE: u32 = 1;
 
 // ═══════════════════════════════════════════════════════════════════
-// Bulk parameter wire format (WireBulkParams, V38)
+// Bulk parameter wire format (WireBulkParams, V42)
 // ═══════════════════════════════════════════════════════════════════
 
-/// sizeof(WireBulkParams) at V38.
-pub const BULK_PARAMS_SIZE: usize = 5920;
+/// sizeof(WireBulkParams) at V42.
+pub const BULK_PARAMS_SIZE: usize = 5692;
 
 pub const OFF_HEADER: usize = 0;
-pub const OFF_GLOBAL: usize = 16;
+/// Header flags (`WIRE_FLAG_*`), u32.
+pub const OFF_FLAGS: usize = 12;
+// Sound: what every preset stores
+pub const OFF_BYPASS: usize = 16;
+pub const OFF_LOUDNESS: usize = 20;
 pub const OFF_CROSSFEED: usize = 32;
-pub const OFF_LEGACY: usize = 48;
-pub const OFF_DELAYS: usize = 64;
-pub const OFF_CROSSPOINTS: usize = 128;
-pub const OFF_OUTPUTS: usize = 640;
-pub const OFF_PINS: usize = 736;
+pub const OFF_CROSSPOINTS: usize = 48;
+pub const OFF_OUTPUTS: usize = 560;
+pub const OFF_DELAYS: usize = 656;
+pub const OFF_PREAMP: usize = 720;
 pub const OFF_EQ: usize = 752;
-pub const OFF_CHANNEL_NAMES: usize = 3824;
-pub const OFF_I2S: usize = 4336;
-pub const OFF_LEVELLER: usize = 4352;
-pub const OFF_PREAMP: usize = 4372;
-pub const OFF_MASTER_VOLUME: usize = 4404;
-pub const OFF_INPUT_CONFIG: usize = 4420;
-pub const OFF_LG_SOUND_SYNC: usize = 4436;
-pub const OFF_USER_VOLUME: usize = 4452;
-pub const OFF_DAC_HW_MUTE: usize = 4468;
-pub const OFF_CROSSOVER: usize = 4484;
-pub const OFF_ADAT: usize = 5508;
-pub const OFF_PSYBASS: usize = 5516;
-pub const OFF_UPMIX: usize = 5540;
-pub const OFF_SUBHARM: usize = 5584;
-pub const OFF_TUBE: usize = 5620;
-pub const OFF_LIMITER: usize = 5668;
-/// Upmixer v2: profile 0's extension, profile 1's base, profile 1's extension.
-pub const OFF_UPMIX2: usize = 5764;
-pub const OFF_SPATIAL: usize = 5880;
-/// AC-3 / DTS decode config (plus-one fields).
-pub const OFF_DECODE: usize = 5912;
+/// Crossover bands, by output (not by channel).
+pub const OFF_CROSSOVER: usize = 3824;
+pub const OFF_CHANNEL_NAMES: usize = 4336;
+pub const OFF_LEVELLER: usize = 4848;
+pub const OFF_PSYBASS: usize = 4868;
+pub const OFF_SUBHARM: usize = 4892;
+pub const OFF_TUBE: usize = 4928;
+pub const OFF_SPATIAL: usize = 4976;
+/// Two upmixer profiles of `UPMIX_PROFILE_SIZE` bytes.
+pub const OFF_UPMIX: usize = 5008;
+pub const OFF_LINKS: usize = 5168;
+pub const OFF_TONE: usize = 5456;
+// The active preset's options and the device: applied with `WIRE_FLAG_DEVICE` only
+pub const OFF_PRESET_OPTIONS: usize = 5472;
+pub const OFF_WIRING: usize = 5476;
+pub const OFF_INPUT: usize = 5520;
+pub const OFF_MASTER_VOLUME: usize = 5524;
+pub const OFF_USER_VOLUME: usize = 5540;
+pub const OFF_LG_SOUND_SYNC: usize = 5556;
+pub const OFF_DAC_HW_MUTE: usize = 5572;
+pub const OFF_LIMITER: usize = 5588;
+/// AC-3 / DTS decode config.
+pub const OFF_DECODE: usize = 5684;
 
 pub(crate) const BAND_SIZE: usize = 16;
 const CROSSPOINT_SIZE: usize = 8;
 const OUTPUT_SIZE: usize = 12;
 const LIMITER_OUTPUT_SIZE: usize = 12;
-pub const UPMIX2_SIZE: usize = 116;
+pub const UPMIX_PROFILE_SIZE: usize = 80;
+/// The v1 part of an upmixer profile (UPMIX_CONFIG); the rest is UPMIX_CONFIG_EXT.
+pub const UPMIX_BASE_SIZE: usize = 44;
+/// `DspState::upmix_v2`: profile 0's extension and the whole of profile 1.
+pub const UPMIX2_SIZE: usize = 2 * UPMIX_PROFILE_SIZE - UPMIX_BASE_SIZE;
 pub const SPATIAL_PARAM_COUNT: usize = 7;
+pub const LINK_RECORD_SIZE: usize = 24;
 
-/// Input block switches (input_config.input_enable_p1 - 1, INPUT_ENABLE_*).
+/// WiringRecord (firmware wiring_record.h), 44 bytes, at `OFF_WIRING`.
+pub mod wiring {
+    pub const SIZE: usize = 44;
+    pub const OUTPUT_PINS: usize = 0;
+    pub const OUTPUT_TYPES: usize = 8;
+    pub const BCK_PIN: usize = 12;
+    pub const MCK_PIN: usize = 13;
+    pub const MCK_ENABLED: usize = 14;
+    pub const MCK_MULTIPLIER: usize = 15;
+    pub const SPDIF_RX_PIN: usize = 16;
+    pub const I2S_RX_PIN: usize = 17;
+    /// Rate encoding plus one, 0 = unset.
+    pub const I2S_RATE_P1: usize = 18;
+    pub const I2S_CHANNELS: usize = 19;
+    pub const I2S_RX_PIN_EXT: usize = 20;
+    pub const ADAT_OUT_ENABLED: usize = 23;
+    pub const ADAT_OUT_PIN: usize = 24;
+    /// Bits 1:0 S/PDIF count - 1, bit 2 S/PDIF on, bit 3 I2S on.
+    pub const INPUT_BLOCKS: usize = 25;
+    pub const SPDIF_RX_PIN_EXT: usize = 26;
+    pub const I2S_CLOCK_MODE: usize = 28;
+    pub const CLOCK_PIN_MODE: usize = 29;
+    pub const BCK_PIN_SLAVE: usize = 30;
+    /// 0xFF = unset.
+    pub const ADAT_IN_PIN: usize = 31;
+    pub const ADAT_IN_ENABLED: usize = 32;
+    pub const ADAT_IN_CLOCK_MODE: usize = 33;
+    pub const SPDIF_RX_PIN4: usize = 34;
+    pub const OUTPUT_PINS_R: usize = 35;
+    pub const PWM_LEVELS: usize = 39;
+    /// Bits 2:0 slot count, bit 7 main outputs switched off.
+    pub const OUTPUT_BLOCK: usize = 43;
+
+    pub const BLOCK_SPDIF_ON: u8 = 1 << 2;
+    pub const BLOCK_I2S_ON: u8 = 1 << 3;
+    pub const OUTPUT_BLOCK_COUNT: u8 = 0x07;
+    pub const OUTPUT_BLOCK_OFF: u8 = 0x80;
+    /// Offset of S/PDIF input `i`'s pin (0-3).
+    pub const fn spdif_pin(i: usize) -> usize {
+        match i { 0 => SPDIF_RX_PIN, 1 | 2 => SPDIF_RX_PIN_EXT + i - 1, _ => SPDIF_RX_PIN4 }
+    }
+}
+
+/// What the active preset brings back besides its sound (STORE.PRESET_RECALL).
+pub const PRESET_RECALL_INPUT: u8 = 0x01;
+pub const PRESET_RECALL_USER_VOLUME: u8 = 0x02;
+pub const PRESET_RECALL_MASTER_VOLUME: u8 = 0x04;
+pub const PRESET_RECALL_WIRING: u8 = 0x08;
+pub const PRESET_RECALL_ALL: u8 = 0x0F;
+
+/// Tone curves (DYN.TONE_MODE).
+pub const TONE_MODE_STANDARD: u8 = 0;
+pub const TONE_MODE_QUAD33: u8 = 1;
+pub const TONE_MODE_QUAD34: u8 = 2;
+// `dspi_set_tone_knob`
+pub const TONE_KNOB_BASS: u8 = 0;
+pub const TONE_KNOB_TREBLE: u8 = 1;
+pub const TONE_KNOB_TILT: u8 = 2;
+pub const TONE_RANGE_DB: f32 = 12.0;
+
+/// Input block switches of `DspState::input_enable_mask` (host side; the
+/// wiring record holds them as the block byte and the ADAT switch).
 pub const INPUT_ENABLE_SPDIF: u8 = 1 << 0;
 pub const INPUT_ENABLE_I2S: u8 = 1 << 1;
 pub const INPUT_ENABLE_ADAT: u8 = 1 << 2;
@@ -294,8 +370,10 @@ pub const INPUT_SOURCE_I2S: u8 = 2;
 pub const INPUT_SOURCE_ADAT: u8 = 3;
 pub const INPUT_SOURCE_SPDIF2: u8 = 4;
 pub const INPUT_SOURCE_BLUETOOTH: u8 = 7;
+pub const INPUT_SOURCE_AIRPLAY: u8 = 8;
+pub const INPUT_SOURCE_VBAN: u8 = 9;
 /// Highest InputSource value.
-pub const INPUT_SOURCE_MAX: u8 = INPUT_SOURCE_BLUETOOTH;
+pub const INPUT_SOURCE_MAX: u8 = INPUT_SOURCE_VBAN;
 
 /// S/PDIF input index (0-3) of an InputSource, None if it isn't S/PDIF.
 pub fn spdif_index(source: u8) -> Option<u8> {
@@ -311,7 +389,7 @@ pub fn spdif_source(index: u8) -> u8 {
     if index == 0 { INPUT_SOURCE_SPDIF } else { INPUT_SOURCE_SPDIF2 + index - 1 }
 }
 
-/// Output slot types (i2s_config.output_types, OUTPUT.TYPE).
+/// Output slot types (wiring output_types, OUTPUT.TYPE).
 pub const OUTPUT_TYPE_SPDIF: u8 = 0;
 pub const OUTPUT_TYPE_I2S: u8 = 1;
 pub const OUTPUT_TYPE_PWM: u8 = 2;
@@ -372,18 +450,21 @@ fn write_band(data: &mut [u8], off: usize, p: &FilterParams) {
     write_f32_le(data, off + 12, p.gain);
 }
 
-/// Decode a full V38 bulk image into `state`. The raw image is kept in
+/// Decode a full V42 bulk image into `state`. The raw image is kept in
 /// `state.bulk_raw` so bytes the core does not model round-trip intact.
 pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
+    // The version first: other versions have other lengths. The firmware's
+    // SET rejects anything but its own version and length, so a state read
+    // from another version could never be written back.
+    match data.first() {
+        None => return Err(BulkError::TooShort),
+        Some(&v) if v != WIRE_FORMAT_VERSION => return Err(BulkError::UnsupportedVersion(v)),
+        Some(_) => {}
+    }
     if data.len() < BULK_PARAMS_SIZE {
         return Err(BulkError::TooShort);
     }
-    let version = data[OFF_HEADER];
-    // The firmware's SET rejects anything but its own version and length, so
-    // a state read from another version could never be written back.
-    if version != WIRE_FORMAT_VERSION {
-        return Err(BulkError::UnsupportedVersion(version));
-    }
+    let version = WIRE_FORMAT_VERSION;
     let d = data;
     let s = state;
 
@@ -394,13 +475,14 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     s.num_output_channels = d[OFF_HEADER + 3].min(MAX_OUTPUTS as u8);
     s.num_input_channels = d[OFF_HEADER + 4].min(MAX_INPUTS as u8);
 
-    // Global
-    s.preamp_db = read_f32_le(d, OFF_GLOBAL);
-    s.bypass = d[OFF_GLOBAL + 4] != 0;
-    s.loudness_enabled = d[OFF_GLOBAL + 5] != 0;
-    s.loudness_output_mask = read_u16_le(d, OFF_GLOBAL + 6);
-    s.loudness_ref_spl = read_f32_le(d, OFF_GLOBAL + 8);
-    s.loudness_intensity = read_f32_le(d, OFF_GLOBAL + 12);
+    s.bypass = d[OFF_BYPASS] != 0;
+
+    // Loudness
+    s.loudness_enabled = d[OFF_LOUDNESS] != 0;
+    s.loudness_treble = d[OFF_LOUDNESS + 1] != 0;
+    s.loudness_output_mask = read_u16_le(d, OFF_LOUDNESS + 2);
+    s.loudness_ref_spl = read_f32_le(d, OFF_LOUDNESS + 4);
+    s.loudness_intensity = read_f32_le(d, OFF_LOUDNESS + 8);
 
     // Crossfeed
     s.crossfeed_enabled = d[OFF_CROSSFEED] != 0;
@@ -433,13 +515,6 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
         s.output_gain_db[o] = read_f32_le(d, off + 4);
         s.output_delay_ms[o] = read_f32_le(d, off + 8);
     }
-
-    // Pins: data (PWM left) pins, PWM right pins, PWM quality levels
-    s.num_pin_outputs = d[OFF_PINS].min(MAX_PHYSICAL_OUTPUTS as u8);
-    let n = MAX_PHYSICAL_OUTPUTS;
-    s.output_pins.copy_from_slice(&d[OFF_PINS + 1..OFF_PINS + 1 + n]);
-    s.output_pins_r.copy_from_slice(&d[OFF_PINS + 1 + n..OFF_PINS + 1 + 2 * n]);
-    s.pwm_levels.copy_from_slice(&d[OFF_PINS + 1 + 2 * n..OFF_PINS + 1 + 3 * n]);
 
     // EQ bands
     for ch in 0..MAX_CHANNELS {
@@ -474,23 +549,9 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     // Master volume
     s.master_volume_db = read_f32_le(d, OFF_MASTER_VOLUME);
 
-    // Input config (V34). Extension bytes use 0 for "absent / keep".
-    let ic = |k: usize| d[OFF_INPUT_CONFIG + k];
-    s.input_source = ic(0);
-    s.spdif_rx_pins[0] = ic(1);
-    for k in 0..3 {
-        if ic(8 + k) != 0 { s.spdif_rx_pins[k + 1] = ic(8 + k); }
-        if ic(5 + k) != 0 { s.i2s_rx_pins[k + 1] = ic(5 + k); }
-    }
-    s.i2s_rx_pins[0] = ic(2);
-    s.i2s_input_rate = ic(3).min(2);
-    if ic(4) != 0 { s.i2s_input_channels = ic(4); }
-    if ic(11) != 0 { s.spdif_rx_count = ic(11).min(4); }
-    s.i2s_clock_mode = ic(12).min(1);
-    s.adat_input_pin = if ic(13) == 0 { 0xFF } else { ic(13) };
-    if ic(14) != 0 { s.input_enable_mask = (ic(14) - 1) & 0x07; }
-    if ic(15) != 0 { s.adat_input_clock_mode = (ic(15) - 1).min(1); }
-    s.derive_input_flags();
+    decode_wiring(&d[OFF_WIRING..OFF_WIRING + wiring::SIZE], s);
+    s.input_source = d[OFF_INPUT];
+    s.preset_recall = d[OFF_PRESET_OPTIONS] & PRESET_RECALL_ALL;
 
     s.psybass_enabled = d[OFF_PSYBASS] != 0;
     s.psybass_output_mask = read_u16_le(d, OFF_PSYBASS + 2);
@@ -509,7 +570,8 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     }
     s.upmix[13] = (d[OFF_UPMIX + 3] as i8).clamp(-24, 24) as f32 * 0.5;
     // Upmixer v2 (profile 0's routing tail and profile 1): carried whole
-    s.upmix_v2.copy_from_slice(&d[OFF_UPMIX2..OFF_UPMIX2 + UPMIX2_SIZE]);
+    let ext = OFF_UPMIX + UPMIX_BASE_SIZE;
+    s.upmix_v2.copy_from_slice(&d[ext..ext + UPMIX2_SIZE]);
 
     // Subharmonic synth
     let sh = &mut s.subharm;
@@ -545,26 +607,23 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
         s.spatial[k] = read_f32_le(d, OFF_SPATIAL + 4 + k * 4);
     }
 
-    // AC-3 / DTS decode config, plus-one fields (0 = absent)
-    s.decode_config_p1.copy_from_slice(&d[OFF_DECODE..OFF_DECODE + 3]);
+    // Channel links and tone controls
+    for (k, link) in s.links.iter_mut().enumerate() {
+        let off = OFF_LINKS + k * LINK_RECORD_SIZE;
+        *link = ChannelLink::parse(&d[off..off + LINK_RECORD_SIZE]);
+    }
+    s.tone_enabled = d[OFF_TONE] != 0;
+    s.tone_mode = if d[OFF_TONE + 1] > TONE_MODE_QUAD34 { TONE_MODE_STANDARD } else { d[OFF_TONE + 1] };
+    s.tone_output_mask = read_u16_le(d, OFF_TONE + 2);
+    s.tone_bass_db = read_f32_le(d, OFF_TONE + 4);
+    s.tone_treble_db = read_f32_le(d, OFF_TONE + 8);
+    s.tone_tilt_db = read_f32_le(d, OFF_TONE + 12);
+
+    // AC-3 / DTS decode config
+    s.decode_config.copy_from_slice(&d[OFF_DECODE..OFF_DECODE + 3]);
 
     // LG Sound Sync (only `enabled` is honored on SET)
     s.lg_sound_sync_enabled = d[OFF_LG_SOUND_SYNC] != 0;
-
-    // Output types and clocks
-    s.output_types.copy_from_slice(&d[OFF_I2S..OFF_I2S + 4]);
-    s.i2s_bck_pin = d[OFF_I2S + 4];
-    s.mck_pin = d[OFF_I2S + 5];
-    s.mck_enabled = d[OFF_I2S + 6] != 0;
-    s.mck_multiplier = d[OFF_I2S + 7].min(1);
-    s.i2s_clock_pin_mode = d[OFF_I2S + 8].saturating_sub(1).min(1);   // +1 encoded, 0 = absent
-    if d[OFF_I2S + 9] != 0 {
-        s.i2s_bck_pin_slave = d[OFF_I2S + 9];
-    }
-    s.adat_out_enabled = d[OFF_ADAT] != 0;
-    if d[OFF_ADAT + 1] != 0 {
-        s.adat_out_pin = d[OFF_ADAT + 1];
-    }
 
     // DAC hardware mute
     s.dac_mute_enabled = d[OFF_DAC_HW_MUTE] != 0;
@@ -578,10 +637,13 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     s.user_mute = d[OFF_USER_VOLUME + 4] != 0;
 
     // Crossover bands
-    for ch in 0..MAX_CHANNELS {
+    // (stored by output; the state's rows are channels)
+    let first_output = s.num_input_channels as usize;
+    s.xover = [[FilterParams::default(); MAX_XOVER_BANDS]; MAX_CHANNELS];
+    for o in 0..MAX_OUTPUTS.min(MAX_CHANNELS - first_output) {
         for band in 0..MAX_XOVER_BANDS {
-            let off = OFF_CROSSOVER + (ch * MAX_XOVER_BANDS + band) * BAND_SIZE;
-            s.xover[ch][band] = parse_band(d, off);
+            let off = OFF_CROSSOVER + (o * MAX_XOVER_BANDS + band) * BAND_SIZE;
+            s.xover[first_output + o][band] = parse_band(d, off);
         }
     }
 
@@ -599,8 +661,83 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     Ok(())
 }
 
-/// Encode `state` as a V38 bulk image for a bulk SET. Starts from the last
-/// image read from the device so unmodeled bytes are preserved.
+/// Decode a stored wiring record into the pins, types, clocks and block switches.
+pub fn decode_wiring(w: &[u8], s: &mut DspState) {
+    use wiring::*;
+    let n = MAX_PHYSICAL_OUTPUTS;
+    s.num_pin_outputs = (s.num_output_channels / 2).min(n as u8);
+    s.output_pins.copy_from_slice(&w[OUTPUT_PINS..OUTPUT_PINS + n]);
+    s.output_types.copy_from_slice(&w[OUTPUT_TYPES..OUTPUT_TYPES + 4]);
+    s.output_pins_r.copy_from_slice(&w[OUTPUT_PINS_R..OUTPUT_PINS_R + n]);
+    s.pwm_levels.copy_from_slice(&w[PWM_LEVELS..PWM_LEVELS + n]);
+    // Read as the device does: a count of 0 or past the slots means every
+    // slot, and the switch bit means nothing on a board without a switch
+    let count = w[OUTPUT_BLOCK] & OUTPUT_BLOCK_COUNT;
+    s.output_slot_count = if (1..=s.num_pin_outputs).contains(&count) { count } else { s.num_pin_outputs };
+    s.outputs_on = s.platform_id != 1 || w[OUTPUT_BLOCK] & OUTPUT_BLOCK_OFF == 0;
+    s.i2s_bck_pin = w[BCK_PIN];
+    s.mck_pin = w[MCK_PIN];
+    s.mck_enabled = w[MCK_ENABLED] != 0;
+    s.mck_multiplier = w[MCK_MULTIPLIER].min(1);
+    s.i2s_clock_mode = w[I2S_CLOCK_MODE].min(1);
+    s.i2s_clock_pin_mode = w[CLOCK_PIN_MODE].min(1);
+    s.i2s_bck_pin_slave = w[BCK_PIN_SLAVE];
+    for i in 0..4 {
+        s.spdif_rx_pins[i] = w[spdif_pin(i)];
+        s.i2s_rx_pins[i] = if i == 0 { w[I2S_RX_PIN] } else { w[I2S_RX_PIN_EXT + i - 1] };
+    }
+    if w[I2S_RATE_P1] != 0 { s.i2s_input_rate = (w[I2S_RATE_P1] - 1).min(2); }
+    if w[I2S_CHANNELS] != 0 { s.i2s_input_channels = w[I2S_CHANNELS]; }
+    s.adat_out_enabled = w[ADAT_OUT_ENABLED] != 0;
+    s.adat_out_pin = w[ADAT_OUT_PIN];
+    s.adat_input_pin = w[ADAT_IN_PIN];
+    s.adat_input_clock_mode = w[ADAT_IN_CLOCK_MODE].min(1);
+    let blocks = w[INPUT_BLOCKS];
+    s.spdif_rx_count = (blocks & 0x03) + 1;
+    s.input_enable_mask = if blocks & BLOCK_SPDIF_ON != 0 { INPUT_ENABLE_SPDIF } else { 0 }
+        | if blocks & BLOCK_I2S_ON != 0 { INPUT_ENABLE_I2S } else { 0 }
+        | if w[ADAT_IN_ENABLED] != 0 { INPUT_ENABLE_ADAT } else { 0 };
+    s.derive_input_flags();
+}
+
+/// Encode the pins, types, clocks and block switches over a wiring record.
+pub fn encode_wiring(s: &DspState, w: &mut [u8]) {
+    use wiring::*;
+    let n = MAX_PHYSICAL_OUTPUTS;
+    w[OUTPUT_PINS..OUTPUT_PINS + n].copy_from_slice(&s.output_pins);
+    w[OUTPUT_TYPES..OUTPUT_TYPES + 4].copy_from_slice(&s.output_types);
+    w[OUTPUT_PINS_R..OUTPUT_PINS_R + n].copy_from_slice(&s.output_pins_r);
+    w[PWM_LEVELS..PWM_LEVELS + n].copy_from_slice(&s.pwm_levels);
+    w[OUTPUT_BLOCK] = (w[OUTPUT_BLOCK] & !(OUTPUT_BLOCK_COUNT | OUTPUT_BLOCK_OFF))
+        | (s.output_slot_count & OUTPUT_BLOCK_COUNT)
+        | if s.outputs_on { 0 } else { OUTPUT_BLOCK_OFF };
+    w[BCK_PIN] = s.i2s_bck_pin;
+    w[MCK_PIN] = s.mck_pin;
+    w[MCK_ENABLED] = s.mck_enabled as u8;
+    w[MCK_MULTIPLIER] = s.mck_multiplier;
+    w[I2S_CLOCK_MODE] = s.i2s_clock_mode;
+    w[CLOCK_PIN_MODE] = s.i2s_clock_pin_mode;
+    w[BCK_PIN_SLAVE] = s.i2s_bck_pin_slave;
+    for i in 0..4 {
+        w[spdif_pin(i)] = s.spdif_rx_pins[i];
+        w[if i == 0 { I2S_RX_PIN } else { I2S_RX_PIN_EXT + i - 1 }] = s.i2s_rx_pins[i];
+    }
+    w[I2S_RATE_P1] = s.i2s_input_rate + 1;
+    w[I2S_CHANNELS] = s.i2s_input_channels;
+    w[ADAT_OUT_ENABLED] = s.adat_out_enabled as u8;
+    w[ADAT_OUT_PIN] = s.adat_out_pin;
+    w[ADAT_IN_PIN] = s.adat_input_pin;
+    w[ADAT_IN_ENABLED] = (s.input_enable_mask & INPUT_ENABLE_ADAT != 0) as u8;
+    w[ADAT_IN_CLOCK_MODE] = s.adat_input_clock_mode;
+    w[INPUT_BLOCKS] = (w[INPUT_BLOCKS] & 0xF0)
+        | (s.spdif_rx_count.clamp(1, 4) - 1)
+        | if s.input_enable_mask & INPUT_ENABLE_SPDIF != 0 { BLOCK_SPDIF_ON } else { 0 }
+        | if s.input_enable_mask & INPUT_ENABLE_I2S != 0 { BLOCK_I2S_ON } else { 0 };
+}
+
+/// Encode `state` as a V42 bulk image for a bulk SET. Starts from the last
+/// image read from the device so unmodeled bytes are preserved. The header
+/// flags are 0 (sound only); `set_bulk_device_flag` adds the device sections.
 pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     let s = state;
     let mut d = s.bulk_raw.to_vec();
@@ -608,13 +745,14 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     d[OFF_HEADER] = WIRE_FORMAT_VERSION;
     write_u16_le(&mut d, OFF_HEADER + 6, BULK_PARAMS_SIZE as u16);
 
-    // Global
-    write_f32_le(&mut d, OFF_GLOBAL, s.preamp_db);
-    d[OFF_GLOBAL + 4] = s.bypass as u8;
-    d[OFF_GLOBAL + 5] = s.loudness_enabled as u8;
-    write_u16_le(&mut d, OFF_GLOBAL + 6, s.loudness_output_mask);
-    write_f32_le(&mut d, OFF_GLOBAL + 8, s.loudness_ref_spl);
-    write_f32_le(&mut d, OFF_GLOBAL + 12, s.loudness_intensity);
+    d[OFF_FLAGS..OFF_FLAGS + 4].fill(0);
+
+    d[OFF_BYPASS] = s.bypass as u8;
+    d[OFF_LOUDNESS] = s.loudness_enabled as u8;
+    d[OFF_LOUDNESS + 1] = s.loudness_treble as u8;
+    write_u16_le(&mut d, OFF_LOUDNESS + 2, s.loudness_output_mask);
+    write_f32_le(&mut d, OFF_LOUDNESS + 4, s.loudness_ref_spl);
+    write_f32_le(&mut d, OFF_LOUDNESS + 8, s.loudness_intensity);
 
     // Crossfeed
     d[OFF_CROSSFEED] = s.crossfeed_enabled as u8;
@@ -645,12 +783,6 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
         write_f32_le(&mut d, off + 8, s.output_delay_ms[o]);
     }
 
-    let n = MAX_PHYSICAL_OUTPUTS;
-    d[OFF_PINS] = s.num_pin_outputs;
-    d[OFF_PINS + 1..OFF_PINS + 1 + n].copy_from_slice(&s.output_pins);
-    d[OFF_PINS + 1 + n..OFF_PINS + 1 + 2 * n].copy_from_slice(&s.output_pins_r);
-    d[OFF_PINS + 1 + 2 * n..OFF_PINS + 1 + 3 * n].copy_from_slice(&s.pwm_levels);
-
     for ch in 0..MAX_CHANNELS {
         for band in 0..BANDS_PER_CHANNEL {
             let off = OFF_EQ + (ch * FIRMWARE_BANDS_PER_CHANNEL + band) * BAND_SIZE;
@@ -677,23 +809,9 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     }
 
     write_f32_le(&mut d, OFF_MASTER_VOLUME, s.master_volume_db);
-    {
-        let ic = OFF_INPUT_CONFIG;
-        d[ic] = s.input_source;
-        d[ic + 1] = s.spdif_rx_pins[0];
-        d[ic + 2] = s.i2s_rx_pins[0];
-        d[ic + 3] = s.i2s_input_rate;
-        d[ic + 4] = s.i2s_input_channels;
-        for k in 0..3 {
-            d[ic + 5 + k] = s.i2s_rx_pins[k + 1];
-            d[ic + 8 + k] = s.spdif_rx_pins[k + 1];
-        }
-        d[ic + 11] = s.spdif_rx_count;
-        d[ic + 12] = s.i2s_clock_mode;
-        d[ic + 13] = if s.adat_input_pin == 0xFF { 0 } else { s.adat_input_pin };
-        d[ic + 14] = (s.input_enable_mask & 0x07) + 1;
-        d[ic + 15] = s.adat_input_clock_mode + 1;
-    }
+    encode_wiring(s, &mut d[OFF_WIRING..OFF_WIRING + wiring::SIZE]);
+    d[OFF_INPUT] = s.input_source;
+    d[OFF_PRESET_OPTIONS] = s.preset_recall;
     d[OFF_PSYBASS] = s.psybass_enabled as u8;
     write_u16_le(&mut d, OFF_PSYBASS + 2, s.psybass_output_mask);
     write_f32_le(&mut d, OFF_PSYBASS + 4, s.psybass_cutoff_hz);
@@ -710,7 +828,8 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     for id in 3..13 {
         write_f32_le(&mut d, OFF_UPMIX + 4 + (id - 3) * 4, s.upmix[id]);
     }
-    d[OFF_UPMIX2..OFF_UPMIX2 + UPMIX2_SIZE].copy_from_slice(&s.upmix_v2);
+    let ext = OFF_UPMIX + UPMIX_BASE_SIZE;
+    d[ext..ext + UPMIX2_SIZE].copy_from_slice(&s.upmix_v2);
 
     // Subharmonic synth (bulk SET copies floats unclamped; setters clamp)
     let sh = &s.subharm;
@@ -738,6 +857,17 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
         write_f32_le(&mut d, OFF_TUBE + 8 + i * 4, t[*idx as usize]);
     }
 
+    for (k, link) in s.links.iter().enumerate() {
+        let off = OFF_LINKS + k * LINK_RECORD_SIZE;
+        d[off..off + LINK_RECORD_SIZE].copy_from_slice(&link.record());
+    }
+    d[OFF_TONE] = s.tone_enabled as u8;
+    d[OFF_TONE + 1] = s.tone_mode;
+    write_u16_le(&mut d, OFF_TONE + 2, s.tone_output_mask);
+    write_f32_le(&mut d, OFF_TONE + 4, s.tone_bass_db);
+    write_f32_le(&mut d, OFF_TONE + 8, s.tone_treble_db);
+    write_f32_le(&mut d, OFF_TONE + 12, s.tone_tilt_db);
+
     // Spatializer and decode config
     d[OFF_SPATIAL] = s.spatial_enabled as u8;
     d[OFF_SPATIAL + 1] = s.spatial_mode;
@@ -745,29 +875,12 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     for k in 0..SPATIAL_PARAM_COUNT {
         write_f32_le(&mut d, OFF_SPATIAL + 4 + k * 4, s.spatial[k]);
     }
-    d[OFF_DECODE..OFF_DECODE + 3].copy_from_slice(&s.decode_config_p1);
+    d[OFF_DECODE..OFF_DECODE + 3].copy_from_slice(&s.decode_config);
 
     d[OFF_LG_SOUND_SYNC] = s.lg_sound_sync_enabled as u8;
 
-    // Output types and clocks (absent fields stay as read)
-    d[OFF_I2S..OFF_I2S + 4].copy_from_slice(&s.output_types);
-    d[OFF_I2S + 4] = s.i2s_bck_pin;
-    d[OFF_I2S + 5] = s.mck_pin;
-    d[OFF_I2S + 6] = s.mck_enabled as u8;
-    d[OFF_I2S + 7] = s.mck_multiplier;
-    if d[OFF_I2S + 8] != 0 {
-        d[OFF_I2S + 8] = s.i2s_clock_pin_mode + 1;
-    }
-    if d[OFF_I2S + 9] != 0 {
-        d[OFF_I2S + 9] = s.i2s_bck_pin_slave;
-    }
-    d[OFF_ADAT] = s.adat_out_enabled as u8;
-    if d[OFF_ADAT + 1] != 0 {
-        d[OFF_ADAT + 1] = s.adat_out_pin;
-    }
-
-    // DAC hardware mute: a bulk SET validates this and saves it to flash, so
-    // it must carry the current config, never a stale one
+    // DAC hardware mute: a bulk SET with the device flag applies this, so it
+    // must carry the current config, never a stale one
     d[OFF_DAC_HW_MUTE] = s.dac_mute_enabled as u8;
     d[OFF_DAC_HW_MUTE + 1] = s.dac_mute_active_low as u8;
     d[OFF_DAC_HW_MUTE + 2] = s.dac_mute_pin;
@@ -776,10 +889,11 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     write_f32_le(&mut d, OFF_USER_VOLUME, s.user_volume_db);
     d[OFF_USER_VOLUME + 4] = s.user_mute as u8;
 
-    for ch in 0..MAX_CHANNELS {
+    let first_output = s.num_input_channels as usize;
+    for o in 0..MAX_OUTPUTS.min(MAX_CHANNELS - first_output) {
         for band in 0..MAX_XOVER_BANDS {
-            let off = OFF_CROSSOVER + (ch * MAX_XOVER_BANDS + band) * BAND_SIZE;
-            write_band(&mut d, off, &s.xover[ch][band]);
+            let off = OFF_CROSSOVER + (o * MAX_XOVER_BANDS + band) * BAND_SIZE;
+            write_band(&mut d, off, &s.xover[first_output + o][band]);
         }
     }
 
@@ -792,6 +906,12 @@ pub fn encode_bulk(state: &DspState) -> Vec<u8> {
     }
 
     d
+}
+
+/// Mark a bulk SET image as carrying the preset options and the device
+/// sections, not only the sound.
+pub fn set_bulk_device_flag(image: &mut [u8]) {
+    image[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&WIRE_FLAG_DEVICE.to_le_bytes());
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -910,7 +1030,7 @@ pub fn name_to_bytes(name: &str) -> [u8; CHANNEL_NAME_LEN] {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn v38_image() -> Vec<u8> {
+    pub(crate) fn v42_image() -> Vec<u8> {
         let mut d = vec![0u8; BULK_PARAMS_SIZE];
         d[0] = WIRE_FORMAT_VERSION;
         d[1] = 1; // RP2350
@@ -919,39 +1039,65 @@ pub(crate) mod tests {
         d[4] = 8;
         d[5] = 12;
         write_u16_le(&mut d, 6, BULK_PARAMS_SIZE as u16);
-        d[OFF_PINS] = 4;
         d
     }
 
     #[test]
     fn section_offsets_match_firmware_struct() {
-        // Each offset = previous offset + previous section size (bulk_params.h, V38).
-        assert_eq!(OFF_CROSSPOINTS, OFF_DELAYS + 16 * 4);
+        // Each offset = previous offset + previous section size (bulk_params.h, V42).
+        assert_eq!(OFF_BYPASS, OFF_HEADER + 16);
+        assert_eq!(OFF_LOUDNESS, OFF_BYPASS + 4);
+        assert_eq!(OFF_CROSSFEED, OFF_LOUDNESS + 12);
+        assert_eq!(OFF_CROSSPOINTS, OFF_CROSSFEED + 16);
         assert_eq!(OFF_OUTPUTS, OFF_CROSSPOINTS + 8 * 8 * 8);
-        assert_eq!(OFF_PINS, OFF_OUTPUTS + 8 * 12);
-        assert_eq!(OFF_EQ, OFF_PINS + 16);
-        assert_eq!(OFF_CHANNEL_NAMES, OFF_EQ + 16 * 12 * 16);
-        assert_eq!(OFF_I2S, OFF_CHANNEL_NAMES + 16 * 32);
-        assert_eq!(OFF_LEVELLER, OFF_I2S + 16);
-        assert_eq!(OFF_PREAMP, OFF_LEVELLER + 20);
-        assert_eq!(OFF_MASTER_VOLUME, OFF_PREAMP + 32);
-        assert_eq!(OFF_INPUT_CONFIG, OFF_MASTER_VOLUME + 16);
-        assert_eq!(OFF_LG_SOUND_SYNC, OFF_INPUT_CONFIG + 16);
-        assert_eq!(OFF_USER_VOLUME, OFF_LG_SOUND_SYNC + 16);
-        assert_eq!(OFF_DAC_HW_MUTE, OFF_USER_VOLUME + 16);
-        assert_eq!(OFF_CROSSOVER, OFF_DAC_HW_MUTE + 16);
-        assert_eq!(OFF_ADAT, OFF_CROSSOVER + 16 * 4 * 16);
-        assert_eq!(OFF_PSYBASS, OFF_ADAT + 8);
-        assert_eq!(OFF_UPMIX, OFF_PSYBASS + 24);
-        assert_eq!(OFF_SUBHARM, OFF_UPMIX + 44);
+        assert_eq!(OFF_DELAYS, OFF_OUTPUTS + 8 * 12);
+        assert_eq!(OFF_PREAMP, OFF_DELAYS + 16 * 4);
+        assert_eq!(OFF_EQ, OFF_PREAMP + 8 * 4);
+        assert_eq!(OFF_CROSSOVER, OFF_EQ + 16 * 12 * 16);
+        assert_eq!(OFF_CHANNEL_NAMES, OFF_CROSSOVER + 8 * 4 * 16);
+        assert_eq!(OFF_LEVELLER, OFF_CHANNEL_NAMES + 16 * 32);
+        assert_eq!(OFF_PSYBASS, OFF_LEVELLER + 20);
+        assert_eq!(OFF_SUBHARM, OFF_PSYBASS + 24);
         assert_eq!(OFF_TUBE, OFF_SUBHARM + 36);
-        assert_eq!(OFF_LIMITER, OFF_TUBE + 48);
-        assert_eq!(OFF_UPMIX2, OFF_LIMITER + 8 * 12);
-        assert_eq!(OFF_SPATIAL, OFF_UPMIX2 + UPMIX2_SIZE);
-        assert_eq!(OFF_DECODE, OFF_SPATIAL + 32);
+        assert_eq!(OFF_SPATIAL, OFF_TUBE + 48);
+        assert_eq!(OFF_UPMIX, OFF_SPATIAL + 32);
+        assert_eq!(OFF_LINKS, OFF_UPMIX + 2 * UPMIX_PROFILE_SIZE);
+        assert_eq!(OFF_TONE, OFF_LINKS + 12 * LINK_RECORD_SIZE);
+        assert_eq!(OFF_PRESET_OPTIONS, OFF_TONE + 16);
+        assert_eq!(OFF_WIRING, OFF_PRESET_OPTIONS + 4);
+        assert_eq!(OFF_INPUT, OFF_WIRING + wiring::SIZE);
+        assert_eq!(OFF_MASTER_VOLUME, OFF_INPUT + 4);
+        assert_eq!(OFF_USER_VOLUME, OFF_MASTER_VOLUME + 16);
+        assert_eq!(OFF_LG_SOUND_SYNC, OFF_USER_VOLUME + 16);
+        assert_eq!(OFF_DAC_HW_MUTE, OFF_LG_SOUND_SYNC + 16);
+        assert_eq!(OFF_LIMITER, OFF_DAC_HW_MUTE + 16);
+        assert_eq!(OFF_DECODE, OFF_LIMITER + 8 * 12);
         assert_eq!(OFF_DECODE + 8, BULK_PARAMS_SIZE);
+        assert_eq!(wiring::OUTPUT_BLOCK + 1, wiring::SIZE);
         assert_eq!(Some(crate::registry::GetLen::Fixed(BULK_PARAMS_SIZE as u16)),
                    Some(vc::STORE::ALL_PARAMS.get_len));
+    }
+
+    /// macOS `OutputBlockTests`: the switch and count share a byte. Zero (a
+    /// record from before the setting) and a count past the board mean every
+    /// slot, and RP2040 has no switch.
+    #[test]
+    fn the_output_block_byte() {
+        let decode = |raw: u8, platform: u8, outputs: u8| {
+            let mut s = DspState { platform_id: platform, num_output_channels: outputs, ..Default::default() };
+            let mut w = [0u8; wiring::SIZE];
+            w[wiring::OUTPUT_BLOCK] = raw;
+            decode_wiring(&w, &mut s);
+            (s.outputs_on, s.output_slot_count)
+        };
+        for on in [true, false] {
+            for count in 1..=4 {
+                assert_eq!(decode(count | if on { 0 } else { 0x80 }, 1, 8), (on, count));
+            }
+        }
+        assert_eq!(decode(0, 1, 8), (true, 4));
+        assert_eq!(decode(7, 1, 8), (true, 4));
+        assert_eq!(decode(0x83, 0, 4), (true, 2));
     }
 
     #[test]
@@ -970,17 +1116,16 @@ pub(crate) mod tests {
 
     #[test]
     fn bulk_round_trip_preserves_modeled_and_raw_sections() {
-        let mut img = v38_image();
+        let mut img = v42_image();
         // Unmodeled bytes (reserved, header firmware version) survive a round trip.
         img[OFF_HEADER + 8] = 7;
         img[OFF_DECODE + 5] = 9;
-        img[OFF_UPMIX2 + 40] = 0x33;
+        img[OFF_UPMIX + 84] = 0x33;
         let mut s = DspState::default();
         decode_bulk(&img, &mut s).unwrap();
         assert_eq!(s.num_input_channels, 8);
         assert_eq!(s.num_channels, 16);
 
-        s.preamp_db = -3.5;
         s.bypass = true;
         s.input_preamp_db[5] = -2.0;
         s.filters[9][0] = FilterParams {
@@ -1003,19 +1148,26 @@ pub(crate) mod tests {
         s.input_enable_mask = INPUT_ENABLE_SPDIF | INPUT_ENABLE_ADAT;
         s.spatial_enabled = true;
         s.spatial[6] = -1.5;
-        s.decode_config_p1 = [2, 3, 1];
+        s.decode_config = [1, 2, 0];
+        s.output_slot_count = 3;
+        s.outputs_on = false;
+        s.preset_recall = PRESET_RECALL_INPUT | PRESET_RECALL_WIRING;
+        s.tone_enabled = true;
+        s.tone_mode = TONE_MODE_QUAD34;
+        s.tone_tilt_db = -2.0;
+        s.loudness_treble = false;
+        s.links[11] = ChannelLink { channels: 0x0C00, settings: LINK_S_GAIN | LINK_S_MUTE, keep: LINK_S_GAIN, eq_bands: 0, reserved: 0, name: *b"Rear\0\0\0\0\0\0\0\0\0\0\0\0" };
 
         let bytes = encode_bulk(&s);
         assert_eq!(bytes.len(), BULK_PARAMS_SIZE);
         assert_eq!(bytes[OFF_HEADER + 8], 7);
         assert_eq!(bytes[OFF_DECODE + 5], 9);
-        assert_eq!(bytes[OFF_UPMIX2 + 40], 0x33);
-        assert_eq!(bytes[OFF_INPUT_CONFIG + 14], 0b101 + 1);
-        assert_eq!(bytes[OFF_INPUT_CONFIG + 11], 3);
+        assert_eq!(bytes[OFF_UPMIX + 84], 0x33);
+        assert_eq!(bytes[OFF_WIRING + wiring::INPUT_BLOCKS], 2 | wiring::BLOCK_SPDIF_ON);
+        assert_eq!(bytes[OFF_WIRING + wiring::ADAT_IN_ENABLED], 1);
 
         let mut t = DspState::default();
         decode_bulk(&bytes, &mut t).unwrap();
-        assert_eq!(t.preamp_db, -3.5);
         assert!(t.bypass);
         assert_eq!(t.input_preamp_db[5], -2.0);
         assert_eq!(t.filters[9][0], s.filters[9][0]);
@@ -1030,16 +1182,25 @@ pub(crate) mod tests {
         assert!(t.adat_input_enabled);
         assert!(t.spatial_enabled);
         assert_eq!(t.spatial[6], -1.5);
-        assert_eq!(t.decode_config_p1, [2, 3, 1]);
+        assert_eq!(t.decode_config, [1, 2, 0]);
+        assert_eq!((t.output_slot_count, t.outputs_on, t.preset_recall), (3, false, 0x09));
+        assert_eq!((t.tone_enabled, t.tone_mode, t.tone_tilt_db, t.loudness_treble), (true, 2, -2.0, false));
+        assert_eq!(t.links, s.links);
+        assert_eq!(bytes[OFF_FLAGS], 0, "sound only unless asked");
     }
 
     #[test]
     fn other_wire_formats_are_rejected() {
-        let mut img = v38_image();
-        img[0] = 32;
+        let mut img = v42_image();
+        img[0] = 38;
         let mut s = DspState::default();
-        assert_eq!(decode_bulk(&img, &mut s), Err(BulkError::UnsupportedVersion(32)));
-        assert_eq!(decode_bulk(&img[..5900], &mut s), Err(BulkError::TooShort));
+        assert_eq!(decode_bulk(&img, &mut s), Err(BulkError::UnsupportedVersion(38)));
+        // The version decides before the length: beta 3's image is longer, and
+        // a newer firmware's may be shorter.
+        assert_eq!(decode_bulk(&img[..5600], &mut s), Err(BulkError::UnsupportedVersion(38)));
+        assert_eq!(decode_bulk(&[43, 1, 16, 8], &mut s), Err(BulkError::UnsupportedVersion(43)));
+        assert_eq!(decode_bulk(&v42_image()[..5600], &mut s), Err(BulkError::TooShort));
+        assert_eq!(decode_bulk(&[], &mut s), Err(BulkError::TooShort));
     }
 
     #[test]
@@ -1096,7 +1257,7 @@ mod encode_coverage {
         write_u16_le(&mut d, 6, BULK_PARAMS_SIZE as u16);
         // Peaking bands: a random Linkwitz Qp would be clamped, not lost.
         for band in 0..16 * FIRMWARE_BANDS_PER_CHANNEL { d[OFF_EQ + band * BAND_SIZE] = 1; }
-        for band in 0..16 * MAX_XOVER_BANDS { d[OFF_CROSSOVER + band * BAND_SIZE] = 1; }
+        for band in 0..8 * MAX_XOVER_BANDS { d[OFF_CROSSOVER + band * BAND_SIZE] = 1; }
         d
     }
 
@@ -1125,12 +1286,12 @@ mod encode_coverage {
     }
 }
 
-/// A bulk image captured from an RP2350 on 1.1.7-beta3 (`hwtest::hw_capture_bulk_image`).
+/// A bulk image captured from a Pico 2 W on 1.1.7-beta4 (`hwtest::hw_capture_bulk_image`).
 #[cfg(test)]
 mod bulk_image_tests {
     use super::*;
 
-    const IMAGE: &[u8] = include_bytes!("testdata/v38_rp2350.bin");
+    const IMAGE: &[u8] = include_bytes!("testdata/v42_rp2350.bin");
 
     fn decoded() -> DspState {
         let mut s = DspState::default();
@@ -1156,11 +1317,9 @@ mod bulk_image_tests {
         s.bulk_raw = [0; BULK_PARAMS_SIZE];
         let e = encode_bulk(&s);
         let raw_only = |i: usize| {
-            i < OFF_GLOBAL                                                     // header (the device's)
-                || (OFF_EQ..OFF_CHANNEL_NAMES).contains(&i)
+            i < OFF_BYPASS                                                     // header (the device's)
+                || (OFF_EQ..OFF_CROSSOVER).contains(&i)
                     && (i - OFF_EQ) / BAND_SIZE % FIRMWARE_BANDS_PER_CHANNEL >= BANDS_PER_CHANNEL // bands the app doesn't show
-                || (OFF_I2S + 8..OFF_I2S + 10).contains(&i)                    // 0 = absent, kept from the raw copy
-                || i == OFF_ADAT + 1                                           // likewise
                 || (OFF_LG_SOUND_SYNC + 1..OFF_LG_SOUND_SYNC + 4).contains(&i) // read-only detection state
         };
         let diff: Vec<usize> = (0..BULK_PARAMS_SIZE).filter(|&i| e[i] != IMAGE[i] && !raw_only(i)).collect();

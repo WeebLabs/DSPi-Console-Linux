@@ -32,7 +32,6 @@ class LinkController : public QObject
     Q_PROPERTY(QVariantList pairingPrompts READ pairingPrompts NOTIFY pairingPromptsChanged)
     Q_PROPERTY(QVariantMap rtaSharing READ rtaSharing NOTIFY rtaSharingChanged)
     // The status row's lock notice ({text, detail} or empty)
-    Q_PROPERTY(QVariantMap lockNotice READ lockNotice NOTIFY noticeChanged)
     Q_PROPERTY(bool available READ available CONSTANT)
 
 public:
@@ -52,7 +51,6 @@ public:
     QVariantMap selection() const { return m_selection; }
     QVariantList pairingPrompts() const { return m_prompts; }
     QVariantMap rtaSharing() const { return m_rtaSharing; }
-    QVariantMap lockNotice() const { return m_lockNotice; }
 
     // ── Hub ──
     // DSPI_LINK_OK / PORT_IN_USE / START_FAILED
@@ -64,23 +62,19 @@ public:
     Q_INVOKABLE void cancelPairing();
     Q_INVOKABLE void setClientRole(qint64 cid, int role);
     Q_INVOKABLE void revokeClient(qint64 cid);
-    Q_INVOKABLE void renameClient(qint64 cid, const QString &name);
     Q_INVOKABLE void setKeepAwake(bool on);
     Q_INVOKABLE void openWebUi();
 
     // ── Client ──
     Q_INVOKABLE void setLookForHubs(bool on);
-    Q_INVOKABLE void refreshHubs();
     Q_INVOKABLE int addHubAddress(const QString &address);   // DSPI_LINK_ADDRESS_*
     Q_INVOKABLE void removeHubAddress(const QString &address);
     Q_INVOKABLE bool isValidHubAddress(const QString &text) const;
-    Q_INVOKABLE void forgetHub(const QString &hubId);
     Q_INVOKABLE bool selectRoute(const QString &serial, const QString &routeId);
     // The board in use again on its route (a retry after a dropped link)
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void answerPairing(const QVariant &id, const QString &pin);   // "" cancels
     Q_INVOKABLE void takeRtaControl();
-    Q_INVOKABLE bool canUpdateFirmware() const;
     // Why the last device-lock attempt was refused, for a flow's alert
     Q_INVOKABLE QString lockRefusal() const;
 
@@ -91,7 +85,6 @@ signals:
     void devicesChanged();
     void pairingPromptsChanged();
     void rtaSharingChanged();
-    void noticeChanged();
 
 private:
     static void hubEvent(uint32_t events, void *userData);
@@ -111,9 +104,9 @@ private:
     FfiCore *m_core;
     bool m_hubUp = false;
     bool m_clientUp = false;
-    QVariantMap m_status, m_hubs, m_selection, m_rtaSharing, m_lockNotice;
+    QVariantMap m_status, m_hubs, m_selection, m_rtaSharing;
     QVariantList m_clients, m_devices, m_prompts;
-    QString m_refusalShown;
+    quint64 m_refusalShown = 0;        // which refusal, not its text: the same one can come again
 };
 
 #endif // LINKCONTROLLER_H

@@ -26,6 +26,7 @@ pkgbase = dspi-console
 	optdepends = xdg-desktop-portal: native file dialogs
 	optdepends = udisks2: firmware updates
 	optdepends = avahi: DSPi Link hubs advertised and found through the system mDNS responder
+	optdepends = bluez: control over Bluetooth
 	optdepends = gnome-shell-extension-appindicator: system tray icon on GNOME
 	source = dspi-console::git+https://github.com/WeebLabs/DSPi-Console-Linux.git#commit=1740bd918b5a170d3cfd7803e013017ba2d10708
 	sha256sums = SKIP

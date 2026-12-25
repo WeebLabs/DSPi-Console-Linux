@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::protocol::*;
-use crate::types::{MAX_CHANNELS, MAX_OUTPUTS};
+use crate::types::{ChannelLink, MAX_CHANNELS, MAX_OUTPUTS, MAX_XOVER_BANDS};
 
 const LOG_LIMIT: usize = 2000;
 
@@ -23,6 +23,7 @@ pub struct MonitorEntry {
 #[derive(Default)]
 pub struct MonitorLog {
     inner: Mutex<(VecDeque<MonitorEntry>, u64)>,
+    error: Mutex<Option<String>>,
 }
 
 impl MonitorLog {
@@ -36,6 +37,15 @@ impl MonitorLog {
             g.0.pop_front();
         }
         g.0.push_back(MonitorEntry { id, time_ms, text });
+    }
+
+    /// Why no notifications arrive: the reader keeps failing (None: it works).
+    pub fn set_error(&self, error: Option<&str>) {
+        *self.error.lock().unwrap() = error.map(Into::into);
+    }
+
+    pub fn error(&self) -> String {
+        self.error.lock().unwrap().clone().unwrap_or_default()
     }
 
     pub fn clear(&self) {
@@ -80,6 +90,7 @@ fn source_label(s: u8) -> String {
         9 => "I2C".into(),
         10 => "UDP".into(),
         11 => "BLE".into(),
+        12 => "AUTOMATION".into(),
         _ => format!("src=0x{s:02X}"),
     }
 }
@@ -185,16 +196,72 @@ fn decode_v2(b: &[u8]) -> String {
             let q8 = u16::from_le_bytes([b[6], b[7]]) as f32 / 256.0;
             format!("{seq} v2.CsAux                      slot={} state={} level={q8:.1}% src={}", b[4], b[5], source_label(b[8]))
         }
-        0x0D => format!("{seq} v2.RtaConfig                   {}", hex(&b[4..])),
-        0x0E => format!("{seq} v2.SpdifFormat                 {}", hex(&b[4..])),
-        0x0F => format!("{seq} v2.InputSourceName             {}", hex(&b[4..])),
-        0x10 => format!("{seq} v2.DeviceName                  {}", hex(&b[4..])),
+        0x0D => match crate::rta::RtaConfig::from_notification(b) {
+            Some((c, src)) => {
+                let tap = if c.tap == crate::rta::RTA_TAP_INPUT { "in" } else { "out" };
+                format!(
+                    "{seq} v2.RtaConfig                   tap={tap} mask=0x{:04X} points={} avg={}ms decay={} src={}",
+                    c.mask, 1u32 << c.fft_order.min(31), c.avg_ms, c.peak_decay_db_s, source_label(src)
+                )
+            }
+            None => short("RtaConfig"),
+        },
+        0x0E => {
+            if b.len() < 8 {
+                return short("SpdifFormat");
+            }
+            let format = ["PCM", "AC-3", "DTS", "OTHER"].get(b[4] as usize).map(|s| s.to_string()).unwrap_or(format!("format={}", b[4]));
+            let kind = if b[5] == 0xFF { "-".to_string() } else { b[5].to_string() };
+            format!("{seq} v2.SpdifFormat                 {format} type={kind} muted={} flags=0x{:02X}", b[6], b[7])
+        }
+        0x0F => {
+            if b.len() < 40 {
+                return short("InputSourceName");
+            }
+            format!("{seq} v2.InputSourceName             source={} name=\"{}\" src={}", b[4], name(&b[8..40]), source_label(b[5]))
+        }
+        0x10 => {
+            if b.len() < 40 {
+                return short("DeviceName");
+            }
+            format!("{seq} v2.DeviceName                  name=\"{}\" src={}", name(&b[8..40]), source_label(b[5]))
+        }
         0x11 => format!("{seq} v2.PinMapChanged               generation={}", if b.len() >= 8 { le_u32(b, 4) } else { 0 }),
         0x12 => format!("{seq} v2.Radio                       {}", hex(&b[4..])),
         0x13 => format!("{seq} v2.BtState                     {}", hex(&b[4..])),
         0x14 => format!("{seq} v2.BtNowPlaying                {}", hex(&b[4..])),
+        0x15 => format!("{seq} v2.BtAac                       {}", hex(&b[4..])),
+        0x16 => {
+            if b.len() < 8 {
+                return short("InputSources");
+            }
+            format!("{seq} v2.InputSources               valid=0x{:04X} selectable=0x{:04X}", read_u16_le(b, 4), read_u16_le(b, 6))
+        }
+        0x17 => {
+            if b.len() < 7 {
+                return format!("{seq} v2.Automation (malformed: {} bytes)", b.len());
+            }
+            // NOTIFY_AUTOMATION_*: counted from 1
+            let what = ["started", "tripped", "conditionFalse", "eventEnded", "manualRefused"]
+                .get((b[5] as usize).wrapping_sub(1)).map(|s| s.to_string()).unwrap_or(format!("reason {}", b[5]));
+            let event = if b[6] == 0xFF { String::new() } else { format!(" event={}", b[6] as u16 + 1) };
+            format!("{seq} v2.Automation                 automation={} {what}{event}", b[4] as u16 + 1)
+        }
+        0x18 => match crate::saving::SaveReading::from_notification(b) {
+            Some(s) => {
+                let when = if s.seconds == crate::saving::SAVE_AT_SILENCE { "at silence".into() } else { format!("in {} s", s.seconds) };
+                format!("{seq} v2.SaveState                  flags=0x{:04X} {when} result={}", s.flags, s.last_result)
+            }
+            None => format!("{seq} v2.SaveState (malformed: {} bytes)", b.len()),
+        },
         _ => format!("{seq} v2?evt=0x{evt:02X}  {}", hex(&b[4..])),
     }
+}
+
+/// A stored name: up to the first NUL.
+fn name(p: &[u8]) -> String {
+    let end = p.iter().position(|&c| c == 0).unwrap_or(p.len());
+    String::from_utf8_lossy(&p[..end]).into_owned()
 }
 
 fn f(p: &[u8], suffix: &str) -> String {
@@ -213,6 +280,13 @@ fn flag(p: &[u8]) -> String {
 fn byte(p: &[u8]) -> String {
     p.first().map(|v| v.to_string()).unwrap_or("(empty)".into())
 }
+/// A byte that picks one of `names`; an unknown one as "`kind` n".
+fn named(p: &[u8], names: &[&str], kind: &str) -> String {
+    match p.first() {
+        Some(&v) => names.get(v as usize).map_or_else(|| format!("{kind} {v}"), |s| s.to_string()),
+        None => "(empty)".into(),
+    }
+}
 fn band(p: &[u8]) -> String {
     if p.len() < 16 {
         return hex(p);
@@ -224,28 +298,28 @@ fn band(p: &[u8]) -> String {
 /// A bulk-image offset's field name and its value, formatted by type.
 fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     let n = |s: &str| s.to_string();
-    if off < OFF_GLOBAL {
+    if off < OFF_BYPASS {
         return (format!("header+0x{off:02X}"), hex(p));
     }
     match off {
-        16 => return (n("global.preamp_gain_db"), f(p, " dB")),
-        20 => return (n("global.bypass"), flag(p)),
-        21 => return (n("global.loudness_enabled"), flag(p)),
-        22 => return (n("global.loudness_output_mask"), hex(p)),
-        24 => return (n("global.loudness_ref_spl"), f(p, " dB SPL")),
-        28 => return (n("global.loudness_intensity_pct"), f(p, "%")),
-        32 => return (n("crossfeed.enabled"), flag(p)),
-        33 => return (n("crossfeed.preset"), byte(p)),
-        34 => return (n("crossfeed.itd_enabled"), flag(p)),
-        36 => return (n("crossfeed.custom_fc"), f(p, " Hz")),
-        40 => return (n("crossfeed.custom_feed_db"), f(p, " dB")),
+        OFF_BYPASS => return (n("bypass.enabled"), flag(p)),
+        OFF_LOUDNESS => return (n("loudness.enabled"), flag(p)),
         _ => {}
     }
-    if (OFF_LEGACY..OFF_LEGACY + 12).contains(&off) && (off - OFF_LEGACY) % 4 == 0 && size == 4 {
-        return (format!("legacy.gain_db[{}]", (off - OFF_LEGACY) / 4), f(p, " dB"));
+    match off.wrapping_sub(OFF_LOUDNESS) {
+        1 => return (n("loudness.treble_enabled"), flag(p)),
+        2 => return (n("loudness.output_mask"), hex(p)),
+        4 => return (n("loudness.ref_spl"), f(p, " dB SPL")),
+        8 => return (n("loudness.intensity_pct"), f(p, "%")),
+        _ => {}
     }
-    if (OFF_LEGACY + 12..OFF_LEGACY + 15).contains(&off) && size == 1 {
-        return (format!("legacy.mute[{}]", off - OFF_LEGACY - 12), flag(p));
+    match off.wrapping_sub(OFF_CROSSFEED) {
+        0 => return (n("crossfeed.enabled"), flag(p)),
+        1 => return (n("crossfeed.preset"), byte(p)),
+        2 => return (n("crossfeed.itd_enabled"), flag(p)),
+        4 => return (n("crossfeed.custom_fc"), f(p, " Hz")),
+        8 => return (n("crossfeed.custom_feed_db"), f(p, " dB")),
+        _ => {}
     }
     if (OFF_DELAYS..OFF_DELAYS + MAX_CHANNELS * 4).contains(&off) && (off - OFF_DELAYS) % 4 == 0 && size == 4 {
         return (format!("delays.delay_ms[{}]", (off - OFF_DELAYS) / 4), f(p, " ms"));
@@ -259,7 +333,7 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         }
         return (format!("crosspoints[{input}][{output}]+0x{sub:X}"), hex(p));
     }
-    if (OFF_OUTPUTS..OFF_PINS).contains(&off) {
+    if (OFF_OUTPUTS..OFF_DELAYS).contains(&off) {
         let rel = off - OFF_OUTPUTS;
         let (i, sub) = (rel / 12, rel % 12);
         return match sub {
@@ -270,19 +344,10 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
             _ => (format!("outputs[{i}]+0x{sub:X}"), hex(p)),
         };
     }
-    if off == OFF_PINS && size == 1 {
-        return (n("pins.num_pin_outputs"), byte(p));
+    if (OFF_WIRING..OFF_WIRING + wiring::SIZE).contains(&off) && size == 1 {
+        return wiring_byte(off - OFF_WIRING, p);
     }
-    if (OFF_PINS + 1..OFF_PINS + 5).contains(&off) && size == 1 {
-        return (format!("pins.pins[{}]", off - OFF_PINS - 1), byte(p));
-    }
-    if (OFF_PINS + 5..OFF_PINS + 9).contains(&off) && size == 1 {
-        return (format!("pins.pins_r[{}]", off - OFF_PINS - 5), byte(p));
-    }
-    if (OFF_PINS + 9..OFF_PINS + 13).contains(&off) && size == 1 {
-        return (format!("pins.pwm_levels[{}]", off - OFF_PINS - 9), byte(p));
-    }
-    if (OFF_EQ..OFF_CHANNEL_NAMES).contains(&off) {
+    if (OFF_EQ..OFF_CROSSOVER).contains(&off) {
         let rel = off - OFF_EQ;
         let (ch, b, sub) = (rel / 16 / 12, rel / 16 % 12, rel % 16);
         if sub == 0 && size == 16 {
@@ -290,24 +355,9 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         }
         return (format!("eq[{ch}][{b}]+0x{sub:X}"), hex(p));
     }
-    if (OFF_CHANNEL_NAMES..OFF_I2S).contains(&off) && (off - OFF_CHANNEL_NAMES) % 32 == 0 {
+    if (OFF_CHANNEL_NAMES..OFF_LEVELLER).contains(&off) && (off - OFF_CHANNEL_NAMES) % 32 == 0 {
         let end = p.iter().position(|&c| c == 0).unwrap_or(p.len());
         return (format!("channel_names[{}]", (off - OFF_CHANNEL_NAMES) / 32), format!("\"{}\"", String::from_utf8_lossy(&p[..end])));
-    }
-    if (OFF_I2S..OFF_I2S + 4).contains(&off) && size == 1 {
-        let v = p.first().copied().unwrap_or(0);
-        let kind = match v { 0 => "SPDIF", 1 => "I2S", 2 => "PWM", _ => "?" };
-        return (format!("i2s_config.output_types[{}]", off - OFF_I2S), format!("{v} ({kind})"));
-    }
-    match off.wrapping_sub(OFF_I2S) {
-        4 => return (n("i2s_config.bck_pin"), byte(p)),
-        5 => return (n("i2s_config.mck_pin"), byte(p)),
-        6 => return (n("i2s_config.mck_enabled"), flag(p)),
-        7 => {
-            let v = p.first().copied().unwrap_or(0);
-            return (n("i2s_config.mck_multiplier"), format!("{v} ({})", if v == 1 { "256x" } else { "128x" }));
-        }
-        _ => {}
     }
     match off.wrapping_sub(OFF_LEVELLER) {
         0 => return (n("leveller.enabled"), flag(p)),
@@ -326,28 +376,14 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     if off == OFF_MASTER_VOLUME && size == 4 {
         return (n("master_volume.master_volume_db"), le_f32(p).map(volume).unwrap_or(hex(p)));
     }
-    if off == OFF_INPUT_CONFIG && size == 1 {
+    if off == OFF_INPUT && size == 1 {
         let v = p.first().copied().unwrap_or(0);
-        let name = ["USB", "SPDIF", "I2S", "ADAT", "SPDIF2", "SPDIF3", "SPDIF4"].get(v as usize).copied().unwrap_or("?");
-        return (n("input_config.input_source"), format!("{v} ({name})"));
+        let name = ["USB", "SPDIF", "I2S", "ADAT", "SPDIF2", "SPDIF3", "SPDIF4", "Bluetooth", "AirPlay", "VBAN"]
+            .get(v as usize).copied().unwrap_or("?");
+        return (n("input.source"), format!("{v} ({name})"));
     }
-    if (OFF_INPUT_CONFIG + 1..OFF_INPUT_CONFIG + 16).contains(&off) && size == 1 {
-        let k = off - OFF_INPUT_CONFIG;
-        let v = p.first().copied().unwrap_or(0);
-        let name = match k {
-            1 => "input_config.spdif_rx_pin".to_string(),
-            2 => "input_config.i2s_rx_pin".to_string(),
-            3 => return (n("input_config.i2s_input_rate"), format!("{v} ({} Hz)", ["44100", "48000", "96000"].get(v as usize).copied().unwrap_or("?"))),
-            4 => "input_config.i2s_input_channels".to_string(),
-            5..=7 => format!("input_config.i2s_rx_pin_ext[{}]", k - 5),
-            8..=10 => format!("input_config.spdif_rx_pin_ext[{}]", k - 8),
-            11 => "input_config.spdif_rx_count".to_string(),
-            12 => "input_config.i2s_clock_mode".to_string(),
-            13 => return (n("input_config.adat_input_pin"), if v == 0 { "unset".into() } else { format!("GPIO {v}") }),
-            14 => return (n("input_config.input_enable_p1"), if v == 0 { "0 (absent)".into() } else { format!("{v} (S/PDIF {} I2S {} ADAT {})", (v - 1) & 1, (v - 1) >> 1 & 1, (v - 1) >> 2 & 1) }),
-            _ => return (n("input_config.adat_clock_mode_p1"), format!("{v} ({})", match v { 0 => "absent", 2 => "slave", _ => "master" })),
-        };
-        return (name, v.to_string());
+    if off == OFF_PRESET_OPTIONS && size == 1 {
+        return (n("preset.recall"), hex(p));
     }
     match off.wrapping_sub(OFF_LG_SOUND_SYNC) {
         0 if size == 1 => return (n("lg_sound_sync.enabled"), flag(p)),
@@ -373,20 +409,14 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         6 if p.len() >= 2 => return (n("dac_mute.release_ms"), format!("{} ms", u16::from_le_bytes([p[0], p[1]]))),
         _ => {}
     }
-    if (OFF_CROSSOVER..OFF_ADAT).contains(&off) {
+    if (OFF_CROSSOVER..OFF_CHANNEL_NAMES).contains(&off) {
         let rel = off - OFF_CROSSOVER;
-        let (ch, b, sub) = (rel / 16 / 4, rel / 16 % 4, rel % 16);
+        // By output, not by channel
+        let (out, b, sub) = (rel / 16 / MAX_XOVER_BANDS, rel / 16 % MAX_XOVER_BANDS, rel % 16);
         if sub == 0 && size == 16 {
-            return (format!("xover[{ch}][{b}]"), band(p));
+            return (format!("xover[{out}][{b}]"), band(p));
         }
-        return (format!("xover[{ch}][{b}]+0x{sub:X}"), hex(p));
-    }
-    if off == OFF_ADAT && size == 1 {
-        return (n("adat_config.enabled"), flag(p));
-    }
-    if off == OFF_ADAT + 1 && size == 1 {
-        let v = p.first().copied().unwrap_or(0);
-        return (n("adat_config.pin"), if v == 0 { "default".into() } else { format!("GPIO {v}") });
+        return (format!("xover[{out}][{b}]+0x{sub:X}"), hex(p));
     }
     match off.wrapping_sub(OFF_PSYBASS) {
         0 => return (n("psybass.enabled"), flag(p)),
@@ -398,20 +428,30 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         20 => return (n("psybass.original_db"), f(p, " dB")),
         _ => {}
     }
-    if (OFF_UPMIX..OFF_SUBHARM).contains(&off) {
-        let k = off - OFF_UPMIX;
+    if (OFF_UPMIX..OFF_LINKS).contains(&off) {
+        let (profile, k) = ((off - OFF_UPMIX) / UPMIX_PROFILE_SIZE, (off - OFF_UPMIX) % UPMIX_PROFILE_SIZE);
+        let field = |name: &str| format!("upmix.p{profile}.{name}");
+        if k >= UPMIX_BASE_SIZE {
+            return match k - UPMIX_BASE_SIZE {
+                0 => (field("src_a"), hex(p)),
+                1 => (field("src_b"), hex(p)),
+                2 => (field("active_counts"), hex(p)),
+                4 => (field("back_offset_ms"), f(p, " ms")),
+                e if e >= 8 => (field(&format!("route[{}]+{}", (e - 8) / 4, (e - 8) % 4)), hex(p)),
+                e => (field(&format!("ext+{e}")), hex(p)),
+            };
+        }
         return match k {
-            // WireUpmixParams (bulk_params.h): three bytes, presence in
-            // 0.5 dB steps, then ten floats
-            0 => (n("upmix.enabled"), flag(p)),
-            1 => (n("upmix.center_mode"), byte(p)),
-            2 => (n("upmix.surround_mode"), byte(p)),
-            3 => (n("upmix.presence_q1"), p.first().map(|&v| format!("{:+.1} dB", (v as i8) as f32 * 0.5)).unwrap_or_default()),
-            _ if k >= 4 && (k - 4) % 4 == 0 && (k - 4) / 4 < UPMIX_FLOAT_FIELDS.len() => {
+            // Three bytes, presence in 0.5 dB steps, then ten floats
+            0 if size == 1 => (field("enabled"), flag(p)),
+            1 => (field("center_mode"), byte(p)),
+            2 => (field("surround_mode"), byte(p)),
+            3 => (field("presence_q1"), p.first().map(|&v| format!("{:+.1} dB", (v as i8) as f32 * 0.5)).unwrap_or_default()),
+            _ if k >= 4 && size == 4 && (k - 4) % 4 == 0 && (k - 4) / 4 < UPMIX_FLOAT_FIELDS.len() => {
                 let (name, unit) = UPMIX_FLOAT_FIELDS[(k - 4) / 4];
-                (format!("upmix.{name}"), f(p, unit))
+                (field(name), f(p, unit))
             }
-            _ => (format!("upmix+0x{k:X}"), hex(p)),
+            _ => (field(&format!("base+{k}")), hex(p)),
         };
     }
     match off.wrapping_sub(OFF_SUBHARM) {
@@ -430,8 +470,8 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
     }
     match off.wrapping_sub(OFF_TUBE) {
         0 => return (n("tube.enabled"), flag(p)),
-        1 => return (n("tube.tube_type"), byte(p)),
-        2 => return (n("tube.rectifier"), byte(p)),
+        1 => return (n("tube.tube_type"), named(p, crate::cs::catalog::TUBE_NAMES, "Type")),
+        2 => return (n("tube.rectifier"), named(p, &["Solid state", "GZ34 / 5AR4", "5U4", "5Y3"], "Rectifier")),
         3 => return (n("tube.xfmr_enabled"), flag(p)),
         4 => return (n("tube.output_mask"), hex(p)),
         8 => return (n("tube.drive_db"), f(p, " dB")),
@@ -445,26 +485,40 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         40 => return (n("tube.trim_db"), f(p, " dB")),
         _ => {}
     }
-    if (OFF_UPMIX2..OFF_SPATIAL).contains(&off) {
-        return (format!("upmix_v2+0x{:X}", off - OFF_UPMIX2), hex(p));
-    }
     match off.wrapping_sub(OFF_SPATIAL) {
         0 => return (n("spatial.enabled"), flag(p)),
-        1 => return (n("spatial.mode"), byte(p)),
+        1 => return (n("spatial.mode"), if p.first() == Some(&1) { "XTC".into() } else { "width".into() }),
         2 => return (n("spatial.pair_mask"), hex(p)),
         k @ (4 | 8 | 12 | 16 | 20 | 24 | 28) => {
-            let names = ["width_pct", "bass_width_pct", "shelf_hz", "span_deg", "atten_db", "mid_pct", "trim_db"];
-            return (format!("spatial.{}", names[(k - 4) / 4]), f(p, ""));
+            let (name, unit) = [("width_pct", "%"), ("bass_width_pct", "%"), ("shelf_hz", " Hz"), ("span_deg", "°"),
+                                ("atten_db", " dB"), ("mid_pct", "%"), ("trim_db", " dB")][(k - 4) / 4];
+            return (format!("spatial.{name}"), f(p, unit));
         }
         _ => {}
     }
+    let label = |names: &[&str]| p.first().map(|&v| names.get(v as usize).map_or(v.to_string(), |s| s.to_string())).unwrap_or_default();
     match off.wrapping_sub(OFF_DECODE) {
-        0 => return (n("decode.enabled_p1"), byte(p)),
-        1 => return (n("decode.drc_mode_p1"), byte(p)),
-        2 => return (n("decode.dialnorm_mode_p1"), byte(p)),
+        0 => return (n("decode.enabled"), flag(p)),
+        1 => return (n("decode.drc_mode"), label(&["off", "full", "half"])),
+        2 => return (n("decode.dialnorm_mode"), label(&["ignore", "apply"])),
         _ => {}
     }
-    if (OFF_LIMITER..OFF_UPMIX2).contains(&off) {
+    match off.wrapping_sub(OFF_TONE) {
+        0 => return (n("tone.enabled"), flag(p)),
+        1 => return (n("tone.mode"), label(&["Standard", "Quad 33", "Quad 34"])),
+        2 => return (n("tone.output_mask"), hex(p)),
+        4 => return (n("tone.bass_db"), f(p, " dB")),
+        8 => return (n("tone.treble_db"), f(p, " dB")),
+        12 => return (n("tone.tilt_db"), f(p, " dB")),
+        _ => {}
+    }
+    if (OFF_LINKS..OFF_TONE).contains(&off) && size == LINK_RECORD_SIZE && p.len() >= LINK_RECORD_SIZE {
+        let l = ChannelLink::parse(p);
+        let channels: Vec<String> = l.members().map(|c| (c + 1).to_string()).collect();
+        let value = if l.is_active() { format!("channels {} settings 0x{:x}", channels.join(", "), l.settings) } else { "empty".into() };
+        return (format!("links[{}]", (off - OFF_LINKS) / LINK_RECORD_SIZE), value);
+    }
+    if (OFF_LIMITER..OFF_DECODE).contains(&off) {
         let rel = off - OFF_LIMITER;
         let o = rel / 12;
         return match rel % 12 {
@@ -476,6 +530,51 @@ fn param(off: usize, size: usize, p: &[u8]) -> (String, String) {
         };
     }
     (format!("offset=0x{off:04X} size={size}"), hex(p))
+}
+
+/// One byte of the wiring record.
+fn wiring_byte(at: usize, p: &[u8]) -> (String, String) {
+    use wiring::*;
+    let v = p.first().copied().unwrap_or(0);
+    let array = |start: usize, name: &str| format!("wiring.{name}[{}]", at - start);
+    let pin = |unset: u8| if v == unset { "unset".to_string() } else { format!("GPIO {v}") };
+    let clock = if v == 1 { "slave" } else { "master" }.to_string();
+    let (name, value) = match at {
+        _ if at < OUTPUT_TYPES => return (array(OUTPUT_PINS, "output_pins"), v.to_string()),
+        _ if at < BCK_PIN => {
+            let kind = match v { 1 => "I2S", 2 => "PWM", _ => "SPDIF" };
+            return (array(OUTPUT_TYPES, "output_types"), format!("{v} ({kind})"));
+        }
+        _ if (I2S_RX_PIN_EXT..I2S_RX_PIN_EXT + 3).contains(&at) => return (array(I2S_RX_PIN_EXT, "i2s_rx_pin_ext"), v.to_string()),
+        _ if (SPDIF_RX_PIN_EXT..SPDIF_RX_PIN_EXT + 2).contains(&at) => return (array(SPDIF_RX_PIN_EXT, "spdif_rx_pin_ext"), v.to_string()),
+        _ if (OUTPUT_PINS_R..OUTPUT_PINS_R + 4).contains(&at) => return (array(OUTPUT_PINS_R, "output_pins_r"), v.to_string()),
+        _ if (PWM_LEVELS..PWM_LEVELS + 4).contains(&at) => {
+            let level = ["Low", "Medium", "High"].get(v as usize).map(|l| format!("{v} ({l})")).unwrap_or(v.to_string());
+            return (array(PWM_LEVELS, "output_pwm_levels"), level);
+        }
+        BCK_PIN => ("i2s_bck_pin", pin(0)),
+        MCK_PIN => ("i2s_mck_pin", pin(0)),
+        MCK_ENABLED => ("i2s_mck_enabled", flag(p)),
+        MCK_MULTIPLIER => ("i2s_mck_multiplier", if v == 1 { "256x" } else { "128x" }.into()),
+        SPDIF_RX_PIN => ("spdif_rx_pin", pin(0)),
+        I2S_RX_PIN => ("i2s_rx_pin", pin(0)),
+        I2S_RATE_P1 => ("i2s_input_rate", ["unset", "44100 Hz", "48000 Hz", "96000 Hz"].get(v as usize).copied().unwrap_or("?").into()),
+        I2S_CHANNELS => ("i2s_input_channels", v.to_string()),
+        ADAT_OUT_ENABLED => ("adat_enabled", flag(p)),
+        ADAT_OUT_PIN => ("adat_pin", pin(0)),
+        INPUT_BLOCKS => ("input_blocks", format!("S/PDIF {} x{}, I2S {}", if v & BLOCK_SPDIF_ON != 0 { "on" } else { "off" },
+                                                 (v & 3) + 1, if v & BLOCK_I2S_ON != 0 { "on" } else { "off" })),
+        I2S_CLOCK_MODE => ("i2s_clock_mode", clock),
+        CLOCK_PIN_MODE => ("i2s_clock_pin_mode", if v == 1 { "split" } else { "unified" }.into()),
+        BCK_PIN_SLAVE => ("i2s_bck_pin_slave", pin(0)),
+        ADAT_IN_PIN => ("adat_input_pin", pin(0xFF)),
+        ADAT_IN_ENABLED => ("adat_input_enabled", flag(p)),
+        ADAT_IN_CLOCK_MODE => ("adat_input_clock_mode", clock),
+        OUTPUT_BLOCK => ("output_block", format!("outputs {} x{}", if v & OUTPUT_BLOCK_OFF != 0 { "off" } else { "on" },
+                                                 if v & OUTPUT_BLOCK_COUNT == 0 { 4 } else { v & OUTPUT_BLOCK_COUNT })),
+        _ => ("spdif_rx_pin4", pin(0)),
+    };
+    (format!("wiring.{name}"), value)
 }
 
 #[cfg(test)]
@@ -508,6 +607,23 @@ mod tests {
     }
 
     #[test]
+    fn names_formats_and_rta_config_are_decoded() {
+        let mut p = vec![2, 0x0F, 0, 1, 3, 1, 0, 0];
+        p.extend_from_slice(b"TV\0junk");
+        p.resize(40, 0);
+        assert!(decode(&p).ends_with("v2.InputSourceName             source=3 name=\"TV\" src=HOST"), "{}", decode(&p));
+        p[1] = 0x10;
+        assert!(decode(&p).ends_with("name=\"TV\" src=HOST"));
+        assert!(decode(&p[..20]).contains("short: 20 bytes"));
+        assert!(decode(&[2, 0x0E, 0, 1, 1, 0xFF, 0, 0x81]).ends_with("AC-3 type=- muted=0 flags=0x81"));
+        let mut r = vec![2, 0x0D, 0, 1];
+        let c = crate::rta::RtaConfig { tap: 1, mask: 0x0003, fft_order: 10, avg_ms: 300, peak_decay_db_s: 12 };
+        r.extend_from_slice(&c.encode());
+        r.push(1);
+        assert!(decode(&r).ends_with("tap=out mask=0x0003 points=1024 avg=300ms decay=12 src=HOST"), "{}", decode(&r));
+    }
+
+    #[test]
     fn events_and_fallbacks() {
         assert_eq!(decode(&[0]), "Idle");
         assert!(decode(&[2, 7, 0, 9, 2, 0, 4, 0xFF]).contains("v2.SiggenState                 RUN reason=- type=4 ch=-"));
@@ -516,5 +632,38 @@ mod tests {
         assert!(decode(&[2, 0x1F, 0, 1, 0xAB]).contains("v2?evt=0x1F  AB"));
         let v1 = decode(&[1, 0, 0, 0, 0, 0, 0x20, 0xC1]);
         assert!(v1.starts_with("v1.MasterVolume") && v1.ends_with("-10.00 dB"), "{v1}");
+    }
+
+    /// V42: crossovers by output, the wiring record, tone, links, and the
+    /// events of 1.1.7 beta 4.
+    #[test]
+    fn new_sections_and_events_are_named() {
+        let line = |off: usize, v: &[u8]| decode(&param_packet(off as u16, 12, v));
+        let xover = line(OFF_CROSSOVER + (3 * MAX_XOVER_BANDS + 1) * 16, &[0u8; 16]);
+        assert!(xover.contains("[AUTOMATION] xover[3][1]"), "{xover}");
+        assert!(line(OFF_LOUDNESS + 1, &[1]).contains("loudness.treble_enabled"));
+        assert!(line(OFF_TONE + 1, &[2]).ends_with("Quad 34"));
+        assert!(line(OFF_TUBE + 1, &[1]).ends_with("12AX7 / ECC83"));
+        assert!(line(OFF_TUBE + 1, &[99]).ends_with("Type 99"));
+        assert!(line(OFF_TUBE + 2, &[2]).ends_with("5U4"));
+        assert!(line(OFF_SPATIAL + 1, &[1]).ends_with("XTC"));
+        assert!(line(OFF_SPATIAL + 1, &[0]).ends_with("width"));
+        assert!(line(OFF_SPATIAL + 16, &30.0f32.to_le_bytes()).ends_with("+30.000°"));
+        assert!(line(OFF_WIRING + wiring::OUTPUT_BLOCK, &[0x82]).ends_with("outputs off x2"));
+        assert!(line(OFF_WIRING + wiring::OUTPUT_TYPES + 1, &[2]).contains("wiring.output_types[1]"));
+        let link = ChannelLink { channels: 0b11, settings: 5, ..Default::default() };
+        assert!(line(OFF_LINKS + LINK_RECORD_SIZE, &link.record()).ends_with("channels 1, 2 settings 0x5"));
+        assert!(line(OFF_UPMIX + UPMIX_PROFILE_SIZE + 4, &50.0f32.to_le_bytes()).contains("upmix.p1.strength_pct"));
+
+        assert!(decode(&[2, 0x16, 0, 1, 0xFF, 3, 1, 0]).ends_with("valid=0x03FF selectable=0x0001"));
+        // The firmware's outcomes (notify.h NOTIFY_AUTOMATION_*) start at 1
+        for (code, what) in [(0, "reason 0"), (1, "started"), (2, "tripped"), (3, "conditionFalse"),
+                             (4, "eventEnded"), (5, "manualRefused"), (6, "reason 6")] {
+            let l = decode(&[2, 0x17, 0, 1, 2, code, 0xFF, 0]);
+            assert!(l.ends_with(&format!("automation=3 {what}")), "{l}");
+        }
+        assert!(decode(&[2, 0x17, 0, 1, 2, 1, 0, 0]).ends_with("automation=3 started event=1"));
+        assert!(decode(&[2, 0x18, 0, 1, 3, 0, 5, 0]).ends_with("flags=0x0003 in 5 s result=0"));
+        assert!(decode(&[2, 0x18, 0, 1]).ends_with("v2.SaveState (malformed: 4 bytes)"));
     }
 }

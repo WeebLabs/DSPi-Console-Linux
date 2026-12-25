@@ -227,6 +227,9 @@ impl AvahiBrowse {
                 "AllForNow" | "CacheExhausted" => {
                     if !ready {
                         ready = true;
+                        // Where an earlier browse saw them may be gone (a hub
+                        // that moved from Ethernet to Wi-Fi)
+                        *instances.lock().unwrap() = mine.clone();
                         sink(BrowseEvent::Ready);
                     }
                 }

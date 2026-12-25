@@ -483,7 +483,7 @@ fn wifi_info(d: &FakeHubDevice) -> HubDeviceInfo {
 }
 
 #[test]
-fn a_failover_to_wifi_keeps_the_handle_and_says_changed_and_resync_not_removed() {
+fn a_change_of_link_keeps_the_handle_and_says_changed_and_resync_not_removed() {
     let r = rig();
     let events = boxed::<RegistryEvent>();
     let e = Arc::clone(&events);
@@ -503,12 +503,12 @@ fn a_failover_to_wifi_keeps_the_handle_and_says_changed_and_resync_not_removed()
     drain(&remote);
     events.lock().unwrap().clear();
 
-    // USB unplugged: the link is taken away while the failover runs.
+    // The link is lost, and the other one tried.
     assert!(r.hub.switch_link(None, usb.info()));
     assert!(r.hub.attached_link_is_empty());
     assert!(!usb.has_sink(), "the old link no longer reaches the hub");
     assert_eq!(r.hub.run(get_levels(handle), remote.id(), WAIT).status, LinkStatus::NO_DEVICE);
-    assert_eq!(r.hub.shared_devices().len(), 1, "still listed during the failover window");
+    assert_eq!(r.hub.shared_devices().len(), 1, "still listed meanwhile");
     assert!(events.lock().unwrap().is_empty());
 
     // Reached over Wi-Fi: same handle, link "wifi", RESYNC 1, lock kept.
@@ -1404,4 +1404,21 @@ fn the_hub_is_freed_when_dropped() {
     r.hub.shutdown();
     drop(r.hub);
     assert!(wait_until(|| weak.upgrade().is_none()));
+}
+
+/// Whoever sends a board to its bootloader, it is waited for (macOS
+/// `LinkHub.expectReturn`).
+#[test]
+fn a_restart_asked_for_by_a_session_is_told() {
+    let r = rig();
+    let told = boxed::<String>();
+    let t = Arc::clone(&told);
+    r.hub.set_on_restart(move |s| t.lock().unwrap().push(s.to_string()));
+    r.hub.attach_device(device("E46058388B1A2E2C"));
+    let handle = r.hub.attached_handle().unwrap();
+    let remote = open(&r.hub, Role::Admin);
+    r.hub.run(get_levels(handle), remote.id(), WAIT);
+    assert!(told.lock().unwrap().is_empty());
+    r.hub.run(CmdRequest::for_command(3, handle, cmd::SYS_ENTER_BOOTLOADER, Direction::Set, 0, 0, vec![]), remote.id(), WAIT);
+    assert_eq!(*told.lock().unwrap(), ["E46058388B1A2E2C"]);
 }

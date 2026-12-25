@@ -20,7 +20,7 @@
 //! - The binder shares the board the local UI is on: the USB board, or the
 //!   Wi-Fi device this Console holds the control of (macOS `LinkHub`
 //!   `selectWiFiDevice` / `usbDetached` / `usbDeviceReady`, spec 9.1.2). A
-//!   USB board that fails over to Wi-Fi (or comes back) keeps its handle:
+//!   device that moves between Wi-Fi and Bluetooth, or back to USB, keeps its handle:
 //!   the link under the hub's slot changes. A board reached through another
 //!   hub is never shared.
 
@@ -188,6 +188,16 @@ impl HubDevice for TransportHubDevice {
         execute_paged(&as_session, request)
     }
 
+    fn execute_poll_as(&self, request: &CmdRequest, session: SessionId) -> CmdResponse {
+        if request.direction != Direction::Get || is_whole_blob(request) {
+            return self.execute_as(request, session);
+        }
+        if !self.is_connected() {
+            return self.response(request.tag, LinkStatus::NO_DEVICE);
+        }
+        self.answer(request, self.transport.exec_poll_as(&to_transport(request), session))
+    }
+
     fn attributes_writes(&self) -> bool {
         self.transport.attributes_writes()
     }
@@ -224,7 +234,12 @@ impl TransportHubDevice {
         if !self.is_connected() {
             return CmdResponse { tag, status: LinkStatus::NO_DEVICE, payload: vec![] };
         }
-        match self.transport.exec_as(&to_transport(request), session) {
+        self.answer(request, self.transport.exec_as(&to_transport(request), session))
+    }
+
+    fn answer(&self, request: &CmdRequest, result: Result<Vec<u8>, VcStatus>) -> CmdResponse {
+        let tag = request.tag;
+        match result {
             Ok(mut data) => {
                 match request.direction {
                     Direction::Get => data.truncate(request.w_length as usize),
@@ -365,13 +380,13 @@ fn identity_from(
 /// The Wi-Fi side, as the hub needs it.
 #[derive(Clone, Default)]
 pub enum WifiShare {
-    /// Not on a Wi-Fi device (or its link is offline or refused).
+    /// Not on a wireless device (or its link is offline or refused).
     #[default]
     Idle,
-    /// The core is on this Wi-Fi device and this Console holds its control.
+    /// The core is on this device, over Wi-Fi or Bluetooth, and this Console holds its control.
     Driving { transport: Arc<dyn Transport>, serial: String },
-    /// The open USB board left and its Wi-Fi path is being claimed.
-    FailingOver { serial: String },
+    /// The device's link is lost and its other one is being tried.
+    Moving { serial: String },
     /// Another controller took or holds the device: let go of it, saying so.
     LetGo { serial: String, note: OfflineNote },
 }
@@ -381,21 +396,21 @@ pub enum ShareTarget {
     None,
     /// The USB board the core has open.
     Usb { transport: Arc<dyn Transport>, serial_fallback: String },
-    /// The Wi-Fi device the core is on.
+    /// The device the core is on over Wi-Fi or Bluetooth.
     Wifi { transport: Arc<dyn Transport>, serial: String },
-    /// The USB board `serial` left and Wi-Fi is being tried: the slot stays,
-    /// empty, so its handle and its clients' state survive.
-    FailingOver { serial: String },
+    /// `serial` lost its link and the other one is being tried: the slot
+    /// stays, empty, so its handle and its clients' state survive.
+    Moving { serial: String },
 }
 
 impl ShareTarget {
-    /// The Wi-Fi device while the core is on it (or failing over to it),
+    /// The Wi-Fi device while the core is on it (or moving links),
     /// else the USB board (macOS: the hub drives the Wi-Fi path; the USB
     /// board stays open, unattached).
     pub fn of(usb: Option<(Arc<dyn Transport>, String)>, wifi: &WifiShare) -> ShareTarget {
         match wifi {
             WifiShare::Driving { transport, serial } => ShareTarget::Wifi { transport: Arc::clone(transport), serial: serial.clone() },
-            WifiShare::FailingOver { serial } => ShareTarget::FailingOver { serial: serial.clone() },
+            WifiShare::Moving { serial } => ShareTarget::Moving { serial: serial.clone() },
             WifiShare::Idle | WifiShare::LetGo { .. } => match usb {
                 Some((transport, serial_fallback)) => ShareTarget::Usb { transport, serial_fallback },
                 None => ShareTarget::None,
@@ -408,15 +423,15 @@ impl ShareTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Bound {
     Usb { generation: u64 },
-    /// A failover continues the USB generation, so the transport itself
-    /// tells two Wi-Fi connections apart.
+    /// A move between links continues the generation, so the transport
+    /// itself tells two connections apart.
     Wifi { generation: u64, transport: usize },
-    FailingOver { serial: String },
+    Moving { serial: String },
 }
 
 impl Bound {
     fn is_wifi_side(&self) -> bool {
-        matches!(self, Bound::Wifi { .. } | Bound::FailingOver { .. })
+        matches!(self, Bound::Wifi { .. } | Bound::Moving { .. })
     }
 }
 
@@ -527,17 +542,18 @@ impl UsbBinder {
                 self.probe(transport, serial_fallback, epoch, LinkKind::Usb);
             }
             ShareTarget::Wifi { transport, serial } if transport.is_connected() => {
+                let link = if transport.caps().link == tp::LinkKind::Ble { LinkKind::Ble } else { LinkKind::Wifi };
                 let key = Bound::Wifi { generation: transport.generation(), transport: transport_key(&transport) };
                 let Ok(previous) = self.state.lock().unwrap().rebind(key) else { return };
                 let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 hub.unlist_legacy();
                 let attached = hub.attached_info().filter(|i| i.serial.eq_ignore_ascii_case(&serial));
                 match attached {
-                    // The board the hub had (a failover, or a reconnect at a
+                    // The board the hub had (Wi-Fi to Bluetooth or back, or a
                     // new address): keep what was read, change the link
-                    // (macOS usbDetached).
+                    // (macOS switchLink).
                     Some(mut info) if previous.as_ref().is_some_and(Bound::is_wifi_side) => {
-                        info.link = LinkKind::Wifi;
+                        info.link = link;
                         let device = TransportHubDevice::new(Arc::clone(&transport), info.clone());
                         {
                             let mut st = self.state.lock().unwrap();
@@ -552,12 +568,12 @@ impl UsbBinder {
                     // A pick: detach whatever is attached, as in any switch.
                     _ => {
                         hub.detach_device();
-                        self.probe(transport, serial, epoch, LinkKind::Wifi);
+                        self.probe(transport, serial, epoch, link);
                     }
                 }
             }
-            ShareTarget::FailingOver { serial } => {
-                let Ok(_) = self.state.lock().unwrap().rebind(Bound::FailingOver { serial: serial.clone() }) else { return };
+            ShareTarget::Moving { serial } => {
+                let Ok(_) = self.state.lock().unwrap().rebind(Bound::Moving { serial: serial.clone() }) else { return };
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 hub.unlist_legacy();
                 match hub.attached_info().filter(|i| i.serial.eq_ignore_ascii_case(&serial)) {
@@ -631,7 +647,7 @@ impl UsbBinder {
                         st.device = Some(Arc::clone(&device));
                         drop(st);
                         // The board the hub has on the other link (or none
-                        // under it, mid-failover) moves here in place.
+                        // under it, mid-move) moves here in place.
                         let in_place = h
                             .attached_info()
                             .is_some_and(|a| a.serial.eq_ignore_ascii_case(&info.serial) && (a.link != info.link || h.attached_link_is_empty()));
@@ -958,13 +974,86 @@ mod tests {
         h.shutdown();
     }
 
-    /// M11 (spec 9.1.2, macOS `LinkHub.usbDetached` / `switchLink`): the
-    /// shared USB board fails over to Wi-Fi and comes back, keeping its
-    /// handle; clients see `device.changed` with the link and RESYNC 1, never
+    /// macOS `testRouterSendsWiFiPollsBesideItsOrderedQueue`: over Wi-Fi a
+    /// client's meter read does not wait behind a command being resent, and
+    /// is itself sent once; a write still waits its turn.
+    #[cfg(not(dspi_no_fake_wire))]
+    #[test]
+    fn a_wireless_boards_polls_go_beside_the_queue() {
+        use crate::link::hub::poll::{PollRequest, PollSpec};
+        use crate::registry::vc;
+        use crate::wifi::fake::{FakeDevice, Model};
+        use crate::wifi::transport::{ConnectOptions, WifiTransport};
+        const SN: &str = "E46058388B1A2E2C";
+        const TOKEN: [u8; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+        const LEVELS: VendorCommand = vc::MEAS::LEVELS;
+
+        let h = hub();
+        let polled = Arc::new(Mutex::new(0));
+        let p = Arc::clone(&polled);
+        let client = h.open_session(
+            Role::Control,
+            None,
+            None,
+            SessionCallbacks { poll: Some(Arc::new(move |_| *p.lock().unwrap() += 1)), ..Default::default() },
+        );
+        let dev = FakeDevice::start(Model::new(SN), Some(TOKEN));
+        // No pushes, so that every read is a request.
+        dev.model().unsupported.insert(vc::RADIO::TELEMETRY.id);
+        let mut o = ConnectOptions::new(&dev.host(), dev.port());
+        o.serial = Some(SN.into());
+        o.token = TOKEN.to_vec();
+        o.identity = Some(crate::wifi::engine::Identity { client_id: [5; 8], name: "Linux PC".into() });
+        let wifi = WifiTransport::connect(o).unwrap();
+        let binder = UsbBinder::with_delays(&h, vec![Duration::ZERO; 3]);
+        binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert!(wait_until(|| h.is_device_attached()));
+        let handle = h.attached_handle().unwrap();
+        let get = |tag, c: &VendorCommand, len| CmdRequest::for_command(tag, handle, c.id, Direction::Get, 0, len, vec![]);
+        let sent = |id: u16| dev.received().iter().filter(|r| r.command_id() == id).count();
+        // The hub's own first reads are done.
+        assert_eq!(h.run(get(1, &vc::SYS::PLATFORM, 7), client.id(), Duration::from_secs(5)).status, LinkStatus::OK);
+
+        // Every request for the serial is lost: it holds the queue for its
+        // whole resend schedule.
+        dev.faults().drop_command = Some(vc::SYS::SERIAL.id);
+        let answers: Arc<Mutex<Vec<u16>>> = Arc::default();
+        let submit = |request: CmdRequest| {
+            let a = Arc::clone(&answers);
+            h.submit(request, client.id(), Box::new(move |r| a.lock().unwrap().push(r.tag)));
+        };
+        submit(get(2, &vc::SYS::SERIAL, 16));
+        submit(CmdRequest::for_command(3, handle, 0x0560, Direction::Set, 0, 4, vec![0, 0, 0xA0, 0xC1]));
+        let started = std::time::Instant::now();
+        assert_eq!(h.run(get(4, &LEVELS, 41), client.id(), Duration::from_secs(5)).status, LinkStatus::OK);
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+        // The hub's scheduler, for a command that is no meter.
+        let spec = PollSpec { handle, req: vc::SYS::PLATFORM.id as u8, w_value: 0, w_index: vc::SYS::PLATFORM.id & 0xFF00, len: 7 };
+        h.subscribe_polls(client.id(), &[PollRequest { slot: 0, spec, hz: 20.0 }]).unwrap();
+        assert!(wait_until(|| *polled.lock().unwrap() > 0));
+        assert!(answers.lock().unwrap().is_empty(), "both still wait");
+        assert_eq!(sent(0x0560), 0, "a write keeps its place");
+        assert!((0..4).any(|_| wait_until(|| answers.lock().unwrap().len() == 2)));
+        assert_eq!(*answers.lock().unwrap(), [2, 3]);
+
+        // A lost meter read is not sent again.
+        dev.clear_received();
+        dev.faults().drop_command = None;
+        dev.faults().drop_next_out = 1;
+        let r = h.run(get(5, &LEVELS, 41), client.id(), Duration::from_secs(5));
+        if r.status != LinkStatus::OK {
+            assert_eq!(r.status, LinkStatus::TIMEOUT);
+        }
+        assert_eq!(sent(LEVELS.id), 1);
+        wifi.close();
+    }
+
+    /// M11 (spec 9.1.2, macOS `LinkHub.switchLink`): the shared board moves
+    /// from one link to another and back to USB, keeping its handle; clients see `device.changed` with the link and RESYNC 1, never
     /// a removal; a client's write over Wi-Fi comes back with its origin.
     #[cfg(not(dspi_no_fake_wire))]
     #[test]
-    fn a_failover_moves_the_shared_board_to_wifi_and_back_in_place() {
+    fn the_shared_board_moves_between_links_in_place() {
         use crate::link::frames::{resync_reason, ResyncFrame};
         use crate::link::hub::registry::RegistryEvent;
         use crate::link::hub::relay::RelayItem;
@@ -991,11 +1080,11 @@ mod tests {
         let handle = h.attached_handle().unwrap();
         assert_eq!(h.attached_info().unwrap().link, LinkKind::Usb);
 
-        // Unplugged with a Wi-Fi path: the slot stays, empty, while Wi-Fi is tried.
+        // Its link gone and another tried: the slot stays, empty.
         usb.connected.store(false, Ordering::SeqCst);
         events.lock().unwrap().clear();
         drain(&client);
-        binder.share(None, &WifiShare::FailingOver { serial: SN.into() });
+        binder.share(None, &WifiShare::Moving { serial: SN.into() });
         assert_eq!(h.attached_handle(), Some(handle));
         assert!(h.attached_link_is_empty());
         assert_eq!(h.shared_devices().len(), 1, "still listed, not removed");
@@ -1019,6 +1108,22 @@ mod tests {
         // The same again changes nothing.
         binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
         assert_eq!(h.attached_info().unwrap().link, LinkKind::Wifi);
+
+        // Wi-Fi lost, reached over Bluetooth: the same again.
+        let mut o = ConnectOptions::new("", 0);
+        o.serial = Some(SN.into());
+        o.token = TOKEN.to_vec();
+        o.identity = Some(crate::wifi::engine::Identity { client_id: [5; 8], name: "Linux PC".into() });
+        o.via = Some(crate::wifi::controller::tests::ble_source(dev.addr()));
+        let ble = WifiTransport::connect(o).unwrap();
+        binder.share(None, &WifiShare::Moving { serial: SN.into() });
+        binder.share(None, &WifiShare::Driving { transport: ble.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert_eq!((h.attached_handle(), h.attached_info().unwrap().link), (Some(handle), LinkKind::Ble));
+        ble.close();
+        binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
+        assert_eq!((h.attached_handle(), h.attached_info().unwrap().link), (Some(handle), LinkKind::Wifi));
+        wifi.take_control();
+        drain(&client);
 
         // A client's write goes over Wi-Fi; its notification names the client.
         let volume = CmdRequest::for_command(1, handle, 0x0560, Direction::Set, 0, 4, vec![0, 0, 0xA0, 0xC1]);
@@ -1045,7 +1150,7 @@ mod tests {
         assert!(events.lock().unwrap().iter().all(|e| matches!(e, RegistryEvent::Changed(_))));
 
         // On Wi-Fi again, then taken by another controller: offline, saying who.
-        binder.share(None, &WifiShare::FailingOver { serial: SN.into() });
+        binder.share(None, &WifiShare::Moving { serial: SN.into() });
         binder.share(None, &WifiShare::Driving { transport: wifi.clone() as Arc<dyn Transport>, serial: SN.into() });
         assert_eq!(h.attached_info().unwrap().link, LinkKind::Wifi);
         let note = OfflineNote { reason: OfflineReason::Taken, holder: Some("Studio Mac".into()) };

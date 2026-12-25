@@ -19,6 +19,7 @@ AppWindow {
     readonly property int numOut: bridge.numOutputChannels
 
     function outputNames() {
+        bridge.namesRevision
         var n = []
         for (var o = 0; o < numOut; o++) n.push(bridge.channelName(o + 2))
         return n
@@ -44,13 +45,14 @@ AppWindow {
         var A = Math.max(4.47e-3 * (Math.pow(10, 0.025 * phon) - 1.15) + threshold, 1e-10)
         return (10 / af) * Math.log(A) / Math.LN10 - lu + 94
     }
-    // [[f, dB]] for the reference SPL and intensity
-    function curve(ref, intensity) {
+    // [[f, dB]] for the reference SPL and intensity; without treble, nothing
+    // above 1 kHz
+    function curve(ref, intensity, treble) {
         var phon = Math.min(Math.max(ref + curveVolumeDB, 20), ref)
         var pts = []
         for (var i = 0; i < isoTable.length; i++) {
             var d = isoTable[i], g = 0
-            if (phon < ref) {
+            if (phon < ref && (treble || d[0] <= 1000)) {
                 var freq = isoSPL(d[3], d[1], d[2], phon) - isoSPL(d[3], d[1], d[2], ref)
                 g = (freq - (phon - ref)) * intensity / 100
             }
@@ -118,6 +120,8 @@ AppWindow {
                         property real ref: refRow.displayValue
                         property real intensity: intensityRow.displayValue
                         property bool active: bridge.loudnessEnabled
+                        property bool treble: bridge.loudnessTreble
+                        onTrebleChanged: requestPaint()
                         onRefChanged: requestPaint()
                         onIntensityChanged: requestPaint()
                         onActiveChanged: requestPaint()
@@ -131,7 +135,7 @@ AppWindow {
                             var lo = Math.log(20), hi = Math.log(20000)
                             function xOf(f) { return left + (Math.log(f) - lo) / (hi - lo) * w }
 
-                            var pts = win.curve(ref, intensity)
+                            var pts = win.curve(ref, intensity, treble)
                             var mn = 1e9, mx = -1e9
                             for (var i = 0; i < pts.length; i++) {
                                 mn = Math.min(mn, pts[i][1]); mx = Math.max(mx, pts[i][1])
@@ -153,7 +157,7 @@ AppWindow {
                                 ctx.fillText(marks[i][1], gx, h + 12)
                             }
                             ctx.textAlign = "right"
-                            var step = dMax - dMin > 30 ? 10 : 5
+                            var step = dMax - dMin > 40 ? 10 : 5
                             for (var g = Math.ceil(dMin / step) * step; g <= dMax; g += step) {
                                 var gy = yOf(g)
                                 ctx.beginPath(); ctx.moveTo(left, gy); ctx.lineTo(left + w, gy); ctx.stroke()
@@ -215,7 +219,7 @@ AppWindow {
 
                 ParamRow {
                     id: refRow
-                    label: "Reference SPL"; unit: "dB"; from: 40; to: 100; stepSize: 0.5; decimals: 1
+                    label: "Reference SPL"; unit: "dB"; from: 40; to: 100; stepSize: 0.5; decimals: 1; defaultValue: 87
                     value: bridge.loudnessRefSPL
                     caption: "SPL at 1 kHz when USB volume is 0 dB. Lower = more compensation per dB of volume reduction."
                     onLiveChanged: bridge.setLoudnessRef(v, true)
@@ -224,11 +228,42 @@ AppWindow {
                 Divider {}
                 ParamRow {
                     id: intensityRow
-                    label: "Intensity"; unit: "%"; from: 0; to: 200; stepSize: 1; decimals: 1
+                    label: "Intensity"; unit: "%"; from: 0; to: 200; stepSize: 1; decimals: 1; defaultValue: 100
                     value: bridge.loudnessIntensity
                     caption: "Scales the ISO 226 compensation. 100% = standard curve. 0% = bypassed. Over 100% = exaggerated."
                     onLiveChanged: bridge.setLoudnessIntensity(v, true)
                     onCommitted: bridge.setLoudnessIntensity(v)
+                }
+                Divider {}
+                Column {
+                    width: parent.width
+                    spacing: 6
+                    Item {
+                        width: parent.width
+                        height: trebleSwitch.height
+                        Text {
+                            textFormat: Text.PlainText
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Treble"
+                            font.pixelSize: 13
+                            color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9)
+                        }
+                        ToggleSwitch {
+                            id: trebleSwitch
+                            objectName: "loudnessTreble"
+                            anchors.right: parent.right
+                            checked: bridge.loudnessTreble
+                            onToggled: bridge.setLoudnessTreble(!bridge.loudnessTreble)
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        font.pixelSize: 11
+                        color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+                        text: "Turn off to compensate the bass only and leave the treble untouched."
+                    }
                 }
                 Divider {}
 

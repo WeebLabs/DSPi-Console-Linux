@@ -13,15 +13,16 @@
 //! are reported as missing, as the macOS Console does.
 //!
 //! Import follows the macOS Console (`PresetDocumentTransfer`): the audio
-//! processing goes in one bulk SET that leaves the device's I/O, input source,
-//! limiters and decode settings as they are; volumes and the hardware I/O are
-//! applied only when the user asks, the I/O through `pinio::PinIoApply` and
-//! single SETs. What could not be applied is reported, in the macOS wording.
+//! processing goes in one bulk SET, channel links included (a loaded link
+//! moves no values), which carries nothing of the device's own settings; the
+//! listening volume and the hardware I/O are applied only when the user asks,
+//! the I/O through `pinio::PinIoApply` and single SETs. The master volume is
+//! never applied. What could not be applied is reported, in the macOS wording.
 
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commands::round_master_volume;
+use crate::links::{self, LinkTable};
 use crate::pinio::{input_source_title, PinIoConfig, ADAT_INPUT_PIN_UNSET};
 use crate::protocol::*;
 use crate::state::DspState;
@@ -49,7 +50,6 @@ const SPDIF_RX_PIN_DEFAULTS: [u8; 4] = [5, 20, 21, 22];
 const I2S_RX_PIN_DEFAULTS: [u8; 4] = [1, 2, 3, 4];
 const ADAT_PIN_DEFAULT: u8 = 12;
 const DAC_HW_MUTE_PIN_NONE: u8 = 0xFF;
-const MASTER_VOLUME_MODE_WITH_PRESET: u8 = 1;
 
 /// The S/PDIF block count for a 1.1.6 document's optional-input mask (bit 0
 /// = input 2): the highest input it enables, so a sparse mask (only input 3)
@@ -139,8 +139,14 @@ fn set_name(dst: &mut [u8; CHANNEL_NAME_LEN], name: &str) {
     dst[..n].copy_from_slice(&name.as_bytes()[..n]);
 }
 
+/// "1.1.7", "1.1.7-beta4".
+pub(crate) fn firmware_text(s: &DspState) -> String {
+    format!("{}.{}.{}", s.fw_major, s.fw_minor, s.fw_patch)
+        + &if s.fw_beta > 0 && s.fw_beta != FW_BETA_EARLY { format!("-beta{}", s.fw_beta) } else { String::new() }
+}
+
 /// ISO-8601 UTC for now, without a date library.
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
@@ -178,14 +184,79 @@ fn band_from(v: &Value, xover: bool) -> (FilterParams, bool) {
 // Export
 // ═══════════════════════════════════════════════════════════════════
 
-/// The device's configuration as a document. `links` is the app's input-pair
-/// link mask (bit p = pair p), which the firmware doesn't hold.
-pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String {
+fn link_json(l: &ChannelLink, inputs: u8) -> Value {
+    let has = |s: u8| l.settings & s != 0;
+    json!({
+        "name": l.name_str(),
+        "inputs": l.members().filter(|&c| c < inputs).collect::<Vec<_>>(),
+        "outputs": l.members().filter(|&c| c >= inputs).map(|c| c - inputs).collect::<Vec<_>>(),
+        "eq": has(LINK_S_EQ), "eqBands": (0..16).filter(|b| l.eq_bands & (1 << b) != 0).collect::<Vec<u8>>(),
+        "crossover": has(LINK_S_XOVER), "gain": has(LINK_S_GAIN), "mute": has(LINK_S_MUTE), "delay": has(LINK_S_DELAY),
+        "keepGainDifferences": l.keep & LINK_S_GAIN != 0, "keepDelayDifferences": l.keep & LINK_S_DELAY != 0,
+    })
+}
+
+/// The link on a device with these channels; inactive when fewer than two remain.
+fn link_from(b: &Value, inputs: u8, outputs: u8) -> ChannelLink {
+    let mask = |key: &str, count: u8, base: u8| {
+        ints(b, key).unwrap_or_default().into_iter().filter(|&c| (0..count as i64).contains(&c))
+            .fold(0u16, |m, c| m | 1 << (c as u8 + base))
+    };
+    let (ins, outs) = (mask("inputs", inputs, 0), mask("outputs", outputs, inputs));
+    let mut l = ChannelLink { channels: if ins != 0 { ins } else { outs }, ..Default::default() };
+    l.set_name(&text(b, "name").unwrap_or_default());
+    for (key, bit) in [("eq", LINK_S_EQ), ("crossover", LINK_S_XOVER), ("gain", LINK_S_GAIN), ("mute", LINK_S_MUTE), ("delay", LINK_S_DELAY)] {
+        if flag(b, key, false) { l.settings |= bit; }
+    }
+    if l.settings & LINK_S_EQ != 0 {
+        l.eq_bands = mask("eqBands", 16, 0) & links::LINK_ALL_BANDS;
+    }
+    for (key, bit) in [("keepGainDifferences", LINK_S_GAIN), ("keepDelayDifferences", LINK_S_DELAY)] {
+        if flag(b, key, false) { l.keep |= bit; }
+    }
+    if ins != 0 { l.settings &= LINK_S_INPUTS; }
+    l.tidy();
+    l
+}
+
+/// The document's links on a device with these channels. A file from before
+/// linking keeps the device's output links and names input pairs only.
+fn link_table(v: &Value, inputs: u8, outputs: u8, current: &LinkTable) -> LinkTable {
+    let mut table = LinkTable::default();
+    let g = v.get("global").unwrap_or(&Value::Null);
+    let free = |t: &LinkTable| t.iter().position(|l| !l.is_active());
+    if let Some(blocks) = g.get("links").and_then(Value::as_array) {
+        for b in blocks {
+            let l = link_from(b, inputs, outputs);
+            let Some(i) = free(&table) else { break };
+            if links::check(&table, i, &l, inputs, inputs + outputs) == links::LinkCheck::Ok {
+                table[i] = l;
+            }
+        }
+        return table;
+    }
+    for (i, l) in current.iter().enumerate() {
+        if l.channels & ((1u32 << inputs) - 1) as u16 == 0 {
+            table[i] = *l;
+        }
+    }
+    let pairs = g.get("inputPairLinked").and_then(Value::as_array).cloned().unwrap_or_default();
+    for (p, on) in pairs.iter().enumerate().take(inputs as usize / 2) {
+        if on.as_bool() == Some(true) {
+            let Some(i) = free(&table) else { break };
+            table[i] = links::starting(&table, 0b11 << (2 * p), true);
+        }
+    }
+    table
+}
+
+/// The device's configuration as a document.
+pub fn export(s: &DspState, name: &str, app_version: &str) -> String {
+    let pairs = links::input_pair_mask(&s.links, s.num_input_channels);
     let rp2350 = s.platform_id == 1;
     let n_in = s.num_input_channels as usize;
     let n_out = s.num_output_channels as usize;
-    let fw = format!("{}.{}.{}", s.fw_major, s.fw_minor, s.fw_patch)
-        + &if s.fw_beta > 0 && s.fw_beta != FW_BETA_EARLY { format!("-beta{}", s.fw_beta) } else { String::new() };
+    let fw = firmware_text(s);
 
     let mut channels = Vec::new();
     for i in 0..n_in {
@@ -225,17 +296,24 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         "name": name, "savedUtc": utc_now(), "appVersion": app_version,
         "platform": platform_name(s.platform_id), "firmwareVersion": fw,
         "wireFormatVersion": s.format_version, "inputChannelCount": n_in, "outputChannelCount": n_out,
-        "masterVolumeMode": s.master_volume_mode, "outputConfigMode": s.output_config_mode,
     }));
     doc.insert("global".into(), json!({
         "inputPreampsDb": s.input_preamp_db.to_vec(), "bypass": s.bypass,
         "masterVolumeDb": s.master_volume_db, "userVolumeDb": s.user_volume_db,
         "inputSource": s.input_source, "lgSoundSyncEnabled": s.lg_sound_sync_enabled,
-        "inputPairLinked": (0..4).map(|p| links >> p & 1 == 1).collect::<Vec<_>>(),
+        // For apps that predate `links`
+        "inputPairLinked": (0..4).map(|p| pairs >> p & 1 == 1).collect::<Vec<_>>(),
+        "links": s.links.iter().filter(|l| l.is_active()).map(|l| link_json(l, s.num_input_channels)).collect::<Vec<_>>(),
+        "recall": s.preset_recall,
     }));
     doc.insert("loudness".into(), json!({
         "enabled": s.loudness_enabled, "refSpl": s.loudness_ref_spl,
         "intensityPct": s.loudness_intensity, "outputMask": s.loudness_output_mask,
+        "trebleEnabled": s.loudness_treble,
+    }));
+    doc.insert("tone".into(), json!({
+        "enabled": s.tone_enabled, "mode": s.tone_mode, "bassDb": s.tone_bass_db, "trebleDb": s.tone_treble_db,
+        "tiltDb": s.tone_tilt_db, "outputMask": s.tone_output_mask,
     }));
     doc.insert("crossfeed".into(), json!({
         "enabled": s.crossfeed_enabled, "preset": s.crossfeed_preset, "freqHz": s.crossfeed_freq,
@@ -275,11 +353,8 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         "widthPct": s.spatial[0], "bassWidthPct": s.spatial[1], "shelfHz": s.spatial[2], "spanDeg": s.spatial[3],
         "attenDb": s.spatial[4], "midPct": s.spatial[5], "trimDb": s.spatial[6],
     }));
-    // Stored plus one on the device; 0 is the firmware default
-    let dp1 = |k: usize, def: u8| if s.decode_config_p1[k] == 0 { def } else { s.decode_config_p1[k] - 1 };
-    doc.insert("decode".into(), json!({
-        "enabled": dp1(0, 1) != 0, "drcMode": dp1(1, 1), "dialnormMode": dp1(2, 1),
-    }));
+    let (decode_on, drc, dialnorm) = s.decode_config();
+    doc.insert("decode".into(), json!({ "enabled": decode_on, "drcMode": drc, "dialnormMode": dialnorm }));
     doc.insert("channels".into(), Value::Array(channels));
     doc.insert("matrix".into(), Value::Array(matrix));
     let rate_hz = [44_100u32, 48_000, 96_000][(s.i2s_input_rate as usize).min(2)];
@@ -309,6 +384,11 @@ pub fn export(s: &DspState, name: &str, app_version: &str, links: u8) -> String 
         "adatInputEnabled": s.adat_input_enabled, "adatInputPin": s.adat_input_pin,
         "adatInputClockMode": s.adat_input_clock_mode, "dacHwMute": Value::Null,
     });
+    io["outputSlotCount"] = json!(s.output_slot_count);
+    // Absent on a board without the switch
+    if rp2350 {
+        io["outputsEnabled"] = json!(s.outputs_on);
+    }
     if s.dac_mute_supported {
         io["dacHwMute"] = json!({ "enabled": s.dac_mute_enabled, "activeLow": s.dac_mute_active_low,
                                   "pin": s.dac_mute_pin, "holdMs": s.dac_mute_hold_ms, "releaseMs": s.dac_mute_release_ms });
@@ -358,16 +438,20 @@ pub const IMPORT_HARDWARE: u32 = 2;
 /// settings stay as they are (the Windows Console's IO-only apply, used by
 /// the device backup).
 pub const IMPORT_IO_ONLY: u32 = 4;
+/// A device restore (macOS `restoreMode`): what the document lacks takes its
+/// factory state instead of staying as it is (`filled_for_restore`), its links
+/// are the only ones, and LG Sound Sync, the DAC mute and (with
+/// `IMPORT_IO_ONLY`) the input source are the restore's own to set.
+pub const IMPORT_RESTORE: u32 = 8;
+/// With `IMPORT_HARDWARE`: only what a preset with wiring of its own keeps,
+/// so no limiters and no decode settings (macOS `onlyPresetWiring`).
+pub const IMPORT_ONLY_PRESET_WIRING: u32 = 16;
 
-/// What an import did, as lines for the user, and the input-pair links to
-/// restore (app state, not the device's).
+/// What an import did, as lines for the user.
 #[derive(Default)]
 pub struct ImportReport {
     pub lines: Vec<String>,
     pub clean: bool,
-    pub links: Option<u8>,
-    /// Hardware I/O was written outside a preset (save it as the output config).
-    pub hardware_written: bool,
     /// Another console held the device lock: nothing was applied.
     pub locked_out: bool,
     /// The document's channels this device lacks, by name.
@@ -376,12 +460,114 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
 }
 
+/// The document with every gap filled by the factory state (macOS
+/// `filledForRestore`), so a preset does not take on what the one restored
+/// before it left live. Only what the device has is filled, so a gap for a
+/// feature it lacks is not reported as skipped.
+pub(crate) fn filled_for_restore(v: &Value, inputs: usize, outputs: usize, rp2350: bool) -> Value {
+    let mut doc = v.clone();
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    let mut blocks = vec![
+        ("loudness", json!({ "enabled": false, "refSpl": 83.0, "intensityPct": 100.0, "outputMask": 0xFFFF, "trebleEnabled": true })),
+        ("tone", json!({ "enabled": true, "mode": 0, "bassDb": 0.0, "trebleDb": 0.0, "tiltDb": 0.0, "outputMask": 0xFFFF })),
+        ("crossfeed", json!({ "enabled": false, "preset": 0, "freqHz": 700.0, "feedDb": 4.5, "itd": true, "outputPairMask": 1 })),
+        ("leveller", json!({ "enabled": false, "speed": 0, "lookahead": true, "amountPct": 50.0, "maxGainDb": 15.0,
+                             "gateDb": -96.0, "detectorMask": 0xFF, "applyMask": 0xFF })),
+        ("psybass", json!({ "enabled": false, "cutoffHz": 80.0, "harmonicsDb": 0.0, "driveDb": 6.0, "characterPct": 50.0,
+                            "originalDb": 0.0, "outputMask": 0xFFFF })),
+        ("subharm", json!({ "enabled": false, "lowDb": 0.0, "highDb": 0.0, "topDb": -30.0, "boostDb": 0.0, "outputMask": 0xFFFF,
+                            "selectMode": 0, "selectDepthPct": 100.0, "selectHoldMs": 150.0, "ceilingDb": 0.0, "linkPairs": true })),
+        ("tube", json!({ "enabled": false, "outputMask": 0xFFFF, "tubeType": 1, "driveDb": -12.0, "biasPct": 10.0, "asymDb": 3.0,
+                         "hardnessPct": 40.0, "sagPct": 15.0, "rectifier": 1, "xfmrEnabled": true, "xfmrDamping": 2.0,
+                         "xfmrResHz": 95.0, "mixPct": 100.0, "trimDb": 0.0 })),
+        ("spatial", json!({ "enabled": false, "mode": 0, "pairMask": 1, "widthPct": 125.0, "bassWidthPct": 150.0, "shelfHz": 700.0,
+                            "spanDeg": 10.0, "attenDb": 3.0, "midPct": 100.0, "trimDb": 0.0 })),
+        ("decode", json!({ "enabled": true, "drcMode": 1, "dialnormMode": 1 })),
+    ];
+    if rp2350 {
+        let mut b = UpmixProfile::default().to_json();
+        b["additionalProfiles"] = json!([UpmixProfile::default().to_json()]);
+        blocks.push(("upmix", b));
+    }
+    for (key, b) in blocks {
+        if block(&doc, key).is_none() {
+            doc[key] = b;
+        }
+    }
+
+    // One flat band is enough: the import flattens every band past the ones
+    // a document carries
+    let flat = json!([band_json(&FilterParams::default())]);
+    let limiter = json!({ "enabled": false, "thresholdDb": -1.0, "releaseMs": 100.0, "linkGroup": 0 });
+    let mut channels = doc.get("channels").and_then(Value::as_array).cloned().unwrap_or_default();
+    channels.retain(Value::is_object);
+    let mut present = Vec::new();
+    for c in &mut channels {
+        present.extend(channel_ref(c, outputs));
+        let empty = |c: &Value, key: &str| c.get(key).and_then(Value::as_array).is_none_or(Vec::is_empty);
+        if empty(c, "eq") {
+            c["eq"] = flat.clone();
+        }
+        if flag(c, "isOutput", false) {
+            if empty(c, "crossover") {
+                c["crossover"] = flat.clone();
+            }
+            if block(c, "limiter").is_none() {
+                c["limiter"] = limiter.clone();
+            }
+        }
+    }
+    for i in (0..inputs).filter(|i| !present.contains(&ChannelRef::Input(*i))) {
+        channels.push(json!({ "channelId": id_for_input(i), "inputIndex": i, "isOutput": false, "eq": flat }));
+    }
+    for o in (0..outputs).filter(|o| !present.contains(&ChannelRef::Output(*o))) {
+        channels.push(json!({ "channelId": id_for_output(o), "outputIndex": o, "isOutput": true, "enabled": true, "delayMs": 0.0,
+                              "outputDelayMs": 0.0, "eq": flat, "crossover": flat, "limiter": limiter }));
+    }
+    doc["channels"] = Value::Array(channels);
+
+    let mut matrix = doc.get("matrix").and_then(Value::as_array).cloned().unwrap_or_default();
+    let routed: Vec<(i64, i64)> = matrix.iter().map(|x| (int(x, "input", 0), int(x, "output", 0))).collect();
+    for i in 0..MAX_INPUTS as i64 {
+        for o in (0..outputs as i64).filter(|o| !routed.contains(&(i, *o))) {
+            matrix.push(json!({ "input": i, "output": o, "enabled": false, "invert": false, "gainDb": 0.0 }));
+        }
+    }
+    doc["matrix"] = Value::Array(matrix);
+    doc
+}
+
+/// The channel a document's block names; its index wins over its id.
+fn channel_ref(c: &Value, outputs: usize) -> Option<ChannelRef> {
+    match (flag(c, "isOutput", false), c.get("outputIndex").and_then(Value::as_i64), c.get("inputIndex").and_then(Value::as_i64)) {
+        (true, Some(o), _) => Some(ChannelRef::Output(o.max(0) as usize)),
+        (false, _, Some(i)) => Some(ChannelRef::Input(i.max(0) as usize)),
+        _ => ref_for_id(int(c, "channelId", -1), outputs),
+    }
+}
+
 impl DspiCore {
-    /// Why a preset's Bluetooth source is not applied, or None to apply it
-    /// (macOS `PresetDocumentTransfer.bluetoothSourceSkip`): the input is
-    /// off, or the board has no Bluetooth input.
-    fn bluetooth_source_skip(&self, source: u8) -> Option<&'static str> {
-        crate::wifi::radio::bluetooth::source_skip(source, self.input_source_selectable(source), self.state.bluetooth_supported)
+    /// Why a preset's wireless source is not applied, or None to apply it
+    /// (macOS `PresetDocumentTransfer.wirelessSourceSkip`): the input is off,
+    /// or the board has no such input.
+    fn wireless_source_skip(&self, source: u8) -> Option<String> {
+        if !(INPUT_SOURCE_BLUETOOTH..=INPUT_SOURCE_VBAN).contains(&source) || self.input_source_selectable(source) {
+            return None;
+        }
+        let name = input_source_title(source, false);
+        let s = &self.state;
+        let exists = if s.input_sources_supported {
+            s.input_sources_valid & (1 << source) != 0
+        } else {
+            s.wireless_sources[(source - INPUT_SOURCE_BLUETOOTH) as usize].is_input()
+        };
+        Some(if exists {
+            format!("Input source {name} (the {name} input is off; turn it on in Settings > Inputs)")
+        } else {
+            format!("Input source {name} (this device has no {name} input)")
+        })
     }
 
     /// Apply a document, in the macOS Console's order (`PresetDocumentApply`):
@@ -389,13 +575,10 @@ impl DspiCore {
     /// (through `PinIoApply`, which also selects the input source), the
     /// limiters and the decode settings.
     ///
-    /// The audio part goes in one bulk SET built from the device's own I/O,
-    /// source, limiters, decode and (unless the file sets it) master volume, so
-    /// the bulk changes none of those in either output-config mode: the firmware
-    /// applies the pins from a bulk SET only in WITH_PRESET mode, applies output
-    /// types and master volume whatever the mode, and switches on the block of
-    /// the source the bulk names. Those go through their own pin-checked SETs
-    /// once the bulk has landed.
+    /// The audio part goes in one bulk SET, which carries only the sound (its
+    /// device flag is off). The I/O, source, limiters, decode settings and the
+    /// listening volume go through their own checked SETs once the bulk has
+    /// landed.
     ///
     /// The whole apply holds the device lock (spec 7.7, macOS
     /// `PresetDocumentApply`) so no other session interleaves its writes
@@ -418,6 +601,10 @@ impl DspiCore {
         let n_out = ns.num_output_channels as usize;
         let max_delay = self.max_delay_ms();
         let hardware = options & IMPORT_HARDWARE != 0;
+        let restore = options & IMPORT_RESTORE != 0;
+        let io_only = hardware && options & IMPORT_IO_ONLY != 0;
+        let filled = (restore && !io_only).then(|| filled_for_restore(v, n_in, n_out, rp2350));
+        let v = filled.as_ref().unwrap_or(v);
         let mut missing: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         fn skip(list: &mut Vec<String>, s: String) {
@@ -433,25 +620,13 @@ impl DspiCore {
             for (i, db) in pre.iter().enumerate().take(MAX_INPUTS) {
                 ns.input_preamp_db[i] = db.clamp(lo, hi);
             }
-            ns.preamp_db = ns.input_preamp_db[0];
         }
         ns.bypass = flag(&g, "bypass", ns.bypass);
         // 0..7 (7 = Bluetooth); anything else is the device's to refuse
         let doc_source = int(&g, "inputSource", INPUT_SOURCE_USB as i64).clamp(0, 255) as u8;
-        ns.lg_sound_sync_enabled = flag(&g, "lgSoundSyncEnabled", ns.lg_sound_sync_enabled);
-        if options & IMPORT_VOLUMES != 0 {
-            // Master volume is per preset only when the device says so; in
-            // independent mode it is device-global and saved on its own.
-            if old.master_volume_mode == MASTER_VOLUME_MODE_WITH_PRESET {
-                ns.master_volume_db = round_master_volume(f(&g, "masterVolumeDb", ns.master_volume_db).clamp(-128.0, 0.0));
-            } else {
-                skip(&mut skipped, "Master volume (device is in independent master-volume mode)".into());
-            }
-            ns.user_volume_db = f(&g, "userVolumeDb", ns.user_volume_db).clamp(-128.0, 0.0);
-        }
-        let links = g.get("inputPairLinked").and_then(Value::as_array).map(|a| {
-            a.iter().take(4).enumerate().fold(0u8, |m, (p, x)| if x.as_bool() == Some(true) { m | 1 << p } else { m })
-        });
+        // A restored preset has the links of its document and no others
+        let kept_links = if restore { LinkTable::default() } else { old.links };
+        ns.links = link_table(v, ns.num_input_channels, ns.num_output_channels, &kept_links);
 
         // Features
         if let Some(b) = block(v, "loudness") {
@@ -459,6 +634,17 @@ impl DspiCore {
             ns.loudness_ref_spl = f(b, "refSpl", 83.0);
             ns.loudness_intensity = f(b, "intensityPct", 100.0);
             ns.loudness_output_mask = int(b, "outputMask", ns.loudness_output_mask as i64) as u16;
+            ns.loudness_treble = flag(b, "trebleEnabled", true);
+        }
+        // Absent in a file from before the tone controls: they stay as they are
+        if let Some(b) = block(v, "tone") {
+            let mode = int(b, "mode", 0);
+            ns.tone_enabled = flag(b, "enabled", true);
+            ns.tone_mode = if (0..=TONE_MODE_QUAD34 as i64).contains(&mode) { mode as u8 } else { TONE_MODE_STANDARD };
+            ns.tone_bass_db = f(b, "bassDb", 0.0).clamp(-TONE_RANGE_DB, TONE_RANGE_DB);
+            ns.tone_treble_db = f(b, "trebleDb", 0.0).clamp(-TONE_RANGE_DB, TONE_RANGE_DB);
+            ns.tone_tilt_db = f(b, "tiltDb", 0.0).clamp(-TONE_RANGE_DB, TONE_RANGE_DB);
+            ns.tone_output_mask = int(b, "outputMask", 0xFFFF) as u16;
         }
         if let Some(b) = block(v, "crossfeed") {
             ns.crossfeed_enabled = flag(b, "enabled", false);
@@ -553,12 +739,7 @@ impl DspiCore {
         let (mut n_channels, mut n_bands, mut n_xover) = (0, 0, 0);
         let mut limiter_targets: Vec<(usize, bool, f32, f32, u8)> = Vec::new();
         for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
-            let is_output = flag(c, "isOutput", false);
-            let r = match (is_output, c.get("outputIndex").and_then(Value::as_i64), c.get("inputIndex").and_then(Value::as_i64)) {
-                (true, Some(o), _) => Some(ChannelRef::Output(o.max(0) as usize)),
-                (false, _, Some(i)) => Some(ChannelRef::Input(i.max(0) as usize)),
-                _ => ref_for_id(int(c, "channelId", -1), n_out),
-            };
+            let r = channel_ref(c, n_out);
             let label = text(c, "name").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("channel {}", int(c, "channelId", -1)));
             let w = match r {
                 Some(ChannelRef::Input(i)) if i < n_in => i,
@@ -645,10 +826,12 @@ impl DspiCore {
             n_points += 1;
         }
 
-        // The audio in one bulk write; the I/O, source, limiters and decode in
-        // it are the device's own (cloned from `old`), so it changes none of them
-        let io_only = hardware && options & IMPORT_IO_ONLY != 0;
-        if !io_only {
+        // The audio in one bulk write
+        if io_only {
+            // None of the sound is applied, so none of it is reported
+            missing.clear();
+            skipped.clear();
+        } else {
             self.state = ns;
             if let Err(e) = self.apply_all_params() {
                 self.state = old;
@@ -661,9 +844,17 @@ impl DspiCore {
             while self.refresh_params().is_err() {
                 if std::time::Instant::now() >= deadline {
                     skip(&mut skipped, "Hardware IO, input source, limiters and decode settings (the device did not finish applying the audio settings in time)".into());
-                    return Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, false));
+                    return Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, false));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        self.report_progress(if hardware { 0.4 } else { 0.9 });
+
+        if options & IMPORT_VOLUMES != 0 && g.get("userVolumeDb").is_some() {
+            let db = f(&g, "userVolumeDb", self.state.user_volume_db).clamp(-128.0, 0.0);
+            if self.set_user_volume(db).is_err() {
+                skip(&mut skipped, "Listening volume (refused by the device)".into());
             }
         }
 
@@ -679,18 +870,22 @@ impl DspiCore {
                     if !matches!(st, Ok(PIN_CONFIG_SUCCESS)) {
                         skip(&mut skipped, format!("Input source {} (refused by the device)", input_source_title(doc_source, multi_spdif)));
                     }
-                } else if let Some(reason) = self.bluetooth_source_skip(doc_source) {
-                    skip(&mut skipped, reason.into());
+                } else if let Some(reason) = self.wireless_source_skip(doc_source) {
+                    skip(&mut skipped, reason);
                 } else {
+                    let todo = if restore {
+                        "turn it on in Settings > Inputs, select it and save the preset"
+                    } else {
+                        "apply Hardware I/O too, or turn it on in Settings"
+                    };
                     skip(&mut skipped, format!(
-                        "Input source {} (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)",
+                        "Input source {} (its input is switched off on this device; {todo})",
                         input_source_title(doc_source, multi_spdif)
                     ));
                 }
             }
         }
 
-        let mut hardware_written = false;
         if hardware {
             let io = block(v, "io").cloned().unwrap_or(Value::Object(Map::new()));
             let limit = self.spdif_input_limit();
@@ -707,6 +902,14 @@ impl DspiCore {
             }
             if let (Some(cur), Some(levels)) = (current.pwm_levels.clone(), ints(&io, "pwmLevels")) {
                 t.pwm_levels = Some((0..slots).map(|k| levels.get(k).map_or(cur[k], |&l| l.clamp(0, 2) as u8)).collect());
+            }
+            // Absent in older files: the device's own stay
+            t.output_count = io.get("outputSlotCount").and_then(Value::as_i64).map(|n| n.clamp(1, slots.max(1) as i64) as u8);
+            let on = io.get("outputsEnabled").and_then(Value::as_bool);
+            if current.outputs_on.is_some() {
+                t.outputs_on = on;
+            } else if on == Some(false) {
+                skip(&mut skipped, "Main outputs off (this device can't switch them off)".into());
             }
             t.bck_pins = Some(vec![int(&io, "i2sBckPin", 14) as u8, int(&io, "i2sBckPinSlave", 26) as u8]);
             t.mck_enabled = Some(flag(&io, "mckEnabled", false));
@@ -730,9 +933,11 @@ impl DspiCore {
                 if count as usize > pins.len() {
                     skip(&mut skipped, format!("S/PDIF inputs above {} (not supported by this firmware)", pins.len()));
                 }
-                // The source goes with the pins: it is a pin-checked start
-                if let Some(reason) = self.bluetooth_source_skip(doc_source) {
-                    skip(&mut skipped, reason.into());
+                // The source goes with the pins: it is a pin-checked start.
+                // A restore of the device's wiring leaves it to the presets
+                if restore && io_only {
+                } else if let Some(reason) = self.wireless_source_skip(doc_source) {
+                    skip(&mut skipped, reason);
                 } else {
                     t.input_source = Some(doc_source);
                 }
@@ -771,7 +976,7 @@ impl DspiCore {
             }
             let same_device = self.device_manager.transport().map(|t| t.generation()) == generation;
             if same_device {
-                if let Some(d) = block(&io, "dacHwMute") {
+                if let Some(d) = block(&io, "dacHwMute").filter(|_| !restore) {
                     if self.state.dac_mute_supported {
                         let (en, low) = (flag(d, "enabled", false), flag(d, "activeLow", true));
                         let pin = int(d, "pin", DAC_HW_MUTE_PIN_NONE as i64) as u8;
@@ -792,6 +997,10 @@ impl DspiCore {
 
                 // Limiters: leave the groups, set each output, rejoin in
                 // ascending order (macOS `applyLimiterSettings`)
+                let only_preset_wiring = options & IMPORT_ONLY_PRESET_WIRING != 0;
+                if only_preset_wiring {
+                    limiter_targets.clear();
+                }
                 limiter_targets.sort_by_key(|t| t.0);
                 for &(o, ..) in &limiter_targets {
                     if self.state.limiter_link_group[o] != 0 {
@@ -809,8 +1018,14 @@ impl DspiCore {
                     }
                 }
 
+                if let Some(on) = g.get("lgSoundSyncEnabled").and_then(Value::as_bool).filter(|_| !restore) {
+                    if on != self.state.lg_sound_sync_enabled && self.set_lg_sound_sync(on).is_err() {
+                        skip(&mut skipped, "LG Sound Sync (not supported by this firmware)".into());
+                    }
+                }
+
                 // AC-3 / DTS decode; out-of-range modes take the defaults
-                if let Some(b) = block(v, "decode") {
+                if let Some(b) = block(v, "decode").filter(|_| !only_preset_wiring) {
                     let drc = int(b, "drcMode", 1);
                     let dn = int(b, "dialnormMode", 1);
                     let want = [
@@ -818,27 +1033,21 @@ impl DspiCore {
                         if (0..=2).contains(&drc) { drc as u8 } else { 1 },
                         if (0..=1).contains(&dn) { dn as u8 } else { 1 },
                     ];
-                    let p1 = self.state.decode_config_p1;
-                    let have = [
-                        if p1[0] == 0 { 1 } else { p1[0] - 1 },
-                        if p1[1] == 0 { 1 } else { p1[1] - 1 },
-                        if p1[2] == 0 { 1 } else { p1[2] - 1 },
-                    ];
-                    if want != have && self.set_decode_config(want[0] != 0, want[1], want[2]).is_err() {
+                    let have = self.state.decode_config();
+                    if want != [have.0 as u8, have.1, have.2] && self.set_decode_config(want[0] != 0, want[1], want[2]).is_err() {
                         skip(&mut skipped, "AC-3 / DTS decode settings (refused by the device)".into());
                     }
                 }
             }
-            hardware_written = old.output_config_mode == 0;
         }
 
-        Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, links, hardware_written))
+        Ok(Self::report(n_channels, n_bands, n_xover, n_points, missing, skipped, hardware))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn report(
         n_channels: usize, n_bands: usize, n_xover: usize, n_points: usize, missing: Vec<String>, skipped: Vec<String>,
-        links: Option<u8>, hardware_written: bool,
+        hardware: bool,
     ) -> ImportReport {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let mut lines = vec![format!(
@@ -852,8 +1061,12 @@ impl DspiCore {
             lines.push(format!("Skipped: {}.", skipped.join("; ")));
         }
         let clean = missing.is_empty() && skipped.is_empty();
-        lines.push("These changes are live but not yet stored on the device. Save them to a preset slot to keep them.".into());
-        ImportReport { lines, clean, links, hardware_written, locked_out: false, missing, skipped }
+        lines.push("The sound is live but not yet in a preset. Save it to a preset slot to keep it.".into());
+        if hardware {
+            lines.push("The hardware settings are stored on the device automatically. \
+                        Undo in Settings puts them back, except for the output limiters.".into());
+        }
+        ImportReport { lines, clean, locked_out: false, missing, skipped }
     }
 }
 
@@ -913,8 +1126,9 @@ mod tests {
         s.num_pin_outputs = 4;
         s.filters[9][0] = FilterParams { filter_type: 1, bypass: false, freq: 250.0, q: 1.4, gain: -2.5, qp: 0.707 };
         set_name(&mut s.channel_names[8], "Left Woofer");
+        s.links[0] = links::starting(&s.links, 0b11, true);
         s.matrix_routing[1][3] = true;
-        let text = export(&s, "Test", "0.1", 0b0001);
+        let text = export(&s, "Test", "0.1");
         let v = parse(&text).unwrap();
         let out1 = v["channels"].as_array().unwrap().iter().find(|c| c["outputIndex"] == 1).unwrap();
         assert_eq!(out1["channelId"], 3);
@@ -946,14 +1160,14 @@ mod tests {
     use crate::transport::mock::MockTransport;
     use crate::transport::{CmdRequest, Dir};
 
-    const IMAGE: &[u8] = include_bytes!("testdata/v38_rp2350.bin");
+    const IMAGE: &[u8] = include_bytes!("testdata/v42_rp2350.bin");
     const MAC_117: &str = include_str!("testdata/macos_1.1.7.dspipreset");
     const MAC_116: &str = include_str!("testdata/macos_1.1.6.dspipreset");
 
     /// A core on the captured RP2350 image, over a device that accepts every
     /// SET, reads back what was set, applies a bulk SET at once and has no
     /// pin conflicts. Board defaults: S/PDIF block on (count 1), I2S and
-    /// ADAT off, source USB, independent master volume and output config.
+    /// ADAT off, source USB.
     fn core() -> (DspiCore, Arc<MockTransport>) {
         let regs: Arc<Mutex<HashMap<(u16, u16), Vec<u8>>>> = Arc::default();
         let t = MockTransport::new(move |r: &CmdRequest| {
@@ -972,8 +1186,6 @@ mod tests {
         s.input_enable_mask = INPUT_ENABLE_SPDIF;
         s.spdif_rx_count = 1;
         s.input_source = INPUT_SOURCE_USB;
-        s.master_volume_mode = 0;
-        s.output_config_mode = 0;
         s.master_volume_db = -30.0;
         s.dac_mute_supported = true;
         s.derive_input_flags();
@@ -999,6 +1211,18 @@ mod tests {
         r.lines.iter().find(|l| l.starts_with("Skipped: ")).cloned().unwrap_or_default()
     }
 
+    /// macOS showImportResult: where the hardware part went is said only when
+    /// it was asked for.
+    #[test]
+    fn a_hardware_import_says_it_is_stored() {
+        let doc = parse(MAC_117).unwrap();
+        for hardware in [false, true] {
+            let (mut c, _t) = core();
+            let r = c.import_preset(&doc, if hardware { IMPORT_HARDWARE } else { 0 }).unwrap();
+            assert_eq!(r.lines.last().unwrap().starts_with("The hardware settings are stored"), hardware, "{:?}", r.lines);
+        }
+    }
+
     /// macOS `bluetoothSourceSkip`: a radio board with its Bluetooth input
     /// off says so; with it on, the source is applied.
     #[test]
@@ -1006,6 +1230,7 @@ mod tests {
         let (mut c, t) = core();
         c.state.radio_present = true;
         c.state.bluetooth_supported = true;
+        c.state.wireless_sources[0].caps = WIRELESS_CAP_BUILT | WIRELESS_CAP_INPUT;
         let doc = parse(MAC_117).unwrap();
         let r = c.import_preset(&doc, IMPORT_VOLUMES).unwrap();
         let sk = skipped(&r);
@@ -1071,12 +1296,13 @@ mod tests {
         // The bulk carries the device's own I/O, source and blocks
         assert_eq!((w.input_source, w.input_enable_mask, w.spdif_rx_count), (old.input_source, old.input_enable_mask, old.spdif_rx_count));
         assert_eq!((w.output_types, w.output_pins, w.output_pins_r), (old.output_types, old.output_pins, old.output_pins_r));
-        assert_eq!((w.limiter_enabled, w.decode_config_p1), (old.limiter_enabled, old.decode_config_p1));
-        // Independent master volume is left alone and said so; the user volume is applied
-        assert_eq!(w.master_volume_db, -30.0);
-        assert_eq!(w.user_volume_db, -6.0);
+        assert_eq!((w.limiter_enabled, w.decode_config), (old.limiter_enabled, old.decode_config));
+        // The bulk carries the sound alone; the master volume is never applied,
+        // the listening volume has its own command
+        assert_eq!(read_u32_le(&t.bulk.lock().unwrap(), OFF_FLAGS), 0);
+        assert!(sets(&t, &vc::ROUTE::MASTER_VOLUME).is_empty());
+        assert_eq!(sets(&t, &vc::ROUTE::USER_VOLUME), vec![(0, (-6.0f32).to_le_bytes().to_vec())]);
         let sk = skipped(&r);
-        assert!(sk.contains("Master volume (device is in independent master-volume mode)"), "{sk}");
         // Bluetooth is source 7, not S/PDIF 4, and cannot be selected here
         assert!(sk.contains("Input source Bluetooth (this device has no Bluetooth input)"), "{sk}");
         assert!(sets(&t, &vc::INPUT::SOURCE).is_empty());
@@ -1100,7 +1326,7 @@ mod tests {
         assert_eq!((p[1].src_a, p[1].src_b, p[1].active_counts, p[1].base[3], p[1].routes[0].out_mask), (2, 3, 0x02, 60.0, 0x01));
         // Spatial clamped as the firmware clamps
         assert_eq!((w.spatial_enabled, w.spatial_mode, w.spatial[0]), (true, 1, 200.0));
-        assert!(!r.clean && !r.hardware_written);
+        assert!(!r.clean);
     }
 
     fn n_in(c: &DspiCore) -> usize {
@@ -1123,7 +1349,7 @@ mod tests {
         assert!(sets(&t, &vc::OUTPUT::TYPE).contains(&(0, vec![OUTPUT_TYPE_PWM])));
         assert!(sets(&t, &vc::OUTPUT::PWM_LEVEL).contains(&(0, vec![1])) || c.state.pwm_levels[0] == 1);
         assert_eq!(sets(&t, &vc::INPUT::DECODE_CONFIG), vec![(0, vec![0, 2, 0, 0])]);
-        assert_eq!(c.state.decode_config_p1, [1, 3, 1]);
+        assert_eq!(c.state.decode_config, [0, 2, 0]);
         // Limiters: groups left first, values set, then rejoined
         let groups = sets(&t, &LIMITER_COMMANDS[LIMITER_PARAM_LINK_GROUP as usize]);
         let thresholds = sets(&t, &LIMITER_COMMANDS[LIMITER_PARAM_THRESHOLD_DB as usize]);
@@ -1136,7 +1362,6 @@ mod tests {
         let sk = skipped(&r);
         assert!(sk.contains("Input source Bluetooth"), "{sk}");
         assert!(!sets(&t, &vc::INPUT::SOURCE).iter().any(|(_, p)| p[0] == 6), "never S/PDIF 4");
-        assert!(r.hardware_written);
         assert_eq!(c.state.spdif_rx_count, 2);
         assert_ne!(c.state.input_enable_mask & INPUT_ENABLE_I2S, 0);
     }
@@ -1157,7 +1382,7 @@ mod tests {
         assert_eq!(p[1], UpmixProfile::default());
         // I2S's block is off and Hardware I/O was not asked for
         let sk = skipped(&r);
-        assert!(sk.contains("Input source I2S (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)"), "{sk}");
+        assert!(sk.contains("Input source I2S (its input is switched off on this device; apply Hardware I/O too, or turn it on in Settings)"), "{sk}");
         assert!(sets(&t, &vc::INPUT::SOURCE).is_empty());
         assert_eq!(w.input_enable_mask, INPUT_ENABLE_SPDIF);
     }
@@ -1180,13 +1405,107 @@ mod tests {
         assert!(!skipped(&r).contains("Input source"), "{}", skipped(&r));
     }
 
+    /// V42 stores no master volume in a preset and has no mode for it: a
+    /// file's is never applied, whatever is asked (macOS).
     #[test]
-    fn master_volume_is_applied_in_with_preset_mode() {
+    fn the_master_volume_is_never_applied() {
         let (mut c, t) = core();
-        c.state.master_volume_mode = MASTER_VOLUME_MODE_WITH_PRESET;
-        let r = c.import_preset(&parse(MAC_117).unwrap(), IMPORT_VOLUMES).unwrap();
-        assert_eq!(written(&t).master_volume_db, -20.0);
+        let r = c.import_preset(&parse(MAC_117).unwrap(), IMPORT_VOLUMES | IMPORT_HARDWARE).unwrap();
+        assert!(sets(&t, &vc::ROUTE::MASTER_VOLUME).is_empty());
+        assert_eq!(written(&t).master_volume_db, -30.0);
         assert!(!skipped(&r).contains("Master volume"));
+        // LG Sound Sync is the device's: with the hardware I/O only
+        let (mut c, t) = core();
+        c.import_preset(&parse(MAC_117).unwrap(), IMPORT_VOLUMES).unwrap();
+        assert!(sets(&t, &vc::INPUT::LG_SOUND_SYNC_ENABLE).is_empty());
+    }
+
+    /// macOS PresetDocumentTests, ChannelLinksTests: tone, treble and links
+    /// survive the file, and a file from before them leaves tone alone.
+    #[test]
+    fn tone_and_links_round_trip_and_older_files_leave_them_alone() {
+        let (mut c, _t) = core();
+        c.state.loudness_treble = false;
+        c.state.tone_enabled = true;
+        c.state.tone_mode = TONE_MODE_QUAD34;
+        c.state.tone_bass_db = -6.0;
+        c.state.tone_tilt_db = 1.5;
+        c.state.tone_output_mask = 0x0003;
+        let ins = n_in(&c) as u8;
+        let mut woofers = links::starting(&c.state.links, 0b11 << ins, false);
+        woofers.set_name("Woofers");
+        woofers.eq_bands = 0b101;
+        c.state.links = LinkTable::default();
+        c.state.links[0] = links::starting(&c.state.links, 0b11, true);
+        c.state.links[3] = woofers;
+        let doc = parse(&export(&c.state, "x", "t")).unwrap();
+        let block = &doc["global"]["links"][1];
+        assert_eq!((&block["name"], &block["outputs"], &block["eqBands"]), (&json!("Woofers"), &json!([0, 1]), &json!([0, 2])));
+        assert_eq!(doc["global"]["inputPairLinked"], json!([true, false, false, false]));
+
+        let (mut d, t) = core();
+        d.import_preset(&doc, 0).unwrap();
+        let w = written(&t);
+        assert_eq!((w.loudness_treble, w.tone_enabled, w.tone_mode, w.tone_bass_db, w.tone_tilt_db, w.tone_output_mask),
+                   (false, true, TONE_MODE_QUAD34, -6.0, 1.5, 0x0003));
+        assert_eq!((w.links[0], w.links[1]), (c.state.links[0], woofers));
+
+        // An older file: the pairs it names, the device's output links, its tone
+        let old = parse(MAC_117).unwrap();
+        assert!(old["global"].get("links").is_none() && old.get("tone").is_none());
+        let (mut e, t) = core();
+        e.state.links[2] = woofers;
+        e.state.tone_bass_db = 4.0;
+        e.import_preset(&old, 0).unwrap();
+        let w = written(&t);
+        assert!(w.links.contains(&woofers));
+        assert_eq!(w.tone_bass_db, 4.0);
+        let pairs = links::input_pair_mask(&w.links, ins);
+        let want = old["global"]["inputPairLinked"].as_array().map_or(0, |a| a.iter().enumerate()
+            .fold(0u8, |m, (p, x)| m | (x.as_bool().unwrap_or(false) as u8) << p));
+        assert_eq!(pairs, want);
+    }
+
+    /// macOS `testDocumentLinksMoveBetweenPlatforms`: indices are kept per
+    /// side, so outputs stay outputs; blocks that clash or shrink are dropped.
+    #[test]
+    fn links_move_between_platforms() {
+        let doc = json!({"global": {"links": [
+            {"name": "Mains", "outputs": [0, 1], "eq": true, "eqBands": [0, 1], "gain": true, "keepGainDifferences": true},
+            {"outputs": [0, 2], "gain": true},
+            {"outputs": [6, 7], "mute": true},
+            {"inputs": [0, 1], "eq": true, "eqBands": [3], "mute": true},
+        ]}});
+        let t = link_table(&doc, 2, 4, &LinkTable::default());
+        assert_eq!((t[0].channels, t[0].settings, t[0].keep, t[0].eq_bands), (0b1100, LINK_S_EQ | LINK_S_GAIN, LINK_S_GAIN, 0b11));
+        assert_eq!((t[1].channels, t[1].settings), (0b11, LINK_S_EQ));
+        assert!(!t[2].is_active());
+        assert_eq!(link_table(&doc, 8, 8, &LinkTable::default())[1].channels, 0b11 << 14);
+    }
+
+    /// macOS OutputBlockTests: both settings travel, an RP2040 file has no
+    /// switch, an older file leaves both alone.
+    #[test]
+    fn the_output_switch_and_count_travel_with_the_hardware() {
+        let (mut c, t) = core();
+        c.state.output_slot_count = 2;
+        c.state.outputs_on = false;
+        let doc = parse(&export(&c.state, "x", "t")).unwrap();
+        assert_eq!((&doc["io"]["outputSlotCount"], &doc["io"]["outputsEnabled"]), (&json!(2), &json!(false)));
+        c.state.output_slot_count = 4;
+        c.state.outputs_on = true;
+        c.import_preset(&doc, IMPORT_HARDWARE).unwrap();
+        assert_eq!(sets(&t, &vc::OUTPUT::SLOT_COUNT), vec![(0, vec![2])]);
+        assert_eq!(sets(&t, &vc::OUTPUT::ENABLE), vec![(0, vec![0])]);
+
+        let mut pico = c.state.clone();
+        pico.platform_id = 0;
+        let doc = parse(&export(&pico, "x", "t")).unwrap();
+        assert!(doc["io"].get("outputsEnabled").is_none());
+
+        let (mut c, t) = core();
+        c.import_preset(&parse(MAC_117).unwrap(), IMPORT_HARDWARE).unwrap();
+        assert!(sets(&t, &vc::OUTPUT::SLOT_COUNT).is_empty() && sets(&t, &vc::OUTPUT::ENABLE).is_empty());
     }
 
     #[test]
@@ -1201,7 +1520,7 @@ mod tests {
         p[1].back_offset_ms = 7.5;
         p[1].routes[6] = crate::upmix::UpmixRoute { out_mask: 0x80, trim_q1: 4, invert: false };
         set_profiles(&mut c.state, &p);
-        let text = export(&c.state, "Round trip", "test", 0);
+        let text = export(&c.state, "Round trip", "test");
         let doc = parse(&text).unwrap();
         assert!(doc["upmix"]["routes"].is_array() && doc["upmix"]["additionalProfiles"][0]["sourceA"].is_number());
         let (mut d, t) = core();
@@ -1215,10 +1534,10 @@ mod tests {
         decode_bulk(IMAGE, &mut s).unwrap();
         s.spdif_rx_count = 3;
         s.input_enable_mask = INPUT_ENABLE_SPDIF;
-        let v = parse(&export(&s, "x", "t", 0)).unwrap();
+        let v = parse(&export(&s, "x", "t")).unwrap();
         assert_eq!(v["io"]["spdifEnabledExt"], 0b011);
         s.input_enable_mask = 0;
-        let v = parse(&export(&s, "x", "t", 0)).unwrap();
+        let v = parse(&export(&s, "x", "t")).unwrap();
         assert_eq!(v["io"]["spdifEnabledExt"], 0);
     }
 }

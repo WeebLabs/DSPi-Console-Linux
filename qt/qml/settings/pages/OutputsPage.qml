@@ -3,11 +3,13 @@ import QtQuick.Controls 2.15
 import "../"
 import "../../components"
 
-// Output hardware: each slot's type and pin, and the ADAT optical output.
+// Output hardware: the main outputs' switch and count, each slot's type and
+// pin, and the ADAT optical output.
 SettingsPage {
     id: page
     title: "Outputs"
-    subtitle: "The type and GPIO pin of each physical output. Changes apply at once."
+    wiring: true
+    subtitle: "Which physical outputs run, and the type and GPIO pin of each. Changes apply at once."
 
     readonly property var hw: bridge.hardware
     readonly property bool rp2350: hw.rp2350 === true
@@ -19,10 +21,6 @@ SettingsPage {
         status = text
         statusError = error === true
     }
-    function slotName(i) {
-        return "OUT " + (2 * i + 1) + "/" + (2 * i + 2)
-    }
-    // Messages name a slot as macOS does
     function outputName(i) { return "Output " + (i + 1) }
     readonly property var typeNames: ["S/PDIF", "I2S", "PWM"]
     readonly property var levelNames: ["Low", "Medium", "High"]
@@ -57,14 +55,25 @@ SettingsPage {
         else if (code === 254) say(name + " type not changed: available over USB only", true)
         else say("Failed to change " + name + " type", true)
     }
+    // A slot not in use stores a pin another function holds
+    function heldNote(slot, pins, fn) {
+        if (hw.outputsInUse && hw.outputsInUse[slot]) return ""
+        for (var i = 0; i < pins.length; i++) {
+            var note = bridge.pinStoredNote(pins[i], fn, slot)
+            if (note !== "") return note
+        }
+        return ""
+    }
     // A slot's data pin, through the routine that swaps through a free pin
     // and parks a PWM slot on S/PDIF while its pair moves
     function setPin(slot, pin) {
         var pins = []
         for (var i = 0; i < slots; i++) pins.push(i === slot ? pin : 255)
-        var r = bridge.moveOutputPins(pins, false)
-        if (r.problems.length === 0) say(r.notes.length > 0 ? r.notes[0] : outputName(slot) + " reassigned to GPIO " + pin)
-        else say(r.problems.join(". "), true)
+        bridge.moveOutputPins(pins, false, function (r) {
+            if (r.problems.length > 0) say(r.problems.join(". "), true)
+            else if (r.notes.length > 0) say(r.notes[0])
+            else say(outputName(slot) + " reassigned to GPIO " + pin + heldNote(slot, [pin], 1 /* output */))
+        })
     }
     // A PWM slot's left pin in one SET: the device checks the pair as a unit
     // and moves the right pin to the new pin's partner
@@ -72,7 +81,7 @@ SettingsPage {
         var name = outputName(slot)
         var code = bridge.setOutputPin(slot, pin)
         var conflict = code === 2 ? bridge.pinConflict(13 /* PWM out */, slot, [pin, pin ^ 1]) : ""
-        if (code === 0) say(name + " PWM pins set to GPIO " + pin + "/" + (pin ^ 1))
+        if (code === 0) say(name + " PWM pins set to GPIO " + pin + "/" + (pin ^ 1) + heldNote(slot, [pin, pin ^ 1], 13 /* PWM out */))
         else if (code === 2) say("Can't move " + name + " to GPIO " + pin + ": " + (conflict || "its PWM pair is in use"), true)
         else if (code === 1) say("GPIO " + pin + " has no free PWM partner for " + name, true)
         else if (code === 254) say(name + " pins not changed: available over USB only", true)
@@ -86,9 +95,10 @@ SettingsPage {
     function resetPins() {
         var pins = []
         for (var i = 0; i < slots; i++) pins.push([6, 7, 8, 9][i])
-        var r = bridge.moveOutputPins(pins, true)
-        if (r.problems.length === 0) say("All pins reset to defaults")
-        else say("Could not reset every pin: " + r.problems.join(". "), true)
+        bridge.moveOutputPins(pins, true, function (r) {
+            if (r.problems.length === 0) say("All pins reset to defaults")
+            else say("Could not reset every pin: " + r.problems.join(". "), true)
+        })
     }
     // macOS handleAdatStatus
     function adatStatus(code, label, gpio) {
@@ -115,52 +125,120 @@ SettingsPage {
         repeat: true
         triggeredOnStart: true
         running: page.visible && bridge.connected && page.rp2350 && page.hw.adatOutEnabled === true
-        onTriggered: page.adatState = bridge.fetchAdatOutStatus()
+        onTriggered: bridge.fetchAdatOutStatus(function (st) { page.adatState = st })
+    }
+
+    // ── The main outputs' switch and count (macOS mainOutputsSection) ──
+    readonly property bool blockOn: hw.outputsOn !== false
+    readonly property int blockCount: hw.outputCount || slots
+    readonly property bool blockPending: hw.outputsSwitching === true || hw.outputCountChanging === true
+    readonly property bool switchWiredOnly: bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0417, true)
+    readonly property bool countWiredOnly: bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0416, true)
+    readonly property bool pinsWiredOnly: bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0411, true)
+    // What would stop the counted slots from starting while the switch is off
+    readonly property var startProblems: { bridge.pinMap; hw; return blockOn ? [] : deviceSaving.outputStartProblems(true, blockCount) }
+    readonly property var nothingPlays: { hw; return blockOn ? ({ text: "", silent: false }) : deviceSaving.nothingPlays(bridge.runningRate) }
+    // Why the count cannot go up from here, for the first count that would be refused
+    readonly property string raiseLimit: {
+        bridge.pinMap; hw
+        for (var n = blockCount + 1; blockOn && n <= slots; n++) {
+            var p = deviceSaving.outputStartProblems(true, n)
+            if (p.length > 0) return "Can't raise to " + n + ": " + p[0].text + "."
+        }
+        return ""
+    }
+    // The rate decides whether ADAT alone plays
+    Timer {
+        interval: 2000
+        repeat: true
+        triggeredOnStart: true
+        running: page.visible && bridge.connected && !page.blockOn
+        onTriggered: bridge.refreshRunningRate()
+    }
+    // The device answers at once and makes the change a moment later
+    property string settledText: ""
+    function blockAnswer(status, done, on, count, enabling) {
+        if (status === 0) { settledText = done; return }
+        settledText = ""
+        say(deviceSaving.outputRefusalText(status, on, count, enabling), true)
+    }
+    Connections {
+        target: deviceSaving
+        function onOutputsSettled(landed) {
+            if (page.settledText === "") return
+            if (landed) page.say(page.settledText)
+            else page.say("The device accepted the change but has not made it yet", true)
+            page.settledText = ""
+        }
     }
 
     SettingsSection {
-        visible: !isMacOS
-        title: "Slots"
+        title: "Main Outputs"
+        icon: "grid-2x2"
         enabled: bridge.connected
-        footnote: page.anyPwm ? page.pwmNote : ""
+        footnote: "Wire each output to the GPIO shown. The mixer, filters and meters keep working on every channel, whether or not its output is in use."
+                  + (page.anyPwm ? "\n\n" + page.pwmNote : "")
 
+        SettingsSwitchRow {
+            visible: page.hw.hasOutputSwitch === true
+            icon: "power"
+            title: "Enable Main Outputs"
+            detail: "While on, the outputs below run and hold their GPIO pins. Turn off to stop them all and free the pins for ADAT or other functions. Each output keeps its settings."
+                    + (page.nothingPlays.text !== "" && !page.nothingPlays.silent ? "\n" + page.nothingPlays.text : "")
+            warning: {
+                var w = page.nothingPlays.silent ? [page.nothingPlays.text] : []
+                for (var i = 0; i < page.startProblems.length; i++)
+                    if (page.startProblems[i].slot < 0) w.push("Can't start: " + page.startProblems[i].text)
+                return w.join("\n")
+            }
+            busy: page.hw.outputsSwitching === true
+            enabled: !page.blockPending && !page.switchWiredOnly
+            checked: page.blockOn
+            onToggled: page.blockAnswer(deviceSaving.setOutputsEnabled(checked), "Main outputs " + (checked ? "enabled" : "disabled"), checked, page.blockCount, checked)
+        }
+        SettingsSegmentedRow {
+            visible: page.slots > 1
+            icon: "sliders"
+            title: "Outputs"
+            detail: page.blockCount + " of " + page.slots + " stereo outputs " + (page.blockOn ? "in use, sample-aligned" : "in use once enabled")
+                    + (page.raiseLimit !== "" ? "\n" + page.raiseLimit : "")
+            busy: page.hw.outputCountChanging === true
+            enabled: !page.blockPending && !page.countWiredOnly
+            controlWidth: 46 * page.slots
+            options: { var o = []; for (var i = 1; i <= page.slots; i++) o.push(String(i)); return o }
+            value: page.blockCount - 1
+            onChosen: if (index !== value) page.blockAnswer(deviceSaving.setOutputCount(index + 1), "Main outputs set to " + (index + 1), page.blockOn, index + 1, false)
+        }
         Repeater {
             model: page.slots
-            SettingsRow {
-                id: slotRow
-                readonly property int slot: index
-                readonly property int kind: page.hw.outputTypes ? page.hw.outputTypes[index] : 0
-                readonly property int pin: page.hw.outputPins ? page.hw.outputPins[index] : 0xFF
-                title: page.slotName(index)
-                detail: kind === 2 ? "PWM stereo pair" : kind === 1 ? "I2S stereo pair (clocks in I2S Configuration)" : "S/PDIF stereo pair"
-
-                Row {
-                    spacing: 8
-                    PwmLevelMenu {
-                        visible: slotRow.kind === 2
-                        anchors.verticalCenter: parent.verticalCenter
-                        slot: slotRow.slot
-                    }
-                    StyledComboBox {
-                        width: 92
-                        anchors.verticalCenter: parent.verticalCenter
-                        model: page.typeNames
-                        currentIndex: slotRow.kind
-                        onActivated: if (index !== slotRow.kind) page.setType(slotRow.slot, index)
-                    }
-                    SlotPinPicker {
-                        anchors.verticalCenter: parent.verticalCenter
-                        slot: slotRow.slot
-                        kind: slotRow.kind
-                    }
-                }
+            SlotRow { slot: index; visible: index < page.blockCount }
+        }
+        // The slots past the count, folded away but still editable, so a raise
+        // refused for a pin clash can be fixed first (macOS unusedGroup)
+        SettingsRow {
+            id: unusedOutputs
+            property bool expanded: false
+            visible: page.blockCount < page.slots
+            title: "Unused outputs"
+            titleColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)
+            clickable: true
+            onActivated: expanded = !expanded
+            Icon {
+                name: unusedOutputs.expanded ? "chev-up" : "chev-down"
+                size: 14
+                color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
             }
         }
-
+        Repeater {
+            model: page.slots
+            SlotRow { slot: index; visible: unusedOutputs.expanded && index >= page.blockCount }
+        }
         SettingsButtonRow {
+            visible: !isMacOS
             title: "Reset Pins"
             detail: "Sets every output pin back to its default. Output types are unchanged."
             buttonText: "Reset"
+            enabled: !page.pinsWiredOnly
             onClicked: page.resetPins()
         }
     }
@@ -194,23 +272,6 @@ SettingsPage {
         }
     }
 
-    SettingsSection {
-        visible: !isMacOS
-        title: "Storage"
-        enabled: bridge.connected
-        SettingsRow {
-            title: bridge.outputConfigMode === 1 ? "Saved with each preset" : "Stored once for the board"
-            detail: bridge.outputConfigMode === 1
-                    ? "Pins, types, clocks and output limiters change when you load a preset. Save the preset to keep these changes."
-                    : "Loading a preset never changes your wiring. Save in the bar below to keep these changes."
-        }
-        SettingsButtonRow {
-            title: "Change where this is stored"
-            buttonText: "Global Parameters…"
-            onClicked: page.ctx.navigate("global")
-        }
-    }
-
     SettingsStatusLine { visible: !isMacOS && page.status !== ""; text: page.status; error: page.statusError }
 
     // ── macOS: the native Outputs page (DSPi_ConsoleApp.swift:8868) ──
@@ -220,17 +281,6 @@ SettingsPage {
         width: parent.width
         sourceComponent: Column {
             spacing: 11
-
-            SettingsSection {
-                title: "Slots"
-                icon: "grid-2x2"
-                enabled: bridge.connected
-                footnote: page.anyPwm ? page.pwmNote : ""
-                Repeater {
-                    model: page.slots
-                    MacSlotRow {}
-                }
-            }
 
             SettingsSection {
                 visible: page.rp2350
@@ -295,7 +345,7 @@ SettingsPage {
                         MouseArea {
                             anchors.fill: parent
                             anchors.margins: -4
-                            enabled: bridge.connected
+                            enabled: bridge.connected && !page.pinsWiredOnly
                             onClicked: page.resetPins()
                         }
                     }
@@ -304,58 +354,34 @@ SettingsPage {
         }
     }
 
-    // A slot row as the native assignmentRow: the output pair's colour dot,
-    // its name in a 56 pt column, a "Default" capsule while type and pin are
-    // the factory ones, and the type and pin menus on the right
-    component MacSlotRow: SettingsRow {
+    // One output: what it carries or why it does not run, its type and pins
+    // (macOS outputRow)
+    component SlotRow: SettingsRow {
         id: slotRow
-        readonly property int slot: index
-        readonly property int kind: page.hw.outputTypes ? page.hw.outputTypes[index] : 0
-        readonly property int pin: page.hw.outputPins ? page.hw.outputPins[index] : 0xFF
-        readonly property int defaultPin: [6, 7, 8, 9][index]
-        readonly property bool isDefault: kind === 0 && pin === defaultPin
-        // The R channel colour of the pair (ChannelPalette.outputs)
-        readonly property color dotColor: ["#59D180", "#F2A64D", "#8CB3F2", "#F299A6"][index % 4]
-        title: ""
-        height: 41
-
-        // On the row itself, not in its trailing area
-        Row {
-            parent: slotRow
-            x: 10
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 8
-            Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 8; height: 8; radius: 4
-                color: slotRow.dotColor
-            }
-            Text {
-                textFormat: Text.PlainText
-                anchors.verticalCenter: parent.verticalCenter
-                width: 56
-                text: page.slotName(slotRow.slot)
-                font.pixelSize: 13
-                color: MacColors.label
-            }
-            Rectangle {
-                visible: slotRow.isDefault
-                anchors.verticalCenter: parent.verticalCenter
-                width: defaultText.implicitWidth + 14
-                height: defaultText.implicitHeight + 4
-                radius: height / 2
-                color: MacColors.opacity(MacColors.secondaryLabel, 0.15)
-                Text {
-                    id: defaultText
-                    anchors.centerIn: parent
-                    text: "Default"
-                    font.pixelSize: 10
-                    font.weight: Font.Medium
-                    color: MacColors.secondaryLabel
-                }
-            }
+        property int slot: 0
+        readonly property int kind: page.hw.outputTypes ? page.hw.outputTypes[slot] : 0
+        readonly property var pins: kind === 2 ? [page.hw.outputPins[slot], page.hw.outputPinsR[slot]] : [page.hw.outputPins ? page.hw.outputPins[slot] : 0xFF]
+        icon: "connector"
+        title: page.outputName(slot)
+        warning: {
+            for (var i = 0; i < page.startProblems.length; i++)
+                if (page.startProblems[i].slot === slot) return "Can't start: " + page.startProblems[i].text
+            return ""
         }
-
+        detail: {
+            bridge.pinMap
+            var runs = !page.hw.outputsRunning || page.hw.outputsRunning[slot] === true
+            var wanted = page.blockOn && slot < page.blockCount
+            if (wanted !== runs) return runs ? "Stopping" : "Starting"
+            if (runs) return "Channels " + (slot * 2 + 1) + "-" + (slot * 2 + 2)
+            if (warning !== "") return "Not running"
+            var held = []
+            for (var i = 0; i < pins.length; i++) {
+                var who = bridge.pinOwner(pins[i], 1 /* output */, slot)
+                if (who !== "") held.push("GPIO " + pins[i] + " is held by " + who)
+            }
+            return held.length > 0 ? "Not running. " + held.join("; ") : "Not running, " + (kind === 2 ? "pins" : "pin") + " free"
+        }
         Row {
             spacing: 8
             PwmLevelMenu {
@@ -365,6 +391,7 @@ SettingsPage {
             }
             StyledComboBox {
                 macForm: true
+                width: isMacOS ? implicitWidth : 92
                 anchors.verticalCenter: parent.verticalCenter
                 model: page.typeNames
                 currentIndex: slotRow.kind
@@ -409,7 +436,6 @@ SettingsPage {
         key: (pwm ? "pwm:" : "output:") + slot
         fn: pwm ? 13 : 1
         fnIndex: slot
-        mode: 0
         pin: page.hw.outputPins ? page.hw.outputPins[slot] : 0xFF
         faceTitle: pwm ? function (p) { return "GPIO " + p + "/" + rightPin } : null
         rowTitle: pwm ? function (p) { return "GPIO " + p + "/" + (p ^ 1) } : null

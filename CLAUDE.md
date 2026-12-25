@@ -23,6 +23,8 @@ cd qt/build && QT_FORCE_STDERR_LOGGING=1 ./DSPiConsole
   `QT_FORCE_STDERR_LOGGING=1 QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen qml-qt5 harness.qml`
   (set `font.family: "Noto Sans"` in the harness window, or text spacing is wrong;
   icons can be blank on the first offscreen run, so render twice).
+- App tests: `cd qt/build && ctest`. QML logic is tested in `qt/tests/qml/tst_*.qml`
+  against stand-in context objects (needs Qt's QuickTest module; skipped without it).
 - Hardware tests are opt-in (`core/src/hwtest.rs`):
   `cd core && cargo test --release hwtest -- --ignored --test-threads=1 --skip hw_enter_bootloader`
   (tests that rewrite presets or flash also need their `DSPI_HW_*` variable).
@@ -143,8 +145,9 @@ Channel colours come from the bridge (`bridge.channelColor`).
 | Filter type | `FilterTypeMenu` (inline slope chips) |
 | Confirmation / question | `AppDialog` (buttons fill the width equally; roles primary / destructive / secondary; optional `details` box) |
 | Number entry | `ValueField` (in-place edit, hover fill, accent ring, Esc cancels) |
-| Text entry | `TextEntry` (commits on Return / focus out, Esc restores); `NameField` for a device-stored name in a Settings draft |
+| Text entry | `TextEntry` (commits on Return / focus out, Esc restores; also the in-place renames); `NameField` for a device-stored name in a Settings draft |
 | Button | `AppButton` (outlined or primary); `HelpButton` (`settings/`) keeps its tooltip while disabled |
+| Small icon-only button | `IconButton` (hover fill, tooltip) |
 | GPIO pick | `PinPicker` |
 | Pairing PIN prompt | `PairingDialog` (from `dspiLink.pairingPrompts`) |
 | Status word in a capsule | `RadioPill` (`settings/`) |
@@ -155,9 +158,11 @@ Channel colours come from the bridge (`bridge.channelColor`).
 | Drop-down in a form | `StyledComboBox` |
 | Menu sizes / colours | `MenuStyle` singleton |
 | Tool window header / parameter row / channel chips | `ToolHeader`, `ParamRow`, `ChannelChips` |
+| Device page with no device connected | `DevicePlaceholder` (`settings/`), from the page's `offline` text in the `SettingsWindow.qml` registry |
 | Settings page parts | `qt/qml/settings/` (`SettingsPage`, `SettingsSection`, `Settings*Row`); add pages to the registry in `SettingsWindow.qml` |
 | Window blur and shadow | `windowEffects` (C++ `WindowEffects`) |
-| Tooltip | attached `ToolTip.text` / `ToolTip.visible`; styled app-wide by `qml/style/ToolTip.qml` (the app style overrides only ToolTip, falling back to Fusion) |
+| Tooltip | attached `ToolTip.text` / `ToolTip.visible`; styled app-wide by `qml/style/ToolTip.qml` (the app style overrides only ToolTip and ScrollBar, falling back to Fusion) |
+| Scroll bar | attached `ScrollBar.vertical: ScrollBar {}`; styled app-wide by `qml/style/ScrollBar.qml` (thin, fades out unless scrolling or hovered) |
 
 ### Patterns
 

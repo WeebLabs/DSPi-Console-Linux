@@ -178,7 +178,7 @@ fn web_bundle_is_served_and_advertised() {
         assert!(header(&headers, "access-control-allow-origin").is_none());
         let html = String::from_utf8(body).unwrap();
         // Every asset the page names loads with its type.
-        for asset in ["assets/index-PaFQXaKP.js", "assets/index-CUIl9Kty.css", "assets/wifi-DeENXRbx.js"] {
+        for asset in ["assets/index-C-luAfuw.js", "assets/index-CUIl9Kty.css", "assets/wifi-U0zp0oOn.js"] {
             assert!(html.contains(asset));
             let (status, headers, body) = http_get(r.port, &format!("/{asset}"), "").await;
             assert_eq!(status, 200, "{asset}");

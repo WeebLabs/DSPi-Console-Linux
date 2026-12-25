@@ -9,6 +9,7 @@ Column {
     property string icon: ""           // macOS: the header's SF Symbol stand-in
     property int iconSize: 16          // its glyph starts 4/24 of this in
     property string footnote: ""
+    property bool busy: false          // a spinner after the title
     default property alias rows: card.data
 
     width: parent ? parent.width : 400
@@ -39,6 +40,7 @@ Column {
                 font.weight: Font.DemiBold      // measured against the native header
                 color: MacColors.label
             }
+            Spinner { visible: section.busy; anchors.verticalCenter: parent.verticalCenter; size: 12 }
         }
     }
 
@@ -50,6 +52,7 @@ Column {
         font.pixelSize: 13
         font.weight: Font.DemiBold
         color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.6)
+        Spinner { visible: section.busy; x: parent.contentWidth + 12; anchors.verticalCenter: parent.verticalCenter; size: 12 }
     }
 
     Rectangle {

@@ -96,8 +96,15 @@ open_enum!(
 );
 open_enum!(
     /// How the hub reaches the device (spec 7.4).
-    LinkKind { Usb = "usb", Uart = "uart", Wifi = "wifi" }
+    LinkKind { Usb = "usb", Uart = "uart", Wifi = "wifi", Ble = "ble" }
 );
+impl LinkKind {
+    /// Reached over the air: no bootloader entry, and reads and writes cost
+    /// airtime.
+    pub fn is_wireless(&self) -> bool {
+        matches!(self, LinkKind::Wifi | LinkKind::Ble)
+    }
+}
 open_enum!(
     /// `fw.progress.phase` (spec 7.8).
     FwPhase { Uploading = "uploading", Rebooting = "rebooting", Copying = "copying", Verifying = "verifying" }

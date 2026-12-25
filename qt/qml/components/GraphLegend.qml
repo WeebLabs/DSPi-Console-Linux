@@ -5,7 +5,9 @@ import QtQuick.Controls 2.15
 // (follow false) a list of its own, changed through `toggled`.
 Item {
     id: legendRoot
-    height: 36
+    // As many rows as the pills need
+    implicitHeight: Math.max(36, flow.implicitHeight + 14)
+    height: implicitHeight
     property int leftPadding: 0
     property bool follow: true
     property var shown: []
@@ -15,44 +17,33 @@ Item {
     Connections { target: bridge; function onMagnitudesChanged() { legendRoot.rev++ } }
     function isVisible(ch) { rev; return follow ? bridge.channelVisible(ch) : shown.indexOf(ch) >= 0 }
 
-    Row {
-        anchors.left: parent.left
-        anchors.leftMargin: legendRoot.leftPadding
+    // The live inputs and enabled outputs; the list is replaced only when it
+    // or a name changes
+    property var channels: []
+    function refresh() {
+        var l = [], i
+        for (i = 0; i < bridge.liveInputCount(); i++) l.push(bridge.inputAppId(i))
+        for (i = 0; i < bridge.numOutputChannels; i++) if (bridge.outputEnabled(i)) l.push(i + 2)
+        l = l.map(function (ch) { return { ch: ch, label: bridge.channelDescriptor(ch), color: String(bridge.channelColor(ch)) } })
+        if (JSON.stringify(l) !== JSON.stringify(channels)) channels = l
+    }
+    Component.onCompleted: refresh()
+    Connections { target: bridge; function onStateChanged() { if (legendRoot.visible) legendRoot.refresh() }
+                  function onDefaultVisibilityReset() { if (legendRoot.visible) legendRoot.refresh() } }
+    onVisibleChanged: if (visible) refresh()
+
+    Flow {
+        id: flow
+        x: legendRoot.leftPadding
+        width: parent.width - 2 * legendRoot.leftPadding
         anchors.verticalCenter: parent.verticalCenter
         spacing: 8
-
-        // Master L
-        LegendPill {
-            eqChannel: 0
-            label: bridge.channelDescriptor(0)
-            pillColor: bridge.channelColor(0)
-        }
-
-        // Master R
-        LegendPill {
-            eqChannel: 1
-            label: bridge.channelDescriptor(1)
-            pillColor: bridge.channelColor(1)
-        }
-
-        // Live inputs beyond the first pair
         Repeater {
-            model: Math.max(0, bridge.liveInputCount() - 2)
+            model: legendRoot.channels
             LegendPill {
-                eqChannel: bridge.inputAppId(index + 2)
-                label: bridge.channelDescriptor(eqChannel)
-                pillColor: bridge.channelColor(eqChannel)
-            }
-        }
-
-        // Enabled outputs
-        Repeater {
-            model: bridge.numOutputChannels
-            LegendPill {
-                visible: bridge.outputEnabled(index)
-                eqChannel: index + 2
-                label: bridge.channelDescriptor(index + 2)
-                pillColor: bridge.channelColor(index + 2)
+                eqChannel: modelData.ch
+                label: modelData.label
+                pillColor: modelData.color
             }
         }
     }
@@ -68,7 +59,7 @@ Item {
         radius: 100
         color: {
             var isVis = legendRoot.isVisible(eqChannel)
-            return isMacOS ? (isVis ? Qt.rgba(parsedColor.r, parsedColor.g, parsedColor.b, 0.15) : MacColors.opacity(MacColors.gray, 0.1)) : isVis ? Qt.rgba(parsedColor.r, parsedColor.g, parsedColor.b, 0.15) : Qt.rgba(0.5, 0.5, 0.5, 0.1)
+            return isMacOS ? (isVis ? Qt.rgba(parsedColor.r, parsedColor.g, parsedColor.b, 0.15) : MacColors.opacity(MacColors.gray, 0.1)) : isVis ? Qt.rgba(parsedColor.r, parsedColor.g, parsedColor.b, pillMouse.containsMouse ? 0.28 : 0.15) : Qt.rgba(0.5, 0.5, 0.5, pillMouse.containsMouse ? 0.25 : 0.1)
         }
         border.color: {
             var isVis = legendRoot.isVisible(eqChannel)
@@ -101,7 +92,9 @@ Item {
         }
 
         MouseArea {
+            id: pillMouse
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: {
                 if (legendRoot.follow) bridge.setChannelVisible(eqChannel, !bridge.channelVisible(eqChannel))

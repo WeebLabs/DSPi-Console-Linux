@@ -30,6 +30,8 @@ AppWindow {
     readonly property bool live: bridge.connected && info.clockMHz !== undefined
     readonly property real columnWidth: (width - 2) / 3
     readonly property var outputTypes: bridge.hardware.outputTypes || []
+    // The first slot keeps running with no pin while the main outputs are off
+    readonly property bool outputsRun: (bridge.hardware.outputsRunning || [true])[0] === true
 
     // A clock for the "time since" rows, only while they show something
     property real now: Date.now()
@@ -70,6 +72,8 @@ AppWindow {
     readonly property color orange: isMacOS ? MacColors.orange : "#ff9f0a"
     readonly property color red: isMacOS ? MacColors.red : "#ff453a"
     readonly property color grey: isMacOS ? MacColors.gray : "#8e8e93"
+    // The core's names for them
+    function tone(t) { return t === "green" ? green : t === "yellow" ? yellow : t === "orange" ? orange : t === "red" ? red : grey }
 
     component SectionLabel: Text {
         font.pixelSize: 11
@@ -121,6 +125,23 @@ AppWindow {
             Rectangle { width: 6; height: 6; radius: 3; color: parent.parent.dot; anchors.verticalCenter: parent.verticalCenter }
             Text { textFormat: Text.PlainText; text: parent.parent.text; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6) }
         }
+    }
+    // A small outlined button beside a section label
+    component SmallButton: Rectangle {
+        id: small
+        property string text: ""
+        property string tip: ""
+        signal clicked()
+        Layout.preferredWidth: smallText.width + 16
+        Layout.preferredHeight: 20
+        radius: 6
+        color: isMacOS ? (smallMouse.pressed ? MacColors.opacity(MacColors.control, 1.6) : MacColors.control) : smallMouse.pressed ? Qt.rgba(1, 1, 1, 0.14) : smallMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
+        border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
+        Text { textFormat: Text.PlainText; id: smallText; anchors.centerIn: parent; text: small.text; font.pixelSize: 10; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
+        MouseArea { id: smallMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: small.clicked() }
+        ToolTip.visible: tip !== "" && smallMouse.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: tip
     }
     // Over / underrun counters: orange overruns, red underruns when non-zero
     component CounterRow: Item {
@@ -174,10 +195,11 @@ AppWindow {
         property bool hollow: false
         property int series: 0
         property var levels: ({})        // {fill, min, max}
+        property bool stopped: false     // no fill level: one short line
         readonly property real fill: levels.fill !== undefined ? levels.fill : 0
         readonly property color fillColor: win.fillColor(fill)
         width: parent ? parent.width : 0
-        height: 48
+        height: stopped ? 20 : 48
         radius: 5
         color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.07) : Qt.rgba(1, 1, 1, 0.05)
         Row {
@@ -196,7 +218,7 @@ AppWindow {
             Text {
                 textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
-                text: br.levels.min !== undefined && br.levels.max >= br.levels.min ? br.levels.min + "–" + br.levels.max + "%" : ""
+                text: !br.stopped && br.levels.min !== undefined && br.levels.max >= br.levels.min ? br.levels.min + "–" + br.levels.max + "%" : ""
                 font.pixelSize: 9
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45)
                 MouseArea { id: wmHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
@@ -210,14 +232,15 @@ AppWindow {
             anchors.right: parent.right
             anchors.rightMargin: 8
             y: 2
-            width: 36
+            width: 60
             horizontalAlignment: Text.AlignRight
-            text: Math.round(br.fill) + "%"
-            font.pixelSize: 11
-            font.weight: Font.Bold
-            color: br.fillColor
+            text: br.stopped ? "Not in use" : Math.round(br.fill) + "%"
+            font.pixelSize: br.stopped ? 10 : 11
+            font.weight: br.stopped ? Font.Normal : Font.Bold
+            color: br.stopped ? (isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45)) : br.fillColor
         }
         BufferTraceItem {
+            visible: !br.stopped
             x: 4
             y: 17
             width: parent.width - 8
@@ -232,7 +255,7 @@ AppWindow {
         MouseArea { id: rowHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton; z: -1 }
         ToolTip.visible: rowHover.containsMouse
         ToolTip.delay: 800
-        ToolTip.text: br.title + " fill level over the last 15 seconds"
+        ToolTip.text: br.stopped ? br.title + " is not running, so it has no fill level" : br.title + " fill level over the last 15 seconds"
     }
 
     Flickable {
@@ -398,15 +421,7 @@ AppWindow {
                     width: parent.inner
                     SectionLabel { text: "BUFFER FILL LEVELS" }
                     Item { Layout.fillWidth: true }
-                    Rectangle {
-                        Layout.preferredWidth: resetText.width + 16
-                        Layout.preferredHeight: 20
-                        radius: 6
-                        color: isMacOS ? (resetMouse.pressed ? MacColors.opacity(MacColors.control, 1.6) : MacColors.control) : resetMouse.pressed ? Qt.rgba(1, 1, 1, 0.14) : resetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
-                        border.color: isMacOS ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
-                        Text { textFormat: Text.PlainText; id: resetText; anchors.centerIn: parent; text: "Reset Watermarks"; font.pixelSize: 10; color: isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.85) }
-                        MouseArea { id: resetMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: stats.resetWatermarks() }
-                    }
+                    SmallButton { text: "Reset Watermarks"; onClicked: stats.resetWatermarks() }
                 }
                 Row {
                     spacing: 14
@@ -427,9 +442,10 @@ AppWindow {
                     Repeater {
                         model: win.buf.numSpdif || 0
                         BufferRow {
-                            title: "Out " + (index * 2 + 1) + "/" + (index * 2 + 2) + " (" + (win.outputTypes[index] === 1 ? "I2S" : win.outputTypes[index] === 2 ? "PWM" : "S/PDIF") + ")"
+                            title: "Out " + (index * 2 + 1) + "/" + (index * 2 + 2) + " (" + (index === 0 && !win.outputsRun ? "no pin" : win.outputTypes[index] === 1 ? "I2S" : win.outputTypes[index] === 2 ? "PWM" : "S/PDIF") + ")"
                             tint: bridge.channelColor(2 + index * 2)
                             series: index
+                            stopped: index > 0 && bridge.hardware.outputsRunning !== undefined && !bridge.hardware.outputsRunning[index]
                             levels: (win.buf.spdif || [])[index] || ({})
                         }
                     }
@@ -565,6 +581,53 @@ AppWindow {
                     InfoRow { title: "Measured Rate"; value: (parent.s.measuredKHz || 0) > 0 ? parent.s.measuredKHz.toFixed(1) + " kHz" : win.dash }
                     InfoRow { title: "Lock Count"; value: win.num(parent.s.lockCount) }
                     InfoRow { title: "Loss Count"; value: win.num(parent.s.lossCount) }
+                    Item { width: 1; height: 8 }
+                }
+
+                // The radio input that is the source: Bluetooth, AirPlay or VBAN
+                Column {
+                    id: radioSection
+                    visible: !!win.info.radio
+                    width: parent.inner
+                    readonly property var s: win.info.radio || ({})
+                    readonly property var rows: s.rows || []
+                    RowLayout {
+                        width: parent.width
+                        SectionLabel { text: radioSection.s.title || "" }
+                        Item { Layout.fillWidth: true }
+                        SmallButton {
+                            visible: radioSection.s.can_clear === true
+                            text: "Clear Counters"
+                            tip: "Set every VBAN counter back to zero"
+                            onClicked: stats.clearVbanCounters()
+                        }
+                    }
+                    // Keyed on the count: a new reading changes the texts, not the rows
+                    Repeater {
+                        model: radioSection.rows.length
+                        Item {
+                            readonly property var r: radioSection.rows[index] || ({})
+                            width: parent ? parent.width : 0
+                            height: 22
+                            StateRow { visible: !!r.dot; title: r.title || ""; text: r.value || ""; dot: win.tone(r.dot) }
+                            InfoRow {
+                                visible: !r.dot
+                                title: r.title || ""
+                                value: r.value || ""
+                                tip: r.tip || ""
+                                valueColor: r.tint ? win.tone(r.tint) : (isMacOS ? MacColors.label : Qt.rgba(1, 1, 1, 0.9))
+                            }
+                        }
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        visible: text !== ""
+                        text: radioSection.s.note || ""
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: 10
+                        color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45)
+                    }
                 }
             }
         }

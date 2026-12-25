@@ -256,7 +256,6 @@ void AppUpdater::checkFinished()
         if (!ok) error = "GitHub's answer couldn't be read. Try again later.";
     }
     if (!error.isEmpty()) {
-        m_checkError = error;
         emit changed();
         if (interactive) emit checkFailed(error);
         return;
@@ -265,7 +264,6 @@ void AppUpdater::checkFinished()
     m_releases = releases;
     m_checked = true;
     if (!installing()) judge();
-    m_checkError.clear();
     m_lastChecked = QDateTime::currentDateTime();
     storeSetting("lastChecked", m_lastChecked);
     emit changed();

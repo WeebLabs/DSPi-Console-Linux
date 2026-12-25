@@ -9,6 +9,8 @@ MonitorModel::MonitorModel(DSPiBridge *bridge, QObject *parent)
     : QAbstractListModel(parent), m_bridge(bridge), m_core(bridge->core())
 {
     connect(m_bridge, &DSPiBridge::notificationsArrived, this, &MonitorModel::readNew);
+    m_errorTimer.setInterval(2000);
+    connect(&m_errorTimer, &QTimer::timeout, this, &MonitorModel::readError);
 }
 
 int MonitorModel::rowCount(const QModelIndex &parent) const {
@@ -30,7 +32,17 @@ void MonitorModel::setWatching(bool w) {
     if (w == m_watching) return;
     m_watching = w;
     emit watchingChanged();
-    if (w) readNew();          // catch up on what came while closed
+    if (w) { readNew(); readError(); m_errorTimer.start(); }          // catch up on what came while closed
+    else m_errorTimer.stop();
+}
+
+void MonitorModel::readError() {
+    char buf[256] = {};
+    dspi_monitor_error(m_core, buf, sizeof(buf));
+    const QString e = m_bridge->connected() ? QString::fromUtf8(buf) : QString();
+    if (e == m_error) return;
+    m_error = e;
+    emit errorChanged();
 }
 
 void MonitorModel::setPaused(bool p) {

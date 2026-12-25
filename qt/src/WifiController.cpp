@@ -1,11 +1,15 @@
 #include "WifiController.h"
+#include "AppUpdater.h"
 #include "DSPiBridge.h"
 
 #include <QDir>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QThreadPool>
 #include <QDebug>
+#include <utility>
 
 namespace {
 // A dspi_wifi_* / dspi_radio_* JSON call: the length it needs comes back;
@@ -23,6 +27,28 @@ QVariant readJson(F call)
     }
     return QVariant();
 }
+
+// The Bluetooth page of the desktop's own settings, or a Bluetooth manager
+// that is installed: the program and its arguments, empty where neither is
+QStringList findBluetoothSettings()
+{
+    const QStringList desktops = QString::fromLocal8Bit(qgetenv("XDG_CURRENT_DESKTOP")).toLower().split(':');
+    QList<QStringList> tries;
+    if (desktops.contains("kde"))
+        tries << QStringList { "systemsettings", "kcm_bluetooth" } << QStringList { "systemsettings5", "kcm_bluetooth" };
+    if (desktops.contains("gnome") || desktops.contains("unity"))
+        tries << QStringList { "gnome-control-center", "bluetooth" };
+    if (desktops.contains("budgie"))
+        tries << QStringList { "budgie-control-center", "bluetooth" };
+    if (desktops.contains("pantheon"))
+        tries << QStringList { "io.elementary.settings", "settings://network/bluetooth" };
+    tries << QStringList { "blueman-manager" } << QStringList { "blueberry" } << QStringList { "overskride" };
+    for (QStringList t : tries) {
+        const QString program = QStandardPaths::findExecutable(t.takeFirst());
+        if (!program.isEmpty()) return QStringList { program } + t;
+    }
+    return {};
+}
 }
 
 WifiController::WifiController(DSPiBridge *bridge, const QString &dataDir, QObject *parent)
@@ -35,27 +61,40 @@ WifiController::WifiController(DSPiBridge *bridge, const QString &dataDir, QObje
     m_up = dspi_wifi_init(m_core, dir.constData(), &WifiController::event, this);
     if (!m_up) qWarning() << "Wi-Fi: could not start";
     // {"wireless": {..., "bluetooth": {...}}, "bluetooth": {...}}: QML reads
-    // the Wireless table, the Bluetooth copy under its "bluetooth" key
+    // the Wireless table, which has the inputs' copy under "bluetooth" and
+    // "wifi_inputs"
     const QVariantMap copy = readJson([](char *b, uint32_t n) { return dspi_radio_strings_json(b, n); }).toMap();
     m_strings = copy.value(QStringLiteral("wireless")).toMap();
     if (!m_strings.contains(QStringLiteral("bluetooth")))
         m_strings.insert(QStringLiteral("bluetooth"), copy.value(QStringLiteral("bluetooth")));
 
     // Another board, or the same one over another link: what the Wireless
-    // page and the Bluetooth section showed belongs to the old one
+    // page and the Inputs page showed belongs to the old one
     connect(m_bridge, &DSPiBridge::linkSelectionChanged, this, &WifiController::deviceChanged);
     connect(m_bridge, &DSPiBridge::devicesChanged, this, &WifiController::deviceChanged);
     // RADIO (0x12) moves the Wireless page; BT_STATE and now playing (0x13,
-    // 0x14) the Bluetooth section's live status (macOS re-reads on the page)
+    // 0x14) and the source masks (0x16) the inputs' live status (macOS
+    // re-reads on the page)
     connect(m_bridge, &DSPiBridge::radioNotified, this, [this](int flags) {
         if (flags & NOTIFY_RADIO) {
             if (!m_snapshot.isEmpty()) refreshSnapshot();
         }
-        if (flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING)) {
-            if (!m_bluetooth.isEmpty()) refreshBluetooth();
+        if (flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING | NOTIFY_INPUT_SOURCES)) {
+            if (!m_inputs.isEmpty()) refreshInputs();
         }
     });
+    // The selected input leads the device's own status bits
+    connect(m_bridge, &DSPiBridge::stateChanged, this, [this]() {
+        const int source = m_bridge->inputSource();
+        if (source == m_inputSource) return;
+        const bool radio = source >= INPUT_SOURCE_BLUETOOTH || m_inputSource >= INPUT_SOURCE_BLUETOOTH;
+        m_inputSource = source;
+        if (m_inputs.isEmpty()) return;
+        readInputs();
+        if (radio) refreshInputs();
+    });
 
+    m_bluetoothSettings = findBluetoothSettings();
     readStatus();
     readDevices();
     readOp();
@@ -88,16 +127,22 @@ void WifiController::onEvents(uint32_t events)
     if (!m_up) return;
     if (events & (DSPI_WIFI_EVENT_STATUS | DSPI_WIFI_EVENT_NOTICE | DSPI_WIFI_EVENT_SELECTION)) readStatus();
     if (events & DSPI_WIFI_EVENT_DEVICES) readDevices();
-    if (events & DSPI_WIFI_EVENT_RADIO) readOp();
+    if (events & DSPI_WIFI_EVENT_RADIO) {
+        readInputs();
+        readOp();
+    }
 }
 
 void WifiController::readStatus()
 {
     const QVariantMap st = readJson([this](char *b, uint32_t n) { return dspi_wifi_status_json(m_core, b, n); }).toMap();
     const bool changed = st != m_status;
+    // A device out of reach is not connected until it answers again
+    const bool reach = st.value("available") != m_status.value("available");
     m_status = st;
     m_bridge->setWifiStatus(st);
-    // A link notice ("USB disconnected. Continuing over Wi-Fi.", "Back on
+    if (reach) emit m_bridge->statusChanged();
+    // A link notice ("Wi-Fi lost. Continuing over Bluetooth.", "Back on
     // USB.") shows for its 6 s where the other notices show (macOS
     // DeviceLinkStatus.notice, an info label)
     const QString notice = st.value("notice").toString();
@@ -106,6 +151,14 @@ void WifiController::readStatus()
         if (!notice.isEmpty()) m_bridge->showLinkNotice(notice);
     }
     if (changed) emit statusChanged();
+    // A pick that led nowhere, or a device given up on, has no line of its
+    // own once nothing is in use
+    const QString error = st.value("link").toString() == QLatin1String("usb") && st.value("access_problem").isNull()
+        ? st.value("error").toString() : QString();
+    if (error != m_errorShown) {
+        m_errorShown = error;
+        if (!error.isEmpty()) m_bridge->showNotice(error);
+    }
 }
 
 void WifiController::readDevices()
@@ -133,9 +186,14 @@ void WifiController::readOp()
             m_snapshot = QVariantMap{ { "ok", true }, { "snapshot", result.value("snapshot") } };
             emit snapshotChanged();
         }
-        if (result.contains("bluetooth") || name == QLatin1String("reset_wireless")) refreshBluetooth();
-        // The Bluetooth switches decide whether input source 7 is offered
-        if (name == QLatin1String("set_bt_config") || name == QLatin1String("reset_wireless")) m_bridge->refreshBluetoothConfig();
+        const bool reset = name == QLatin1String("reset_wireless") || name == QLatin1String("forget_pairings");
+        if (reset || name == QLatin1String("set_bt_config")) {
+            // Applied, or a confirmed reset, which replaces unapplied edits
+            if (result.value("ok").toBool()) setBluetoothEdits(-1);
+            if (!m_inputs.isEmpty()) refreshInputs();
+            // The switches decide which sources are offered
+            m_bridge->refreshBluetoothConfig();
+        }
         emit opFinished(name, result);
     }
     m_opWasRunning = running;
@@ -172,10 +230,32 @@ bool WifiController::takeControl(const QString &serial)
     return dspi_wifi_take_control(m_core, serial.toUtf8().constData());
 }
 
+void WifiController::unlockTokens()
+{
+    if (m_up) dspi_wifi_unlock_tokens(m_core);
+}
+
 void WifiController::reconnect()
 {
     const QString serial = m_status.value("serial").toString();
     if (m_up && !serial.isEmpty()) dspi_wifi_select(m_core, serial.toUtf8().constData());
+}
+
+void WifiController::openBluetoothSettings()
+{
+    if (m_bluetoothSettings.isEmpty()) return;
+    QProcess p;
+    p.setProgram(m_bluetoothSettings.first());
+    p.setArguments(m_bluetoothSettings.mid(1));
+    // The AppImage's own libraries are not for the desktop's programs
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QString appDir = env.value("APPDIR");
+    if (!appDir.isEmpty()) {
+        env = AppUpdater::relaunchEnvironment(env, appDir);
+        env.remove("QT_QPA_PLATFORMTHEME");
+    }
+    p.setProcessEnvironment(env);
+    if (!p.startDetached()) qWarning() << "DSPi: could not open" << m_bluetoothSettings;
 }
 
 bool WifiController::refusedOverWifi(int cmdId, bool isSet) const
@@ -183,17 +263,19 @@ bool WifiController::refusedOverWifi(int cmdId, bool isSet) const
     return dspi_wifi_refused_over_wifi(uint16_t(cmdId), isSet);
 }
 
-// ── Settings > Wireless / Bluetooth ──
+// ── Settings > Wireless / Inputs ──
 
 void WifiController::deviceChanged()
 {
-    const QString key = m_bridge->selectedSerial() + (m_bridge->onWifi() ? QStringLiteral("/wifi") : QString());
+    const QString key = m_bridge->selectedSerial() + '/' + m_bridge->deviceLink();
     if (key == m_deviceKey) return;
     m_deviceKey = key;
     m_readGeneration++;
-    m_snapshotInFlight = m_bluetoothInFlight = false;
+    m_snapshotInFlight = m_inputsInFlight = m_snapshotAgain = m_inputsAgain = m_inputsSaving = false;
+    emit readingChanged();
+    setBluetoothEdits(-1);
     if (!m_snapshot.isEmpty()) { m_snapshot.clear(); emit snapshotChanged(); }
-    if (!m_bluetooth.isEmpty()) { m_bluetooth.clear(); emit bluetoothChanged(); }
+    if (!m_inputs.isEmpty()) { m_inputs.clear(); emit inputsChanged(); }
     clearOp();
 }
 
@@ -201,8 +283,10 @@ void WifiController::deviceChanged()
 // changed meanwhile
 void WifiController::refreshSnapshot()
 {
-    if (!m_up || m_snapshotInFlight) return;
+    if (!m_up) return;
+    if (m_snapshotInFlight) { m_snapshotAgain = true; return; }
     m_snapshotInFlight = true;
+    emit readingChanged();
     FfiCore *core = m_core;
     const quint64 generation = m_readGeneration;
     QPointer<WifiController> self(this);
@@ -211,37 +295,93 @@ void WifiController::refreshSnapshot()
         QMetaObject::invokeMethod(self, [self, snap, generation]() {
             if (!self || generation != self->m_readGeneration) return;
             self->m_snapshotInFlight = false;
-            if (snap.isEmpty() || snap == self->m_snapshot) return;
-            self->m_snapshot = snap;
+            if (std::exchange(self->m_snapshotAgain, false)) self->refreshSnapshot();
+            else emit self->readingChanged();
+            if (snap.isEmpty()) return;
+            // A read that got lost says so beside what was last read
+            QVariantMap next = snap;
+            const QVariantMap error = snap.value("error").toMap();
+            if (!snap.value("ok").toBool() && self->m_snapshot.value("ok").toBool()
+                && error.value("code").toString() != QLatin1String("radio_absent")) {
+                next = self->m_snapshot;
+                next.insert("error", error);
+            }
+            if (next == self->m_snapshot) return;
+            self->m_snapshot = next;
             emit self->snapshotChanged();
         }, Qt::QueuedConnection);
     });
 }
 
-void WifiController::refreshBluetooth()
+void WifiController::refreshInputs()
 {
-    if (!m_up || m_bluetoothInFlight) return;
-    m_bluetoothInFlight = true;
+    if (!m_up) return;
+    if (m_inputsInFlight) { m_inputsAgain = true; return; }
+    m_inputsInFlight = true;
     FfiCore *core = m_core;
     const quint64 generation = m_readGeneration;
     QPointer<WifiController> self(this);
     QThreadPool::globalInstance()->start([self, core, generation]() {
-        const QVariantMap bt = readJson([core](char *b, uint32_t n) { return dspi_radio_bt_json(core, b, n); }).toMap();
-        QMetaObject::invokeMethod(self, [self, bt, generation]() {
+        dspi_radio_inputs_refresh(core);
+        QMetaObject::invokeMethod(self, [self, generation]() {
             if (!self || generation != self->m_readGeneration) return;
-            self->m_bluetoothInFlight = false;
-            if (bt.isEmpty() || bt == self->m_bluetooth) return;
-            self->m_bluetooth = bt;
-            emit self->bluetoothChanged();
+            self->m_inputsInFlight = false;
+            self->readInputs();
+            if (std::exchange(self->m_inputsAgain, false)) self->refreshInputs();
         }, Qt::QueuedConnection);
     });
 }
 
-bool WifiController::join(const QString &ssid, const QString &passphrase, int security, const QString &country)
+// What the core holds of them: no device access
+void WifiController::readInputs()
+{
+    if (!m_up) return;
+    m_inputSource = m_bridge->inputSource();
+    const uint8_t source = uint8_t(m_inputSource);
+    const QVariantMap in = readJson([this, source](char *b, uint32_t n) { return dspi_radio_inputs_json(m_core, source, b, n); }).toMap();
+    if (in == m_inputs) return;
+    m_inputs = in;
+    // The device now holds what was edited
+    if (in.value("ok").toBool() && in.value("config").toMap().value("raw").toInt() == m_bluetoothEdits) setBluetoothEdits(-1);
+    emit inputsChanged();
+    // The switches decide which sources are offered
+    const bool saving = in.value("wifi").toMap().value("saving").toBool();
+    if (std::exchange(m_inputsSaving, saving) && !saving) m_bridge->refreshBluetoothConfig();
+}
+
+void WifiController::setBluetoothEdits(int bits)
+{
+    if (bits == m_bluetoothEdits) return;
+    m_bluetoothEdits = bits;
+    emit bluetoothEditsChanged();
+}
+
+bool WifiController::setWifiInput(int row, bool on)
+{
+    const bool ok = m_up && dspi_radio_set_wifi_input(m_core, uint8_t(m_bridge->inputSource()), uint8_t(row), on);
+    readInputs();
+    return ok;
+}
+
+bool WifiController::setWifiAutoSwitch(bool on)
+{
+    const bool ok = m_up && dspi_radio_set_wifi_auto_switch(m_core, on);
+    readInputs();
+    return ok;
+}
+
+bool WifiController::setVbanName(const QString &name)
+{
+    const bool ok = m_up && dspi_radio_set_vban_name(m_core, name.toUtf8().constData());
+    readInputs();
+    return ok;
+}
+
+bool WifiController::join(const QString &ssid, const QString &passphrase, int security)
 {
     if (!m_up) return false;
-    QByteArray s = ssid.toUtf8(), p = passphrase.toUtf8(), c = country.trimmed().toUpper().toUtf8();
-    const bool ok = dspi_radio_join(m_core, s.constData(), p.constData(), uint8_t(security), c.isEmpty() ? nullptr : c.constData());
+    QByteArray s = ssid.toUtf8(), p = passphrase.toUtf8();
+    const bool ok = dspi_radio_join(m_core, s.constData(), p.constData(), uint8_t(security));
     // The core has its own copy (zeroed after use); none stays here
     p.fill('\0');
     return ok;
@@ -266,6 +406,9 @@ bool WifiController::provision(int port, bool allowReplace)
 }
 
 bool WifiController::disableControl() { return m_up && dspi_radio_disable_control(m_core); }
+bool WifiController::enableBluetoothControl(bool allowReplace) { return m_up && dspi_radio_enable_ble(m_core, allowReplace); }
+bool WifiController::disableBluetoothControl() { return m_up && dspi_radio_disable_ble(m_core); }
+bool WifiController::newToken() { return m_up && dspi_radio_new_token(m_core); }
 bool WifiController::setOpenMode(bool on) { return m_up && dspi_radio_set_open_mode(m_core, on); }
 bool WifiController::resetWireless() { return m_up && dspi_radio_reset(m_core, DSPI_RADIO_RESET_WIRELESS); }
 bool WifiController::forgetPairings() { return m_up && dspi_radio_reset(m_core, DSPI_RADIO_RESET_PAIRINGS); }
@@ -273,8 +416,8 @@ bool WifiController::setBluetoothConfig(int bits) { return m_up && dspi_radio_se
 
 void WifiController::clearOp()
 {
-    m_opWasRunning = false;
-    if (m_op.isEmpty()) return;
+    // One still running (a join) goes on showing
+    if (m_op.isEmpty() || m_opWasRunning) return;
     // The core keeps the last outcome; the page forgets it
     m_op.clear();
     emit opChanged();

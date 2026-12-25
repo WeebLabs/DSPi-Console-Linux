@@ -3,7 +3,7 @@ import QtQuick.Controls 2.15
 import "../components"
 
 // Join a Wi-Fi Network (macOS WirelessJoinSheet): the network's name,
-// password, security and country, sent to the device over USB. Closes once
+// password and security, sent to the device over USB. Closes once
 // the device joined. Above the form, a scan of the networks the device can
 // see fills the name in (Linux: macOS types the name). The password lives in
 // the field only while the sheet is open; it is never logged or stored.
@@ -11,6 +11,8 @@ Popup {
     id: sheet
     property string initialSsid: ""
     property bool canForget: false
+    // The device has a password for `initialSsid`
+    property bool keyStored: false
     // The join this sheet started, for its progress and outcome
     property bool joining: false
     signal forgetRequested()
@@ -39,18 +41,20 @@ Popup {
                                      ? securityChoices[securityCombo.currentIndex].value : 0
     readonly property bool passwordAllowed: security !== 1
     readonly property bool ssidValid: { var n = utf8Length(ssidField.text); return n >= 1 && n <= 32 }
-    readonly property bool countryValid: countryField.text === "" || /^[A-Za-z]{2}$/.test(countryField.text)
     readonly property bool passwordValid: {
         var p = passwordField.text
         if (!passwordAllowed) return true
-        if (p === "") return security === 0
+        // Automatic: an open network, or the stored one, whose password stays
+        if (p === "") return security === 0 && (keepsPassword || !securedNetwork)
         return (p.length >= 8 && p.length <= 63) || /^[0-9A-Fa-f]{64}$/.test(p)
     }
-    readonly property bool valid: ssidValid && countryValid && passwordValid
+    readonly property bool valid: ssidValid && passwordValid
+    readonly property bool keepsPassword: keyStored && security === 0 && ssidField.text === initialSsid
+    // The scan saw the network ask for a password
+    readonly property bool securedNetwork: networks.some(function (n) { return n.ssid === ssidField.text && n.secured === true })
 
     function stageText(stage, ssid) {
         switch (stage) {
-        case "setting_country": return "Setting the country..."
         case "sending_network": return "Sending the network..."
         case "saving": return "Saving to the device..."
         default: return "Connecting to " + (ssid || "the network") + "..."
@@ -61,7 +65,6 @@ Popup {
         ssidField.text = initialSsid
         passwordField.text = ""
         reveal.checked = false
-        countryField.text = ""
         securityCombo.currentIndex = 0
         joining = false
     }
@@ -71,7 +74,7 @@ Popup {
 
     function join() {
         if (!valid || opRunning) return
-        joining = wifi.join(ssidField.text, passwordAllowed ? passwordField.text : "", security, countryField.text)
+        joining = wifi.join(ssidField.text, passwordAllowed ? passwordField.text : "", security)
         if (joining) joinStarted(ssidField.text)
     }
     Connections {
@@ -354,6 +357,7 @@ Popup {
                     enabled: sheet.passwordAllowed
                     secret: !reveal.checked
                     maxLength: 64
+                    placeholder: sheet.keepsPassword ? "Unchanged" : ""
                 }
             }
             // Show password (a tick box, as AppDialog's checks)
@@ -369,7 +373,7 @@ Popup {
                         property bool checked: false
                         width: 15; height: 15; radius: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        color: checked ? (isMacOS ? MacColors.accent : "#0a7cff") : Qt.rgba(1, 1, 1, 0.06)
+                        color: checked ? (isMacOS ? MacColors.accent : "#0a7cff") : Qt.rgba(1, 1, 1, revealMouse.containsMouse ? 0.14 : 0.06)
                         border.color: checked ? "transparent" : Qt.rgba(1, 1, 1, 0.25)
                         Icon { anchors.centerIn: parent; visible: reveal.checked; name: "check"; size: 11; color: "white" }
                     }
@@ -381,7 +385,9 @@ Popup {
                     }
                 }
                 MouseArea {
+                    id: revealMouse
                     x: 90; width: 140; height: parent.height
+                    hoverEnabled: true
                     enabled: sheet.passwordAllowed
                     cursorShape: Qt.PointingHandCursor
                     onClicked: reveal.checked = !reveal.checked
@@ -395,21 +401,6 @@ Popup {
                     id: securityCombo
                     width: 150
                     model: sheet.securityChoices.map(function (c) { return c.label })
-                }
-            }
-            Row {
-                width: parent.width
-                spacing: 10
-                FormLabel { text: "Country" }
-                Field {
-                    id: countryField
-                    width: 90
-                    placeholder: "Automatic"
-                    maxLength: 2
-                    ToolTip.visible: countryHover.containsMouse
-                    ToolTip.delay: 500
-                    ToolTip.text: wifi.strings.country_help || ""
-                    MouseArea { id: countryHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                 }
             }
         }

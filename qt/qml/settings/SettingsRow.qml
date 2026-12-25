@@ -16,6 +16,8 @@ Item {
     // An orange caption under the detail with a warning sign (macOS: a pin
     // another function holds, so switching this on would be refused)
     property string warning: ""
+    // A spinner after the title, where its coming and going moves nothing
+    property bool busy: false
     property color titleColor: isMacOS ? MacColors.label : "white"
     property color detailColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
     property real trailingWidth: trailing.childrenRect.width
@@ -23,13 +25,13 @@ Item {
     signal activated()
     default property alias control: trailing.data
 
-    // Hairline above every row except the first in its card (a Repeater
-    // that makes the rows is not a row)
+    // Hairline above every row except the first shown in its card (a
+    // Repeater that makes the rows is not a row)
     readonly property bool firstInCard: {
         if (!parent) return false
         var c = parent.children
         for (var i = 0; i < c.length; i++)
-            if (String(c[i]).indexOf("QQuickRepeater") !== 0) return c[i] === row
+            if (c[i].visible && String(c[i]).indexOf("QQuickRepeater") !== 0) return c[i] === row
         return false
     }
 
@@ -89,6 +91,12 @@ Item {
             text: row.title
             font.pixelSize: 13
             color: row.titleColor
+            Loader {
+                active: row.busy
+                x: parent.contentWidth + 8
+                anchors.verticalCenter: parent.verticalCenter
+                sourceComponent: Spinner { size: 13 }
+            }
         }
         Text {
             textFormat: Text.PlainText

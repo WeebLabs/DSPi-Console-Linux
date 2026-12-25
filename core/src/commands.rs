@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use log::warn;
 
-use crate::dsp_math::{quantize_delay, quantize_gain};
+use crate::dsp_math::{quantize_band_gain, quantize_delay, quantize_gain, quantize_route_gain};
+use crate::links::link_for;
 use crate::protocol::*;
 use crate::registry::{vc, VendorCommand};
 use crate::state::*;
-use crate::transport::{Device, DeviceError, LegacyStatusFamily, VcStatus, ProtocolState, Result};
+use crate::transport::{pause_while_open, Device, DeviceError, LegacyStatusFamily, VcStatus, ProtocolState, Result};
 use crate::types::*;
 use crate::DspiCore;
 
@@ -101,14 +102,22 @@ impl DspiCore {
         s.bitstream = SpdifBitstreamStatus::default();
         s.radio_present = false;
         s.bluetooth_supported = false;
+        s.bluetooth_needs_update = false;
         s.bluetooth_enabled = false;
+        s.wireless_sources_supported = false;
+        s.wireless_sources = Default::default();
+        s.input_sources_supported = false;
+        self.saving = Default::default();
+        self.link_hold.clear();
         let mut protocol = self.device_manager.protocol();
         if protocol == ProtocolState::Unknown {
             if let Some(t) = self.device_manager.transport() {
                 for delay in [100u64, 200, 400, 800] {
-                    thread::sleep(Duration::from_millis(delay));
+                    if !pause_while_open(&*t, delay) {
+                        break;
+                    }
                     protocol = t.reprobe();
-                    if protocol != ProtocolState::Unknown || !t.is_connected() {
+                    if protocol != ProtocolState::Unknown {
                         break;
                     }
                 }
@@ -140,8 +149,11 @@ impl DspiCore {
 
         // A board still settling after a flash may refuse its first requests.
         let mut ready = Err(DeviceError::NotConnected);
+        let open = self.device_manager.transport().ok_or(DeviceError::NotConnected)?;
         for delay in READY_DELAYS_MS {
-            thread::sleep(Duration::from_millis(delay));
+            if !pause_while_open(&*open, delay) {
+                break;
+            }
             ready = self.fetch_platform();
             if ready.is_ok() {
                 break;
@@ -151,10 +163,9 @@ impl DspiCore {
 
         let mut fetched = self.fetch_all_params();
         for delay in BULK_RETRY_DELAYS_MS {
-            if !matches!(fetched, Err(FetchError::Device(_))) {
+            if !matches!(fetched, Err(FetchError::Device(_))) || !pause_while_open(&*open, delay) {
                 break;
             }
-            thread::sleep(Duration::from_millis(delay));
             fetched = self.fetch_all_params();
         }
         match fetched {
@@ -186,7 +197,9 @@ impl DspiCore {
         let _ = self.fetch_ctrl_ifaces();
         let _ = self.fetch_output_latency();
         // Before the names: Bluetooth's slot is read only on a radio build
-        self.fetch_bluetooth_config();
+        self.fetch_wireless_sources();
+        let _ = self.fetch_input_sources();
+        let _ = self.fetch_output_block();
         let _ = self.fetch_source_names();
         let _ = self.fetch_device_name();
         let _ = self.fetch_decode_config();
@@ -200,6 +213,9 @@ impl DspiCore {
                 self.state.preset_names[slot as usize] = [0u8; CHANNEL_NAME_LEN];
             }
         }
+        self.fetch_saving();
+        self.baseline = None;
+        self.adopt_fetched_baseline();
         Ok(())
     }
 
@@ -233,15 +249,21 @@ impl DspiCore {
         if data[0] != WIRE_FORMAT_VERSION {
             return Err(FetchError::Bulk(BulkError::UnsupportedVersion(data[0])));
         }
-        decode_bulk(&data, &mut self.state).map_err(FetchError::Bulk)
+        decode_bulk(&data, &mut self.state).map_err(FetchError::Bulk)?;
+        // Newer than anything still held for a linked channel
+        self.link_hold.clear();
+        Ok(())
     }
 
     /// Re-read every parameter after the device changed state on its own
-    /// (preset load, factory reset).
+    /// (preset load, sound reset).
     pub fn refresh_params(&mut self) -> Result<()> {
         self.flush_band_writes();
         match self.fetch_all_params() {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let _ = self.fetch_output_block();
+                Ok(())
+            }
             Err(FetchError::Device(e)) => Err(e),
             Err(FetchError::Bulk(_)) => Err(DeviceError::ShortRead { expected: BULK_PARAMS_SIZE, actual: 0 }),
         }
@@ -284,15 +306,19 @@ impl DspiCore {
         Ok(())
     }
 
+    /// Bypass Master EQ covers the first input pair: these channels' bands do
+    /// nothing while it is on, so their curves are flat.
+    pub fn channel_eq_bypassed(&self, ch: u8) -> bool {
+        self.state.bypass && ch < 2
+    }
+
     /// Set a PEQ band (band 0..9) of wire channel `ch`.
     pub fn set_filter(&mut self, ch: u8, band: u8, mut params: FilterParams) -> Result<()> {
         if ch as usize >= MAX_CHANNELS || band as usize >= BANDS_PER_CHANNEL {
             return Err(DeviceError::InvalidArgument);
         }
-        if params.filter_type != FILTER_LINKWITZ_TRANSFORM {
-            params.gain = quantize_gain(params.gain);
-        }
-        self.state.filters[ch as usize][band as usize] = params;
+        params.gain = quantize_band_gain(params.gain);
+        self.store_band(ch, band, params);
         self.write_band(ch, band, &params)
     }
 
@@ -304,7 +330,7 @@ impl DspiCore {
         if params.filter_type != FILTER_FLAT && !filter_is_crossover(params.filter_type) {
             return Err(DeviceError::InvalidArgument);
         }
-        self.state.xover[ch as usize][xband as usize] = params;
+        self.store_xover(ch, xband, params);
         self.write_band(ch, XOVER_BAND_BASE + xband, &params)
     }
 
@@ -316,9 +342,12 @@ impl DspiCore {
             return Err(DeviceError::InvalidArgument);
         }
         if (band as usize) < BANDS_PER_CHANNEL {
-            self.state.filters[c][band as usize].bypass = bypass;
+            let p = FilterParams { bypass, ..self.state.filters[c][band as usize] };
+            self.store_band(ch, band, p);
         } else if (XOVER_BAND_BASE..XOVER_BAND_BASE + MAX_XOVER_BANDS as u8).contains(&band) {
-            self.state.xover[c][(band - XOVER_BAND_BASE) as usize].bypass = bypass;
+            let xband = band - XOVER_BAND_BASE;
+            let p = FilterParams { bypass, ..self.state.xover[c][xband as usize] };
+            self.store_xover(ch, xband, p);
         } else {
             return Err(DeviceError::InvalidArgument);
         }
@@ -351,7 +380,6 @@ impl DspiCore {
     pub fn set_preamp(&mut self, db: f32) -> Result<()> {
         let (lo, hi) = self.state.preamp_range();
         let val = quantize_gain(db.clamp(lo, hi));
-        self.state.preamp_db = val;
         let n = (self.state.num_input_channels as usize).clamp(1, MAX_INPUTS);
         for i in 0..n {
             self.state.input_preamp_db[i] = val;
@@ -359,7 +387,12 @@ impl DspiCore {
         let dev = self.dev()?;
         let mut result = Ok(());
         for i in 0..n {
-            if let Err(e) = dev.send_ok(&vc::ROUTE::PREAMP, i as u16, &val.to_le_bytes()) {
+            // CHANNEL_GAIN sets one input whatever its link does with the
+            // others, so linked inputs all end at `val`; a link that holds
+            // the gain identical refuses it and needs the plain write.
+            let alone = link_for(&self.state.links, i as u8, LINK_S_GAIN, 0).is_some_and(|l| l.keep & LINK_S_GAIN != 0);
+            let cmd = if alone { &vc::LINK::CHANNEL_GAIN } else { &vc::ROUTE::PREAMP };
+            if let Err(e) = dev.send_ok(cmd, i as u16, &val.to_le_bytes()) {
                 result = Err(e);
             }
         }
@@ -373,9 +406,10 @@ impl DspiCore {
         }
         let (lo, hi) = self.state.preamp_range();
         let val = quantize_gain(db.clamp(lo, hi));
-        self.state.input_preamp_db[input as usize] = val;
-        if input == 0 {
-            self.state.preamp_db = val;
+        if input < self.state.num_input_channels {
+            self.store_gain(input, val);
+        } else {
+            self.state.input_preamp_db[input as usize] = val;
         }
         self.send(&vc::ROUTE::PREAMP, input as u16, &val.to_le_bytes())
     }
@@ -396,17 +430,6 @@ impl DspiCore {
         let val = round_master_volume(db);
         self.state.master_volume_db = val;
         self.send(&vc::ROUTE::MASTER_VOLUME, 0, &val.to_le_bytes())
-    }
-
-    /// 0 = master volume independent of presets, 1 = saved with presets.
-    pub fn set_master_volume_mode(&mut self, mode: u8) -> Result<()> {
-        self.state.master_volume_mode = mode;
-        self.send(&vc::ROUTE::MASTER_VOLUME_MODE, 0, &[mode])
-    }
-
-    /// Persist the live master volume for independent mode. PRESET_* status.
-    pub fn save_master_volume(&mut self) -> Result<u8> {
-        self.legacy(&vc::ROUTE::MASTER_VOLUME_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
     }
 
     /// User volume (the value the host's volume slider drives), −60..0 dB.
@@ -458,10 +481,57 @@ impl DspiCore {
         self.send(&vc::DYN::LOUDNESS_INTENSITY, 0, &pct.to_le_bytes())
     }
 
+    /// Compensate the treble too, not only the bass.
+    pub fn set_loudness_treble(&mut self, enabled: bool) -> Result<()> {
+        self.state.loudness_treble = enabled;
+        self.send(&vc::DYN::LOUDNESS_TREBLE, 0, &[enabled as u8])
+    }
+
     /// Bit k: loudness compensates output k.
     pub fn set_loudness_mask(&mut self, mask: u16) -> Result<()> {
         self.state.loudness_output_mask = mask;
         self.send(&vc::DYN::LOUDNESS_MASK, 0, &mask.to_le_bytes())
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Tone controls
+    // ═══════════════════════════════════════════════════════════════
+
+    pub fn set_tone_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.state.tone_enabled = enabled;
+        self.send(&vc::DYN::TONE_ENABLE, 0, &[enabled as u8])
+    }
+
+    /// `TONE_MODE_*`.
+    pub fn set_tone_mode(&mut self, mode: u8) -> Result<()> {
+        if mode > TONE_MODE_QUAD34 {
+            return Err(DeviceError::InvalidArgument);
+        }
+        self.state.tone_mode = mode;
+        self.send(&vc::DYN::TONE_MODE, 0, &[mode])
+    }
+
+    /// Bit k: tone runs on output k.
+    pub fn set_tone_mask(&mut self, mask: u16) -> Result<()> {
+        self.state.tone_output_mask = mask;
+        self.send(&vc::DYN::TONE_MASK, 0, &mask.to_le_bytes())
+    }
+
+    /// One knob (`TONE_KNOB_*`), -12..+12 dB.
+    pub fn set_tone_knob(&mut self, knob: u8, db: f32) -> Result<()> {
+        if !db.is_finite() {
+            return Err(DeviceError::InvalidArgument);
+        }
+        let v = db.clamp(-TONE_RANGE_DB, TONE_RANGE_DB);
+        let s = &mut self.state;
+        let (field, cmd) = match knob {
+            TONE_KNOB_BASS => (&mut s.tone_bass_db, vc::DYN::TONE_BASS),
+            TONE_KNOB_TREBLE => (&mut s.tone_treble_db, vc::DYN::TONE_TREBLE),
+            TONE_KNOB_TILT => (&mut s.tone_tilt_db, vc::DYN::TONE_TILT),
+            _ => return Err(DeviceError::InvalidArgument),
+        };
+        *field = v;
+        self.send(&cmd, 0, &v.to_le_bytes())
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -552,15 +622,15 @@ impl DspiCore {
 
     /// 0 = USB, 1 = S/PDIF, 2 = I2S, ... (firmware InputSource).
     pub fn set_input_source(&mut self, source: u8) -> Result<()> {
-        if source != INPUT_SOURCE_BLUETOOTH {
+        if source < INPUT_SOURCE_BLUETOOTH {
             self.send(&vc::INPUT::SOURCE, 0, &[source])?;
             self.state.input_source = source;
             return Ok(());
         }
-        // Bluetooth is a checked SET (macOS Commands.setInputSource): the
-        // device refuses it with VC_ERR_STATE while the Bluetooth input is
-        // off (another console or a reset switched it off since the picker
-        // offered it), and the switch is read again.
+        // The wireless sources are checked SETs (macOS
+        // Commands.setInputSource): the device refuses one with VC_ERR_STATE
+        // while its input is off (another console or a reset switched it off
+        // since the picker offered it), and the switches are read again.
         let status = self.dev()?.set(&vc::INPUT::SOURCE, 0, &[source], true);
         match status {
             VcStatus::Ok => {
@@ -568,30 +638,76 @@ impl DspiCore {
                 Ok(())
             }
             VcStatus::VcState => {
-                self.fetch_bluetooth_config();
+                self.fetch_wireless_sources();
+                let _ = self.fetch_input_sources();
                 Err(DeviceError::from(status))
             }
             s => Err(DeviceError::from(s)),
         }
     }
 
-    /// RADIO.PRESENCE, then RADIO.BT_CONFIG on a board with a radio (macOS
-    /// `fetchBluetoothInputConfig`, gated on presence as on Windows: every
+    /// RADIO.PRESENCE, then RADIO.WL_SOURCES on a board with a radio (every
     /// 1.1.7 build carries the RADIO page, so a plain Pico on a radio build
     /// must not offer Bluetooth). Nothing else on the page is read without a
     /// radio.
-    pub fn fetch_bluetooth_config(&mut self) {
+    pub fn fetch_wireless_sources(&mut self) {
         let Ok(dev) = self.dev() else { return };
-        let present = crate::wifi::radio::radio_present(&dev);
-        let raw = if present && dev.implements(&vc::RADIO::BT_CONFIG) != Some(false) {
-            dev.get_len(&vc::RADIO::BT_CONFIG, 0, 4).ok().and_then(|d| d.first().copied())
+        // A lost read says nothing: what was known stands.
+        let Ok(present) = crate::wifi::radio::radio_presence(&dev) else { return };
+        let rows = if present && dev.implements(&vc::RADIO::WL_SOURCES) != Some(false) {
+            dev.get(&vc::RADIO::WL_SOURCES, 0).ok().and_then(|d| WirelessSource::table(&d))
         } else {
             None
         };
+        let needs_update = present
+            && dev.implements(&vc::RADIO::WL_SOURCES) == Some(false)
+            && dev.implements(&vc::RADIO::BT_AUDIO_STATUS) == Some(true);
         let s = &mut self.state;
+        s.bluetooth_needs_update = needs_update;
         s.radio_present = present;
-        s.bluetooth_supported = raw.is_some();
-        s.bluetooth_enabled = raw.unwrap_or(0) & 0x01 != 0;
+        s.wireless_sources_supported = rows.is_some();
+        s.wireless_sources = rows.unwrap_or_default();
+        let bt = &s.wireless_sources[WIRELESS_SOURCE_BLUETOOTH as usize];
+        s.bluetooth_supported = bt.is_input();
+        s.bluetooth_enabled = bt.settings & WIRELESS_ENABLED != 0;
+    }
+
+    /// Store one wireless input's settings (`WIRELESS_*` bits; RADIO.WL_SOURCES,
+    /// USB only). The device applies them once written: the row reads `queued`
+    /// until then. VC_ERR_STATE to turn off the source that is the input.
+    pub fn set_wireless_source(&mut self, source: u8, settings: u8) -> Result<()> {
+        let status = self.dev()?.set(&vc::RADIO::WL_SOURCES, 0, &[source, settings], true);
+        self.fetch_wireless_sources();
+        let _ = self.fetch_input_sources();
+        if status == VcStatus::Ok { Ok(()) } else { Err(status.into()) }
+    }
+
+    /// Which sources this board can offer, and which it accepts now
+    /// (INPUT.SOURCES; also announced as NOTIFY 0x16).
+    pub fn fetch_input_sources(&mut self) -> Result<()> {
+        let r = self.dev().and_then(|d| match d.implements(&vc::INPUT::SOURCES) {
+            Some(false) => Err(VcStatus::VcUnknown.into()),
+            _ => d.get_min(&vc::INPUT::SOURCES, 0, 4),
+        });
+        self.state.input_sources_supported = r.is_ok();
+        self.apply_input_sources(&r?);
+        Ok(())
+    }
+
+    /// Two u16s, valid then selectable. A source that cannot exist is never
+    /// offered.
+    pub(crate) fn apply_input_sources(&mut self, d: &[u8]) {
+        let valid = read_u16_le(d, 0);
+        self.state.input_sources_supported = true;
+        self.state.input_sources_valid = valid;
+        self.state.input_sources_selectable = read_u16_le(d, 2) & valid;
+    }
+
+    /// After an input block changed; a board without the masks is not asked.
+    fn refresh_input_sources(&mut self) {
+        if self.state.input_sources_supported {
+            let _ = self.fetch_input_sources();
+        }
     }
 
     pub fn set_psybass_enabled(&mut self, enabled: bool) -> Result<()> {
@@ -906,7 +1022,12 @@ impl DspiCore {
         d[2] = pin;
         d[4..6].copy_from_slice(&hold_ms.to_le_bytes());
         d[6..8].copy_from_slice(&release_ms.to_le_bytes());
-        self.send(&vc::OUTPUT::DAC_MUTE_CONFIG, 0, &d)
+        self.send(&vc::OUTPUT::DAC_MUTE_CONFIG, 0, &d)?;
+        // Shown at once; the caller reads back what the device kept
+        let s = &mut self.state;
+        (s.dac_mute_enabled, s.dac_mute_active_low, s.dac_mute_pin) = (enabled, active_low, pin);
+        (s.dac_mute_hold_ms, s.dac_mute_release_ms) = (hold_ms, release_ms);
+        Ok(())
     }
 
     /// Read the DAC mute config the device is using (also the support probe).
@@ -971,10 +1092,76 @@ impl DspiCore {
         Ok(())
     }
 
-    /// Any output slot is PWM (macOS `anySlotIsPWM`).
+    /// Any output slot in use is PWM (macOS `anySlotIsPWM`): one that does
+    /// not run limits nothing.
     pub fn any_slot_pwm(&self) -> bool {
         let n = (self.state.num_pin_outputs as usize).min(MAX_PHYSICAL_OUTPUTS);
-        self.state.output_types[..n].contains(&OUTPUT_TYPE_PWM)
+        (0..n).any(|k| self.state.output_types[k] == OUTPUT_TYPE_PWM && self.state.output_slot_in_use(k))
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Main output count and switch (OUTPUT.SLOT_COUNT, OUTPUT.ENABLE)
+    // ═══════════════════════════════════════════════════════════════
+
+    /// OUTPUT.ENABLE exists in RP2350 builds only.
+    pub fn has_output_switch(&self) -> bool {
+        self.dev().ok().and_then(|d| d.implements_set(&vc::OUTPUT::ENABLE)).unwrap_or(self.state.platform_id == 1)
+    }
+
+    /// How many output slots run, 1..slots. A PIN_CONFIG_* status; an accepted
+    /// change is live only after `await_output_block`.
+    pub fn set_output_slot_count(&mut self, count: u8) -> Result<u8> {
+        if count == 0 || count > self.state.num_pin_outputs {
+            return Ok(PIN_CONFIG_INVALID_PARAM);
+        }
+        let st = self.pin_action(&vc::OUTPUT::SLOT_COUNT, 0, &[count], &[])?;
+        if st == PIN_CONFIG_SUCCESS {
+            self.state.output_slot_count = count;
+        }
+        Ok(st)
+    }
+
+    /// The main outputs' switch. As `set_output_slot_count`.
+    pub fn set_outputs_enabled(&mut self, on: bool) -> Result<u8> {
+        if !self.has_output_switch() {
+            return Ok(PIN_CONFIG_INVALID_OUTPUT);
+        }
+        let st = self.pin_action(&vc::OUTPUT::ENABLE, 0, &[on as u8], &[])?;
+        if st == PIN_CONFIG_SUCCESS {
+            self.state.outputs_on = on;
+        }
+        Ok(st)
+    }
+
+    /// Read what runs now. True once it is what was last accepted.
+    pub fn fetch_output_block(&mut self) -> Result<bool> {
+        let count = self.get_u8(&vc::OUTPUT::SLOT_COUNT, 0)?;
+        let on = if self.has_output_switch() { self.get_u8(&vc::OUTPUT::ENABLE, 0)? != 0 } else { true };
+        (self.state.output_slot_count_live, self.state.outputs_on_live) = (count, on);
+        Ok(!self.state.output_block_pending())
+    }
+
+    /// Wait until the device has made an accepted change (3 s at most): only
+    /// then are the pins of a stopped slot free. False when it never did; the
+    /// state then shows what runs.
+    pub fn await_output_block(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(true) = self.fetch_output_block() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                self.give_up_output_block();
+                return false;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// The accepted change never came: show what runs.
+    pub fn give_up_output_block(&mut self) {
+        let s = &mut self.state;
+        (s.output_slot_count, s.outputs_on) = (s.output_slot_count_live, s.outputs_on_live);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1022,7 +1209,7 @@ impl DspiCore {
     fn named_sources(&self) -> Result<Vec<u8>> {
         // Bluetooth's slot exists only on radio builds; a build without it
         // skips the read (macOS fetchInputSourceNames)
-        let bluetooth = self.dev()?.implements(&vc::RADIO::BT_CONFIG) != Some(false);
+        let bluetooth = self.dev()?.implements(&vc::RADIO::BT_AUDIO_STATUS) != Some(false);
         let mut v: Vec<u8> = (0..INPUT_SOURCE_BLUETOOTH).collect();
         if bluetooth {
             v.push(INPUT_SOURCE_BLUETOOTH);
@@ -1122,20 +1309,13 @@ impl DspiCore {
     /// baud or pin at once: that refusal comes back as a PIN_CONFIG_* code
     /// (0xFF for no verdict); PIN_CONFIG_SUCCESS means it was accepted.
     pub fn set_uart(&mut self, c: UartConfig) -> Result<u8> {
-        let mut d = [0u8; 8];
-        d[0] = c.enabled as u8;
-        d[1] = c.tx_pin;
-        d[2] = c.rx_pin;
-        d[3] = c.notify as u8;
-        d[4..8].copy_from_slice(&c.baud.to_le_bytes());
-        let status = self.dev()?.set(&vc::XPORT::UART_CONFIG, 0, &d, true);
+        let status = self.dev()?.set(&vc::XPORT::UART_CONFIG, 0, &c.encode(), true);
         Ok(ctrl_iface_refusal(status).unwrap_or(PIN_CONFIG_SUCCESS))
     }
 
     /// `set_uart` for the I2C target interface.
     pub fn set_i2c(&mut self, c: I2cConfig) -> Result<u8> {
-        let d = [c.enabled as u8, c.sda_pin, c.scl_pin, c.address, 0, 0, 0, 0];
-        let status = self.dev()?.set(&vc::XPORT::I2C_CONFIG, 0, &d, true);
+        let status = self.dev()?.set(&vc::XPORT::I2C_CONFIG, 0, &c.encode(), true);
         Ok(ctrl_iface_refusal(status).unwrap_or(PIN_CONFIG_SUCCESS))
     }
 
@@ -1154,7 +1334,7 @@ impl DspiCore {
         if i >= MAX_INPUTS || o >= MAX_OUTPUTS {
             return Err(DeviceError::InvalidArgument);
         }
-        let gain = quantize_gain(gain);
+        let gain = quantize_route_gain(gain);
         self.state.matrix_routing[i][o] = enabled;
         self.state.matrix_gain[i][o] = gain;
         self.state.matrix_invert[i][o] = invert;
@@ -1191,7 +1371,7 @@ impl DspiCore {
             return Err(DeviceError::InvalidArgument);
         }
         let val = quantize_gain(db);
-        self.state.output_gain_db[output as usize] = val;
+        self.store_output_gain(output, val);
         self.send(&vc::ROUTE::OUTPUT_GAIN, output as u16, &val.to_le_bytes())
     }
 
@@ -1199,7 +1379,7 @@ impl DspiCore {
         if output as usize >= MAX_OUTPUTS {
             return Err(DeviceError::InvalidArgument);
         }
-        self.state.output_muted[output as usize] = muted;
+        self.store_mute(output, muted);
         self.send(&vc::ROUTE::OUTPUT_MUTE, output as u16, &[muted as u8])
     }
 
@@ -1208,11 +1388,7 @@ impl DspiCore {
             return Err(DeviceError::InvalidArgument);
         }
         let val = quantize_delay(ms).clamp(0.0, self.max_delay_ms());
-        self.state.output_delay_ms[output as usize] = val;
-        let ch = self.state.output_channel(output) as usize;
-        if ch < MAX_CHANNELS {
-            self.state.channel_delays[ch] = val;
-        }
+        self.store_output_delay(output, val);
         self.send(&vc::ROUTE::OUTPUT_DELAY, output as u16, &val.to_le_bytes())
     }
 
@@ -1440,19 +1616,10 @@ impl DspiCore {
     }
 
     pub fn fetch_adat_out_status(&self) -> Result<AdatOutStatus> {
-        let d = self.get_min(&vc::OUTPUT::ADAT_TX_STATUS, 0, 8)?;
-        Ok(AdatOutStatus {
-            enabled: d[0] != 0,
-            active: d[1] != 0,
-            pin: d[2],
-            rate_ok: d[3] != 0,
-            resync_count: read_u16_le(&d, 4),
-            slip_count: read_u16_le(&d, 6),
-        })
+        read_adat_out_status(&self.dev()?)
     }
 
-    // ── Inputs (saved with the preset, or with the output config in
-    //    independent mode) ──
+    // ── Inputs (the device's wiring, or the preset's own) ──
 
     /// S/PDIF input `index` (0-3) RX pin. PIN_RESET_TO_DEFAULT resets it.
     pub fn set_spdif_rx_pin(&mut self, index: u8, pin: u8) -> Result<u8> {
@@ -1488,6 +1655,7 @@ impl DspiCore {
                 }
             }
             self.state.derive_input_flags();
+            self.refresh_input_sources();
         }
         Ok(st)
     }
@@ -1501,6 +1669,7 @@ impl DspiCore {
             self.state.input_enable_mask &= !bit;
         }
         self.state.derive_input_flags();
+        self.refresh_input_sources();
     }
 
     /// The S/PDIF input block switch (INPUT.SPDIF_RX_ENABLE). On, inputs
@@ -1522,6 +1691,7 @@ impl DspiCore {
         if st == PIN_CONFIG_SUCCESS {
             self.state.spdif_rx_count = count.clamp(1, 4);
             self.state.derive_input_flags();
+            self.refresh_input_sources();
         }
         Ok(st)
     }
@@ -1545,9 +1715,13 @@ impl DspiCore {
 
     /// Whether the device would accept `source` now (firmware
     /// `input_source_selectable`, macOS `inputSourceSelectable`): its block is
-    /// on and, for S/PDIF, within the count; ADAT also needs a pin.
+    /// on and, for S/PDIF, within the count; ADAT also needs a pin. The device
+    /// says so itself in INPUT.SOURCES.
     pub fn input_source_selectable(&self, source: u8) -> bool {
         let s = &self.state;
+        if s.input_sources_supported {
+            return source < 16 && s.input_sources_selectable & (1 << source) != 0;
+        }
         match source {
             INPUT_SOURCE_USB => true,
             INPUT_SOURCE_I2S => s.input_enable_mask & INPUT_ENABLE_I2S != 0,
@@ -1557,6 +1731,10 @@ impl DspiCore {
             // A radio build with the Bluetooth sink switched on (macOS
             // inputSourceSelectable).
             INPUT_SOURCE_BLUETOOTH => s.bluetooth_supported && s.bluetooth_enabled,
+            INPUT_SOURCE_AIRPLAY | INPUT_SOURCE_VBAN => {
+                let w = &s.wireless_sources[(source - INPUT_SOURCE_BLUETOOTH) as usize];
+                w.is_input() && w.settings & WIRELESS_ENABLED != 0
+            }
             _ => match spdif_index(source) {
                 Some(i) => s.input_enable_mask & INPUT_ENABLE_SPDIF != 0 && i < s.spdif_rx_count.clamp(1, 4),
                 None => false,
@@ -1579,7 +1757,7 @@ impl DspiCore {
     /// clamped, as the firmware refuses them.
     pub fn set_decode_config(&mut self, enabled: bool, drc: u8, dialnorm: u8) -> Result<()> {
         let (drc, dialnorm) = (drc.min(2), dialnorm.min(1));
-        self.state.decode_config_p1 = [enabled as u8 + 1, drc + 1, dialnorm + 1];
+        self.state.decode_config = [enabled as u8, drc, dialnorm];
         self.send(&vc::INPUT::DECODE_CONFIG, 0, &[enabled as u8, drc, dialnorm, 0])
     }
 
@@ -1588,38 +1766,29 @@ impl DspiCore {
     /// has no decoding section (macOS `fetchDecodeConfig`).
     pub fn fetch_decode_config(&mut self) -> Result<()> {
         let r = self.get_min(&vc::INPUT::DECODE_CONFIG, 0, 4);
-        // On V37+ the bulk image already proved the feature: a failed read
-        // is transient there (macOS `fetchDecodeConfig`)
-        self.state.decode_supported = r.is_ok() || self.state.format_version >= 37;
+        // The bulk image already proved the feature: a failed read is
+        // transient (macOS `fetchDecodeConfig`)
+        self.state.decode_supported = r.is_ok() || self.state.format_version == WIRE_FORMAT_VERSION;
         let d = r?;
         // Out-of-range fields read as the defaults (macOS `DecodeConfig.fromData`)
         let drc = if d[1] <= DECODE_DRC_HALF { d[1] } else { DECODE_DRC_FULL };
         let dn = if d[2] <= DECODE_DIALNORM_APPLY { d[2] } else { DECODE_DIALNORM_APPLY };
-        self.state.decode_config_p1 = [(d[0] != 0) as u8 + 1, drc + 1, dn + 1];
+        self.state.decode_config = [(d[0] != 0) as u8, drc, dn];
         Ok(())
     }
 
     /// Read the S/PDIF receiver's bitstream view
     /// (INPUT.SPDIF_RX_BITSTREAM_STATUS); a build without it is not asked.
     pub fn fetch_bitstream_status(&mut self) -> Result<SpdifBitstreamStatus> {
-        let dev = self.dev()?;
-        if dev.implements(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS) == Some(false) {
-            self.state.bitstream_supported = false;
-            return Err(DeviceError::Status(VcStatus::VcUnknown));
-        }
-        let r = dev.poll(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS, 0, SPDIF_BITSTREAM_STATUS_SIZE as u16);
-        match r.as_deref().ok().and_then(SpdifBitstreamStatus::parse) {
-            Some(st) => {
-                self.state.bitstream_supported = true;
-                self.state.bitstream = st;
-                Ok(st)
-            }
-            None => {
-                self.state.bitstream_supported = false;
-                self.state.bitstream = SpdifBitstreamStatus::default();
-                Err(r.err().unwrap_or(DeviceError::ShortRead { expected: SPDIF_BITSTREAM_STATUS_SIZE, actual: 0 }))
-            }
-        }
+        let r = read_bitstream_status(&self.dev()?);
+        self.adopt_bitstream_status(r.as_ref().ok());
+        r
+    }
+
+    /// What a read of it answered; None when the device has no such view.
+    pub fn adopt_bitstream_status(&mut self, st: Option<&SpdifBitstreamStatus>) {
+        self.state.bitstream_supported = st.is_some();
+        self.state.bitstream = st.copied().unwrap_or_default();
     }
 
     /// Master-mode rate for I2S and ADAT: 0 = 44.1k, 1 = 48k, 2 = 96k.
@@ -1663,16 +1832,7 @@ impl DspiCore {
     }
 
     pub fn fetch_i2s_slave_status(&self) -> Result<InputLockStatus> {
-        let d = self.get_min(&vc::CLOCK::I2S_SLAVE_STATUS, 0, 12)?;
-        Ok(InputLockStatus {
-            state: d[0],
-            clock_mode: d[1],
-            detected_rate: read_u32_le(&d, 4),
-            measured_hz: read_u32_le(&d, 8),
-            rate_ok: true,
-            lock_count: d[2],
-            loss_count: d[3],
-        })
+        read_i2s_slave_status(&self.dev()?)
     }
 
     /// ADAT input (RP2350): needs a data pin before it can be enabled.
@@ -1703,35 +1863,7 @@ impl DspiCore {
     }
 
     pub fn fetch_adat_input_status(&self) -> Result<InputLockStatus> {
-        let d = self.get_min(&vc::INPUT::ADAT_RX_STATUS, 0, 20)?;
-        Ok(InputLockStatus {
-            state: d[0],
-            clock_mode: d[1],
-            detected_rate: read_u32_le(&d, 12),
-            measured_hz: read_u32_le(&d, 16),
-            rate_ok: d[4] != 0,
-            lock_count: d[5],
-            loss_count: d[6],
-        })
-    }
-
-    /// 0 = output config stored independently, 1 = saved with presets.
-    pub fn set_output_config_mode(&mut self, mode: u8) -> Result<()> {
-        self.state.output_config_mode = mode;
-        self.send(&vc::STORE::OUTPUT_CONFIG_MODE, 0, &[mode])
-    }
-
-    /// Persist the live output config (independent mode). PRESET_* status.
-    /// Under the device lock: `PRESET_STATUS_LOCKED`, nothing sent, when
-    /// another session holds it.
-    pub fn save_output_config(&mut self) -> Result<u8> {
-        self.with_device_lock("Saving output configuration", Duration::from_secs(5), |c| c.save_output_config_unlocked())
-            .unwrap_or(Ok(PRESET_STATUS_LOCKED))
-    }
-
-    /// The save itself, for a flow that already holds the device lock.
-    pub(crate) fn save_output_config_unlocked(&mut self) -> Result<u8> {
-        self.legacy(&vc::STORE::OUTPUT_CONFIG_SAVE, 0, &[], LegacyStatusFamily::Preset, &[])
+        read_adat_input_status(&self.dev()?)
     }
 
     /// Runs `body` holding the device lock (spec 7.7; macOS
@@ -1777,10 +1909,14 @@ impl DspiCore {
     /// "Save params": save the live state to the active preset slot (the
     /// retired SAVE_PARAMS, as STORE.PRESET_ACTIVE + STORE.PRESET_SAVE).
     /// Returns a FLASH_* code.
-    /// Under the device lock, refused as FLASH_ERR_WRITE (macOS).
+    /// Under the device lock, refused as FLASH_ERR_WRITE (macOS). An unnamed
+    /// slot gets a name ("Preset N").
     pub fn save_params(&mut self) -> Result<u8> {
         self.with_device_lock("Saving to flash", Duration::from_secs(5), |c| {
             let slot = c.get_preset_active()?;
+            if (slot as usize) < MAX_PRESETS && c.state.preset_names[slot as usize][0] == 0 {
+                c.set_preset_name(slot, &format!("Preset {}", slot + 1))?;
+            }
             Ok(match c.save_preset_unlocked(slot)? {
                 PRESET_OK => FLASH_OK,
                 _ => FLASH_ERR_WRITE,
@@ -1798,17 +1934,6 @@ impl DspiCore {
             PRESET_ERR_CRC => FLASH_ERR_CRC,
             _ => FLASH_ERR_WRITE,
         })
-    }
-
-    /// Factory reset (deferred on the device), then re-read everything.
-    pub fn factory_reset(&mut self) -> Result<u8> {
-        self.flush_band_writes();
-        let status = self.legacy(&vc::STORE::FACTORY_RESET, 0, &[], LegacyStatusFamily::Flash, &[])?;
-        if status == FLASH_OK {
-            thread::sleep(Duration::from_millis(250));
-            self.fetch_all()?;
-        }
-        Ok(status)
     }
 
     /// Restart the device into its USB bootloader (for firmware updates):
@@ -1921,6 +2046,27 @@ enum FetchError {
 mod tests {
     use super::*;
 
+    /// Band gains keep 0.001 dB (macOS), whatever the type; an imported
+    /// -3.24 used to become -3.2.
+    #[test]
+    fn band_gains_keep_their_decimals() {
+        let mut c = DspiCore::new();
+        for t in [FILTER_PEAKING, FILTER_LOWSHELF, FILTER_LINKWITZ_TRANSFORM] {
+            let _ = c.set_filter(0, 0, FilterParams { filter_type: t, freq: 100.0, q: 1.0, gain: -3.2436, qp: 0.7, bypass: false });
+            assert!((c.state.filters[0][0].gain - -3.244).abs() < 1e-5, "type {t}: {}", c.state.filters[0][0].gain);
+        }
+    }
+
+    /// Bypass Master EQ covers inputs 1 and 2 only.
+    #[test]
+    fn master_bypass_flattens_the_first_input_pair() {
+        let mut c = DspiCore::new();
+        assert!((0..MAX_CHANNELS as u8).all(|ch| !c.channel_eq_bypassed(ch)));
+        c.state.bypass = true;
+        let flat: Vec<u8> = (0..MAX_CHANNELS as u8).filter(|&ch| c.channel_eq_bypassed(ch)).collect();
+        assert_eq!(flat, [0, 1]);
+    }
+
     // Not connected: the state still changes, the send fails.
     #[test]
     fn tube_type_and_character_follow_the_firmware_rules() {
@@ -1956,8 +2102,62 @@ mod tests {
         (c, t)
     }
 
+    /// A board on another bulk format (beta 3 spoke V38, 5920 bytes; a later
+    /// one may be shorter than ours) is told apart by the version byte, whatever
+    /// its length, and nothing is asked of it after that.
+    #[test]
+    fn another_format_is_a_version_verdict_whatever_its_length() {
+        for (version, len, verdict) in [
+            (38u8, 5920usize, COMPAT_FIRMWARE_TOO_OLD),
+            (38, 2048, COMPAT_FIRMWARE_TOO_OLD),
+            (WIRE_FORMAT_VERSION + 1, 6000, COMPAT_FIRMWARE_TOO_NEW),
+            (WIRE_FORMAT_VERSION + 1, 100, COMPAT_FIRMWARE_TOO_NEW),
+            (WIRE_FORMAT_VERSION, 100, COMPAT_FIRMWARE_TOO_OLD),
+        ] {
+            let t = crate::transport::mock::MockTransport::new(|r| {
+                assert_eq!(r.id(), vc::SYS::PLATFORM.id, "asked of a board that only takes the update");
+                Ok(vec![1, 1, 0x17, 9, 3, 0, 0, 0][..(r.w_length as usize).min(8)].to_vec())
+            });
+            let mut image = vec![0u8; len];
+            image[0] = version;
+            *t.bulk.lock().unwrap() = image;
+            let mut c = DspiCore::new();
+            c.device_manager.attach_for_test(t.clone());
+            c.fetch_all().unwrap();
+            assert_eq!(c.state.compat, verdict, "V{version}, {len} bytes");
+            if version != WIRE_FORMAT_VERSION {
+                assert_eq!(c.state.format_version, version);
+            }
+        }
+    }
+
     /// A board without a radio is asked RADIO.PRESENCE and nothing else on
-    /// the RADIO page; with one, BT_CONFIG decides the Bluetooth input.
+    /// the RADIO page; with one, the Bluetooth row of WL_SOURCES decides
+    /// whether it is an input, unless the device lists its sources itself.
+    /// Firmware with a Bluetooth input but without RADIO.WL_SOURCES asks for
+    /// an update on the Inputs page (macOS `BluetoothInputSection.isSupported`).
+    #[test]
+    fn a_bluetooth_input_from_before_its_settings_asks_for_an_update() {
+        for (fitted, bt_status, want) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let (mut c, t) = mock_core(move |_| Ok(vec![if fitted { 0 } else { 1 }, 1, 0, 0, 0, 0, 0, 0]));
+            let bit = |ids: &[u16]| {
+                let mut b = vec![0u8; 64];
+                ids.iter().for_each(|id| b[(id & 0xFF) as usize / 8] |= 1 << (id % 8));
+                b
+            };
+            let mut ids = vec![vc::RADIO::PRESENCE.id];
+            if bt_status {
+                ids.push(vc::RADIO::BT_AUDIO_STATUS.id);
+            }
+            let mut set = crate::transport::CommandSet::default();
+            set.record(vc::RADIO::PRESENCE.page(), &bit(&ids));
+            *t.commands.lock().unwrap() = Some(set);
+            c.fetch_wireless_sources();
+            assert_eq!(c.state.bluetooth_needs_update, want);
+            assert!(!c.state.bluetooth_supported);
+        }
+    }
+
     #[test]
     fn bluetooth_follows_the_radio() {
         use crate::transport::Dir;
@@ -1969,16 +2169,19 @@ mod tests {
                 if r.id() == vc::RADIO::PRESENCE.id {
                     return Ok(vec![if fitted { 0 } else { 1 }, 1, 0, 0, 0, 0, 0, 0]);
                 }
-                if r.id() == vc::RADIO::BT_CONFIG.id {
-                    return Ok(vec![bt, 0, bt, 0]);
+                if r.id() == vc::RADIO::WL_SOURCES.id {
+                    let mut d = vec![3, 4, 0, 0];
+                    d.extend([bt, bt, WIRELESS_CAP_BUILT | WIRELESS_CAP_INPUT, 0]);
+                    d.extend([0; 8]);
+                    return Ok(d);
                 }
                 Ok(vec![0; r.w_length as usize])
             });
-            c.fetch_bluetooth_config();
+            c.fetch_wireless_sources();
             let radio: Vec<u16> = t.requests().iter().map(|r| r.id()).filter(|id| id >> 8 == vc::RADIO::PRESENCE.id >> 8).collect();
             assert_eq!(c.state.radio_present, fitted);
             if fitted {
-                assert_eq!(radio, vec![vc::RADIO::PRESENCE.id, vc::RADIO::BT_CONFIG.id]);
+                assert_eq!(radio, vec![vc::RADIO::PRESENCE.id, vc::RADIO::WL_SOURCES.id]);
                 assert!(c.state.bluetooth_supported);
                 assert_eq!(c.state.bluetooth_enabled, bt & 1 != 0);
                 assert_eq!(c.input_source_selectable(INPUT_SOURCE_BLUETOOTH), bt & 1 != 0);
@@ -2030,7 +2233,7 @@ mod tests {
     fn upmix_profile_params_routes_and_whole_profiles() {
         use crate::transport::Dir;
         let (mut c, t) = mock_core(|_| Ok(vec![]));
-        decode_bulk(&crate::protocol::tests::v38_image(), &mut c.state).unwrap();
+        decode_bulk(&crate::protocol::tests::v42_image(), &mut c.state).unwrap();
         c.state.num_output_channels = 8;
         // Profile 1's source, counts and back offset: rounded, clamped, addressed by profile
         c.set_upmix_profile_param(1, UPMIX_PARAM_SOURCE_A, 4.4).unwrap();
@@ -2211,11 +2414,11 @@ mod tests {
     #[test]
     fn decode_config_refused_means_unsupported() {
         let (mut c, _t) = mock_core(|_| Err(VcStatus::VcUnknown));
-        c.state.format_version = 36;
+        c.state.format_version = 0;
         assert!(c.fetch_decode_config().is_err());
         assert!(!c.state.decode_supported);
-        // V37+: the bulk image proved it, a failed read changes nothing
-        c.state.format_version = 38;
+        // The bulk image proved it: a failed read changes nothing
+        c.state.format_version = WIRE_FORMAT_VERSION;
         assert!(c.fetch_decode_config().is_err());
         assert!(c.state.decode_supported);
         assert!(c.fetch_bitstream_status().is_err());
@@ -2282,6 +2485,56 @@ pub fn read_limiter_meter(dev: &Device, outputs: usize) -> Result<[f32; MAX_OUTP
 pub(crate) fn read_upmix_status(dev: &Device) -> Result<UpmixStatus> {
     let d = dev.poll(&vc::FX::UPMIX_STATUS, 0, 32)?;
     parse_upmix_status(&d)
+}
+
+/// The S/PDIF bitstream view.
+pub(crate) fn read_bitstream_status(dev: &Device) -> Result<SpdifBitstreamStatus> {
+    if dev.implements(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS) == Some(false) {
+        return Err(DeviceError::Status(VcStatus::VcUnknown));
+    }
+    let d = dev.poll(&vc::INPUT::SPDIF_RX_BITSTREAM_STATUS, 0, SPDIF_BITSTREAM_STATUS_SIZE as u16)?;
+    SpdifBitstreamStatus::parse(&d).ok_or(DeviceError::ShortRead { expected: SPDIF_BITSTREAM_STATUS_SIZE, actual: d.len() })
+}
+
+/// The lock of the I2S input while it follows an external clock.
+pub(crate) fn read_i2s_slave_status(dev: &Device) -> Result<InputLockStatus> {
+    let d = dev.get_min(&vc::CLOCK::I2S_SLAVE_STATUS, 0, 12)?;
+    Ok(InputLockStatus {
+        state: d[0],
+        clock_mode: d[1],
+        detected_rate: read_u32_le(&d, 4),
+        measured_hz: read_u32_le(&d, 8),
+        rate_ok: true,
+        lock_count: d[2],
+        loss_count: d[3],
+    })
+}
+
+/// The ADAT input's lock.
+pub(crate) fn read_adat_input_status(dev: &Device) -> Result<InputLockStatus> {
+    let d = dev.get_min(&vc::INPUT::ADAT_RX_STATUS, 0, 20)?;
+    Ok(InputLockStatus {
+        state: d[0],
+        clock_mode: d[1],
+        detected_rate: read_u32_le(&d, 12),
+        measured_hz: read_u32_le(&d, 16),
+        rate_ok: d[4] != 0,
+        lock_count: d[5],
+        loss_count: d[6],
+    })
+}
+
+/// The ADAT output's state.
+pub(crate) fn read_adat_out_status(dev: &Device) -> Result<AdatOutStatus> {
+    let d = dev.get_min(&vc::OUTPUT::ADAT_TX_STATUS, 0, 8)?;
+    Ok(AdatOutStatus {
+        enabled: d[0] != 0,
+        active: d[1] != 0,
+        pin: d[2],
+        rate_ok: d[3] != 0,
+        resync_count: read_u16_le(&d, 4),
+        slip_count: read_u16_le(&d, 6),
+    })
 }
 
 /// The subharmonic synth's headroom in dB.

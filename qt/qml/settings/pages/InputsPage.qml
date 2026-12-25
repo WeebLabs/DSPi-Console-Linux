@@ -4,9 +4,10 @@ import "../"
 import "../../components"
 
 // Input hardware: S/PDIF receivers, the I2S input and the ADAT input.
-// Changes apply at once; in independent mode Save keeps them on the board.
+// Changes apply at once; the board stores them by itself.
 SettingsPage {
     id: page
+    wiring: true
     title: "Inputs"
     subtitle: "Receivers, pins and clocking for the digital inputs. Select which one plays in the sidebar's Source menu."
 
@@ -21,8 +22,9 @@ SettingsPage {
     // Stereo pairs the board can take (multichannel I2S is RP2350 only)
     readonly property int i2sMaxPairs: rp2350 ? 4 : 1
     readonly property bool anyI2sOutput: {
-        var t = hw.outputTypes || []
-        for (var i = 0; i < t.length; i++) if (t[i] === 1) return true
+        // Only the slots in use
+        var t = hw.outputTypes || [], used = hw.outputsInUse || []
+        for (var i = 0; i < t.length; i++) if (t[i] === 1 && used[i]) return true
         return false
     }
 
@@ -41,8 +43,8 @@ SettingsPage {
         triggeredOnStart: true
         running: page.visible && bridge.connected && (page.watchI2s || page.watchAdat)
         onTriggered: {
-            if (page.watchI2s) page.i2sLock = bridge.fetchInputLock(0)
-            if (page.watchAdat) page.adatLock = bridge.fetchInputLock(1)
+            if (page.watchI2s) bridge.fetchInputLock(0, function (st) { page.i2sLock = st })
+            if (page.watchAdat) bridge.fetchInputLock(1, function (st) { page.adatLock = st })
         }
     }
     function lockText(st, adat) {
@@ -57,7 +59,8 @@ SettingsPage {
                                            : (st.state === 2 ? MacColors.orange : hunting ? MacColors.yellow : MacColors.gray))
                        : locked ? "#32d74b" : hunting ? "#ff9f0a" : Qt.rgba(1, 1, 1, 0.35)
     }
-    function lockDetail(st) {
+    function lockDetail(st, adat) {
+        if (adat && hw.adatInClockMode !== 1 && st.state !== 3) return "Waiting for a valid ADAT signal on the data pin."
         if (st.state === 3 && st.detectedRate > 0) return "Locked to the external clock at " + (st.detectedRate / 1000).toFixed(1) + " kHz."
         if (st.measuredHz > 0) return "Waiting for the external clock (measured " + (st.measuredHz / 1000).toFixed(1) + " kHz)."
         return "Waiting for the external clock."
@@ -211,7 +214,7 @@ SettingsPage {
         property var lockState: ({})
         property bool adat: false
         title: "Lock Status"
-        detail: page.lockDetail(lockState)
+        detail: page.lockDetail(lockState, adat)
         Row {
             spacing: 6
             Rectangle {
@@ -266,15 +269,14 @@ SettingsPage {
         }
         SettingsSwitchRow {
             title: "LG Sound Sync"
-            detail: "Decode an LG TV's TOSLINK volume and mute and apply them as the user volume, so the TV remote controls the volume. Saved with the active preset."
+            detail: "Decode an LG TV's TOSLINK volume and mute and apply them as the user volume, so the TV remote controls the volume. Stored on the board."
             checked: page.hw.lgEnabled === true
             onToggled: bridge.setLgSoundSync(checked)
         }
     }
 
     // ── AC-3 / DTS decoding (macOS bitstreamDecodeSection) ──
-    // The settings follow output_config_mode like the output limiter; RP2040
-    // only detects and mutes, so it shows the stream alone
+    // RP2040 only detects and mutes, so it shows the stream alone
     readonly property var dec: bridge.decode
     onVisibleChanged: if (visible && dec.supported) bridge.refreshBitstreamStatus()
     SettingsSection {
@@ -434,7 +436,7 @@ SettingsPage {
         visible: page.rp2350
         title: "ADAT Input"
         enabled: bridge.connected
-        footnote: "Wire an optical receiver's data output to the pin above (an ADA8200 or similar sends 8 channels). Save a preset to keep this wiring."
+        footnote: "Wire an optical receiver's data output to the pin above (an ADA8200 or similar sends 8 channels)."
 
         SettingsSwitchRow {
             title: "Enable ADAT Input"
@@ -487,12 +489,20 @@ SettingsPage {
         }
     }
 
-    // ── Bluetooth input (a board with a radio; macOS after ADAT) ──
+    // ── Bluetooth input (a board with a radio; macOS after ADAT). Firmware
+    //    without its settings gets a note to update instead. ──
     Loader {
         width: parent ? parent.width : 400
-        active: bridge.bluetoothSupported && !bridge.isRemote
+        active: bridge.bluetoothSupported || bridge.bluetoothNeedsUpdate
         visible: active
-        sourceComponent: BluetoothInputSection { ctx: page.ctx }
+        sourceComponent: BluetoothInputSection {}
+    }
+    // ── AirPlay and VBAN, on firmware that has them ──
+    Loader {
+        width: parent ? parent.width : 400
+        active: bridge.bluetoothSupported && !!wifi.inputs.wifi && wifi.inputs.wifi.shown === true
+        visible: active
+        sourceComponent: WiFiInputsSection {}
     }
 
     // ── Source names (macOS "Source Names", last on the page) ──
@@ -509,11 +519,9 @@ SettingsPage {
                 detail: modelData.detail
                 icon: modelData.icon
                 NameField {
-                    readonly property int source: modelData.id
-                    name: page.ctx ? page.ctx.sourceNameText(source) : ""
-                    pending: page.ctx ? page.ctx.pendingSourceNames[source] !== undefined : false
+                    name: bridge.sourceNames[modelData.id] || ""
                     clearHelp: "Use the built-in name"
-                    onEdited: page.ctx.editSourceName(source, text)
+                    onCommitted: bridge.setSourceName(modelData.id, name)
                 }
             }
         }

@@ -10,8 +10,7 @@
 
 use crate::protocol::*;
 use crate::registry::vc;
-use crate::transport::{DeviceError, VcStatus, Result};
-use crate::DspiCore;
+use crate::transport::{Device, DeviceError, VcStatus, Result};
 
 pub const SIGGEN_VERSION: u8 = 1;
 pub const SIGGEN_TYPE_COUNT: usize = 15;
@@ -181,12 +180,14 @@ pub struct SiggenCaps {
     pub types: [SiggenTypeInfo; SIGGEN_TYPE_COUNT],
 }
 
-impl DspiCore {
+// Device reads and writes only: the app runs them on a worker without the
+// core's lock
+impl Device {
     /// Read the caps header and every type's descriptor. Ok with
     /// `supported` false when the firmware has no generator.
     pub fn fetch_siggen_caps(&self) -> Result<SiggenCaps> {
         let mut caps = SiggenCaps::default();
-        let dev = self.dev()?;
+        let dev = self;
         if dev.implements(&vc::MEAS::SIGGEN_CAPS) == Some(false) {
             return Ok(caps);
         }
@@ -221,7 +222,7 @@ impl DspiCore {
 
     /// Stage a config (a running generator restarts with it, fading).
     pub fn set_siggen_config(&self, cfg: &SiggenConfig) -> Result<()> {
-        self.send(&vc::MEAS::SIGGEN_CONFIG, 0, &cfg.encode())
+        self.send_ok(&vc::MEAS::SIGGEN_CONFIG, 0, &cfg.encode())
     }
 
     /// SIGGEN_CTL_*: STOP fades out, STOP_NOW cuts, START plays the staged
@@ -233,14 +234,14 @@ impl DspiCore {
             SIGGEN_CTL_STOP_NOW => vc::MEAS::SIGGEN_STOP_NOW,
             _ => return Err(DeviceError::InvalidArgument),
         };
-        match self.dev()?.set(&cmd, 0, &[], true) {
+        match self.set(&cmd, 0, &[], true) {
             VcStatus::Ok => Ok(()),
             s => Err(DeviceError::from(s)),
         }
     }
 
     pub fn fetch_siggen_status(&self) -> Result<SiggenStatus> {
-        let b = self.dev()?.poll(&vc::MEAS::SIGGEN_STATUS, 0, STATUS_SIZE as u16)?;
+        let b = self.poll(&vc::MEAS::SIGGEN_STATUS, 0, STATUS_SIZE as u16)?;
         SiggenStatus::parse(&b).ok_or(DeviceError::ShortRead { expected: STATUS_SIZE, actual: b.len() })
     }
 }

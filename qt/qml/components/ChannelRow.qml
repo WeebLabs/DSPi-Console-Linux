@@ -7,9 +7,9 @@ Rectangle {
     id: rowRoot
     height: 30
     radius: 6
-    color: isMacOS ? (isSelected || isLinkedHighlight ? MacColors.opacity(MacColors.label, 0.05) : "transparent") : isSelected ? Qt.rgba(1, 1, 1, 0.10)
+    color: isMacOS ? (isSelected ? MacColors.opacity(MacColors.label, 0.09) : isLinkedHighlight ? MacColors.opacity(MacColors.label, 0.045) : "transparent") : isSelected ? Qt.rgba(1, 1, 1, 0.10)
          : isLinkedHighlight ? Qt.rgba(1, 1, 1, 0.05)
-         : hover.containsMouse ? Qt.rgba(1, 1, 1, 0.04) : "transparent"
+         : hover.containsMouse || pillMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.04) : "transparent"
 
     property int channelIndex: 0
     property string channelName: ""
@@ -20,7 +20,7 @@ Rectangle {
     property bool isClipping: false
     property bool isMuted: false
     property bool isSelected: false
-    property bool isLinkedHighlight: false   // partner of the selected linked input
+    property bool isLinkedHighlight: false   // shares settings with the open channel
     property bool curveVisible: bridge.channelVisible(channelIndex)
     property bool renaming: false
 
@@ -33,16 +33,7 @@ Rectangle {
 
     function startRename() {
         renaming = true
-        nameEdit.text = channelName
-        nameEdit.forceActiveFocus()
-        nameEdit.selectAll()
-    }
-    function finishRename(commit) {
-        if (!renaming) return
-        renaming = false
-        var name = nameEdit.text.trim()
-        if (commit && name.length > 0 && name !== channelName)
-            bridge.setChannelName(channelIndex, name.substring(0, 31))
+        nameEdit.beginEdit()
     }
 
     MouseArea {
@@ -73,19 +64,24 @@ Rectangle {
         anchors.leftMargin: 14
         anchors.verticalCenter: parent.verticalCenter
     }
-    TextField {
+    TextEntry {
         id: nameEdit
         visible: renaming
-        width: 150
         height: 24
-        font.pixelSize: 14
-        maximumLength: 31
+        fontSize: 14
+        maxLength: 31
+        text: channelName
+        // The text stays where the name was
         anchors.left: parent.left
-        anchors.leftMargin: 10
+        anchors.leftMargin: 6
+        anchors.right: pill.left
+        anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
-        onAccepted: rowRoot.finishRename(true)
-        onActiveFocusChanged: if (!activeFocus) rowRoot.finishRename(true)
-        Keys.onEscapePressed: rowRoot.finishRename(false)
+        onCommitted: {
+            var name = text.trim()
+            if (name !== "" && name !== channelName) bridge.setChannelName(channelIndex, name)
+        }
+        onEditEnded: rowRoot.renaming = false
     }
 
     // Meter (faded while the output is muted)
@@ -122,7 +118,7 @@ Rectangle {
         height: 20
         radius: 10
         readonly property color tint: curveVisible ? parsedColor : Qt.rgba(0.6, 0.6, 0.6, 1)
-        color: isMacOS ? (curveVisible ? MacColors.opacity(parsedColor, 0.20) : MacColors.opacity(MacColors.gray, 0.12)) : Qt.rgba(tint.r, tint.g, tint.b, 0.15)
+        color: isMacOS ? (curveVisible ? MacColors.opacity(parsedColor, 0.20) : MacColors.opacity(MacColors.gray, 0.12)) : Qt.rgba(tint.r, tint.g, tint.b, pillMouse.containsMouse ? 0.28 : 0.15)
         border.color: isMacOS ? (curveVisible ? MacColors.opacity(parsedColor, 0.60) : MacColors.opacity(MacColors.gray, 0.35)) : Qt.rgba(tint.r, tint.g, tint.b, 0.55)
         border.width: 1
 
@@ -135,8 +131,13 @@ Rectangle {
             font.weight: Font.Bold
             color: isMacOS ? (curveVisible ? parsedColor : MacColors.secondaryLabel) : pill.tint
         }
+        ToolTip.visible: pillMouse.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: curveVisible ? "Hide this curve on the graph" : "Show this curve on the graph"
         MouseArea {
+            id: pillMouse
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: bridge.setChannelVisible(rowRoot.channelIndex, !rowRoot.curveVisible)
         }

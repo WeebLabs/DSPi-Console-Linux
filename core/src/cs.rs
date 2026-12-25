@@ -1,14 +1,14 @@
 //! Control Surfaces: GPIO buttons, switches, pots, encoders, LEDs, an IR
 //! remote receiver, an I2C display and auxiliary outputs, each bound to a
-//! device function (a "noun") through an action; plus channel groups and
-//! macros. The configuration lives on the device (not in presets): every
-//! SET applies live and marks it dirty, Save writes it to flash and Revert
-//! reloads the saved one.
+//! device function (a "noun") through an action; plus macros. Each record
+//! carries the channels it acts on as a mask in its noun's own space. The
+//! configuration lives on the device (not in presets), which stores every
+//! change by itself.
 //!
 //! SETs are applied in the device's main loop: the result is read from the
 //! status packet, whose `last_slot` names the record (slot n, IR 0x80|n,
-//! group 0x40|n, macro 0x60|n, display 0x50|n, save / revert 0xFF). The
-//! firmware ACKs every OUT transfer, so that poll is the only way to know.
+//! macro 0x60|n, automation 0x70|n, display 0x50|n). The firmware ACKs every
+//! OUT transfer, so that poll is the only way to know.
 //!
 //! The GUI talks to this module in JSON: `snapshot()` describes everything,
 //! `apply(op)` performs one operation and re-reads what it changed.
@@ -22,22 +22,49 @@ use crate::registry::{vc, VendorCommand};
 use crate::transport::{Device, VcStatus, Result};
 use crate::DspiCore;
 
+pub mod automation;
 pub mod catalog;
+pub mod config;
+
+/// Component types (firmware `CsType`).
+pub mod ty {
+    pub const POT: u8 = 3;
+    pub const LED_PWM: u8 = 6;
+    pub const IR: u8 = 7;
+    pub const DISPLAY: u8 = 8;
+    pub const AUX_OUT: u8 = 9;
+    pub const AUX_PWM: u8 = 10;
+}
+
+/// What a noun's targets number (firmware `CsTargetKind`).
+pub mod target {
+    pub const NONE: u8 = 0;
+    pub const INPUT_CH: u8 = 1;
+    pub const OUTPUT_CH: u8 = 2;
+    pub const DSP_CH: u8 = 3;
+    pub const DSP_BAND: u8 = 4;
+    pub const AUX: u8 = 5;
+}
 
 pub const CS_MAX_BINDINGS: usize = 16;
 pub const CS_MAX_IR: usize = 16;
-pub const CS_MAX_GROUPS: usize = 8;
 pub const CS_MAX_MACROS: usize = 8;
 pub const CS_MAX_STEPS: usize = 8;
 pub const CS_MAX_PAGES: usize = 16;
 const NAME_LEN: usize = 32;
+/// A display page's title, with its NUL.
+const PAGE_LABEL_LEN: usize = 19;
 
 const ST_PENDING: u8 = 0x16;
-const TAG_SAVE: u8 = 0xFF;
-
 const ST_BUSY: u8 = 0x1B;
 const ST_NO_IR: u8 = 0x1E;
 const ST_INVALID_MACRO: u8 = 0x20;
+/// A manual run its automation's conditions refused
+const ST_CONDITION_FALSE: u8 = 0x28;
+/// Not device codes: one of a record's actions is allowed over USB only, and
+/// a write that never got a device result
+const ST_USB_ONLY: u8 = 0xFE;
+const ST_NO_ANSWER: u8 = 0xFF;
 /// IR learn states (CS.IR_LEARN_STATUS byte 0): 1 listening
 pub(crate) const IR_LEARN_ARMED: u8 = 1;
 
@@ -54,12 +81,17 @@ fn name_from(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
-fn name_bytes(s: &str) -> [u8; NAME_LEN] {
-    let mut out = [0u8; NAME_LEN];
-    let mut n = s.len().min(NAME_LEN - 1);
+/// How many bytes of `s` fit in `max`, whole characters only.
+fn fit(s: &str, max: usize) -> usize {
+    let mut n = s.len().min(max);
     while !s.is_char_boundary(n) {
         n -= 1;
     }
+    n
+}
+fn name_bytes(s: &str) -> [u8; NAME_LEN] {
+    let mut out = [0u8; NAME_LEN];
+    let n = fit(s, NAME_LEN - 1);
     out[..n].copy_from_slice(&s.as_bytes()[..n]);
     out
 }
@@ -78,8 +110,9 @@ pub struct Binding {
     pub action: u8,
     pub flags: u8,
     pub gpio: [u8; 2],
+    /// Channels (or the aux slot), one bit each in the noun's own space.
+    pub targets: u16,
     pub event: u8,
-    pub target: u8,
     pub index: u8,
     pub base_bright: u8,
     pub value: i16,
@@ -94,28 +127,27 @@ pub struct Binding {
 impl Binding {
     pub fn parse(b: &[u8]) -> Option<Self> {
         (b.len() >= 24).then(|| Self {
-            kind: b[0], noun: b[1], action: b[2], flags: b[3], gpio: [b[4], b[5]], event: b[6],
-            target: b[7], index: b[8], base_bright: b[9], value: i16_at(b, 10), step: i16_at(b, 12),
-            range_min: i16_at(b, 14), range_max: i16_at(b, 16), on_delay: u16_at(b, 18),
-            off_delay: u16_at(b, 20), extras: b[22],
+            kind: b[0], noun: b[1], action: b[2], flags: b[3], gpio: [b[4], b[5]], targets: u16_at(b, 6),
+            event: b[8], index: b[9], base_bright: b[10], extras: b[11], value: i16_at(b, 12), step: i16_at(b, 14),
+            range_min: i16_at(b, 16), range_max: i16_at(b, 18), on_delay: u16_at(b, 20), off_delay: u16_at(b, 22),
         })
     }
     pub fn encode(&self) -> [u8; 24] {
         let mut b = [0u8; 24];
-        b[..10].copy_from_slice(&[self.kind, self.noun, self.action, self.flags, self.gpio[0], self.gpio[1],
-                                  self.event, self.target, self.index, self.base_bright]);
-        b[10..12].copy_from_slice(&self.value.to_le_bytes());
-        b[12..14].copy_from_slice(&self.step.to_le_bytes());
-        b[14..16].copy_from_slice(&self.range_min.to_le_bytes());
-        b[16..18].copy_from_slice(&self.range_max.to_le_bytes());
-        b[18..20].copy_from_slice(&self.on_delay.to_le_bytes());
-        b[20..22].copy_from_slice(&self.off_delay.to_le_bytes());
-        b[22] = self.extras;
+        b[..6].copy_from_slice(&[self.kind, self.noun, self.action, self.flags, self.gpio[0], self.gpio[1]]);
+        b[6..8].copy_from_slice(&self.targets.to_le_bytes());
+        b[8..12].copy_from_slice(&[self.event, self.index, self.base_bright, self.extras]);
+        b[12..14].copy_from_slice(&self.value.to_le_bytes());
+        b[14..16].copy_from_slice(&self.step.to_le_bytes());
+        b[16..18].copy_from_slice(&self.range_min.to_le_bytes());
+        b[18..20].copy_from_slice(&self.range_max.to_le_bytes());
+        b[20..22].copy_from_slice(&self.on_delay.to_le_bytes());
+        b[22..24].copy_from_slice(&self.off_delay.to_le_bytes());
         b
     }
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({ "type": self.kind, "noun": self.noun, "action": self.action, "flags": self.flags,
-                "gpio0": self.gpio[0], "gpio1": self.gpio[1], "event": self.event, "target": self.target,
+                "gpio0": self.gpio[0], "gpio1": self.gpio[1], "event": self.event, "targets": self.targets,
                 "index": self.index, "baseBright": self.base_bright, "value": self.value, "step": self.step,
                 "rangeMin": self.range_min, "rangeMax": self.range_max, "onDelay": self.on_delay,
                 "offDelay": self.off_delay, "extras": self.extras })
@@ -125,7 +157,7 @@ impl Binding {
             kind: jn(v, "type") as u8, noun: jn(v, "noun") as u8, action: jn(v, "action") as u8,
             flags: jn(v, "flags") as u8,
             gpio: [jn(v, "gpio0") as u8, v.get("gpio1").map(|_| jn(v, "gpio1") as u8).unwrap_or(0xFF)],
-            event: jn(v, "event") as u8, target: jn(v, "target") as u8, index: jn(v, "index") as u8,
+            event: jn(v, "event") as u8, targets: jn(v, "targets") as u16, index: jn(v, "index") as u8,
             base_bright: jn(v, "baseBright") as u8, value: jn(v, "value") as i16, step: jn(v, "step") as i16,
             range_min: jn(v, "rangeMin") as i16, range_max: jn(v, "rangeMax") as i16,
             on_delay: jn(v, "onDelay") as u16, off_delay: jn(v, "offDelay") as u16, extras: jn(v, "extras") as u8,
@@ -138,59 +170,41 @@ pub struct IrCommand {
     pub noun: u8,
     pub action: u8,
     pub flags: u8,
-    pub target: u8,
     pub index: u8,
-    pub protocol: u8,
+    pub targets: u16,
     pub value: i16,
     pub step: i16,
+    pub protocol: u8,
     pub code: u32,
 }
 
 impl IrCommand {
     pub fn parse(b: &[u8]) -> Option<Self> {
         (b.len() >= 16).then(|| Self {
-            noun: b[0], action: b[1], flags: b[2], target: b[3], index: b[4], protocol: b[5],
-            value: i16_at(b, 6), step: i16_at(b, 8), code: u32_at(b, 12),
+            noun: b[0], action: b[1], flags: b[2], index: b[3], targets: u16_at(b, 4),
+            value: i16_at(b, 6), step: i16_at(b, 8), protocol: b[10], code: u32_at(b, 12),
         })
     }
     pub fn encode(&self) -> [u8; 16] {
         let mut b = [0u8; 16];
-        b[..6].copy_from_slice(&[self.noun, self.action, self.flags, self.target, self.index, self.protocol]);
+        b[..4].copy_from_slice(&[self.noun, self.action, self.flags, self.index]);
+        b[4..6].copy_from_slice(&self.targets.to_le_bytes());
         b[6..8].copy_from_slice(&self.value.to_le_bytes());
         b[8..10].copy_from_slice(&self.step.to_le_bytes());
+        b[10] = self.protocol;
         b[12..16].copy_from_slice(&self.code.to_le_bytes());
         b
     }
     fn json(&self) -> Value {
-        json!({ "noun": self.noun, "action": self.action, "flags": self.flags, "target": self.target,
+        json!({ "noun": self.noun, "action": self.action, "flags": self.flags, "targets": self.targets,
                 "index": self.index, "protocol": self.protocol, "value": self.value, "step": self.step, "code": self.code })
     }
     fn from_json(v: &Value) -> Self {
         Self {
             noun: jn(v, "noun") as u8, action: jn(v, "action") as u8, flags: jn(v, "flags") as u8,
-            target: jn(v, "target") as u8, index: jn(v, "index") as u8, protocol: jn(v, "protocol") as u8,
+            targets: jn(v, "targets") as u16, index: jn(v, "index") as u8, protocol: jn(v, "protocol") as u8,
             value: jn(v, "value") as i16, step: jn(v, "step") as i16, code: jn(v, "code") as u32,
         }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Group {
-    pub target_kind: u8,
-    pub member_mask: u32,
-    pub name: String,
-}
-
-impl Group {
-    pub fn parse(b: &[u8]) -> Option<Self> {
-        (b.len() >= 40).then(|| Self { target_kind: b[0], member_mask: u32_at(b, 4), name: name_from(&b[8..40]) })
-    }
-    pub fn encode(&self) -> [u8; 40] {
-        let mut b = [0u8; 40];
-        b[0] = self.target_kind;
-        b[4..8].copy_from_slice(&self.member_mask.to_le_bytes());
-        b[8..40].copy_from_slice(&name_bytes(&self.name));
-        b
     }
 }
 
@@ -199,34 +213,71 @@ pub struct MacroStep {
     pub noun: u8,
     pub action: u8,
     pub flags: u8,
-    pub target: u8,
     pub index: u8,
+    pub targets: u16,
     pub value: i16,
     pub step: i16,
     pub pre_delay: u16,
 }
 
 impl MacroStep {
-    fn parse(b: &[u8]) -> Self {
-        Self { noun: b[0], action: b[1], flags: b[2], target: b[3], index: b[4], value: i16_at(b, 6),
+    pub(crate) fn parse(b: &[u8]) -> Self {
+        Self { noun: b[0], action: b[1], flags: b[2], index: b[3], targets: u16_at(b, 4), value: i16_at(b, 6),
                step: i16_at(b, 8), pre_delay: u16_at(b, 10) }
     }
     fn encode(&self) -> [u8; 12] {
         let mut b = [0u8; 12];
-        b[..5].copy_from_slice(&[self.noun, self.action, self.flags, self.target, self.index]);
+        b[..4].copy_from_slice(&[self.noun, self.action, self.flags, self.index]);
+        b[4..6].copy_from_slice(&self.targets.to_le_bytes());
         b[6..8].copy_from_slice(&self.value.to_le_bytes());
         b[8..10].copy_from_slice(&self.step.to_le_bytes());
         b[10..12].copy_from_slice(&self.pre_delay.to_le_bytes());
         b
     }
     fn json(&self) -> Value {
-        json!({ "noun": self.noun, "action": self.action, "flags": self.flags, "target": self.target,
+        json!({ "noun": self.noun, "action": self.action, "flags": self.flags, "targets": self.targets,
                 "index": self.index, "value": self.value, "step": self.step, "preDelay": self.pre_delay })
     }
     fn from_json(v: &Value) -> Self {
         Self { noun: jn(v, "noun") as u8, action: jn(v, "action") as u8, flags: jn(v, "flags") as u8,
-               target: jn(v, "target") as u8, index: jn(v, "index") as u8, value: jn(v, "value") as i16,
+               targets: jn(v, "targets") as u16, index: jn(v, "index") as u8, value: jn(v, "value") as i16,
                step: jn(v, "step") as i16, pre_delay: jn(v, "preDelay") as u16 }
+    }
+}
+
+/// One display page: 24 bytes, all zero when empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayPage {
+    pub noun: u8,
+    pub index: u8,
+    pub targets: u16,
+    pub flags: u8,
+    /// Replaces the title; empty for the device's automatic one.
+    pub label: String,
+}
+
+impl DisplayPage {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        (b.len() >= 24).then(|| Self {
+            noun: b[0], index: b[1], targets: u16_at(b, 2), flags: b[4], label: name_from(&b[5..24]),
+        })
+    }
+    pub fn encode(&self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[0] = self.noun;
+        b[1] = self.index;
+        b[2..4].copy_from_slice(&self.targets.to_le_bytes());
+        b[4] = self.flags;
+        let n = fit(&self.label, PAGE_LABEL_LEN - 1);
+        b[5..5 + n].copy_from_slice(&self.label.as_bytes()[..n]);
+        b
+    }
+    pub(crate) fn json(&self) -> Value {
+        json!({ "noun": self.noun, "index": self.index, "targets": self.targets, "flags": self.flags, "label": self.label })
+    }
+    fn from_json(v: &Value) -> Self {
+        Self { noun: jn(v, "noun") as u8, index: jn(v, "index") as u8, targets: jn(v, "targets") as u16,
+               flags: jn(v, "flags") as u8, label: v.get("label").and_then(Value::as_str).unwrap_or("").to_owned() }
     }
 }
 
@@ -243,6 +294,24 @@ impl Macro {
         }
         let count = (b[32] as usize).min(CS_MAX_STEPS);
         Some(Self { name: name_from(&b[..32]), steps: (0..count).map(|i| MacroStep::parse(&b[36 + 12 * i..])).collect() })
+    }
+    /// The whole 132-byte record, as CS.MACRO returns it.
+    pub fn encode(&self) -> [u8; 132] {
+        let mut b = [0u8; 132];
+        b[..NAME_LEN].copy_from_slice(&name_bytes(&self.name));
+        b[32] = self.steps.len() as u8;
+        for (i, s) in self.steps.iter().take(CS_MAX_STEPS).enumerate() {
+            b[36 + 12 * i..48 + 12 * i].copy_from_slice(&s.encode());
+        }
+        b
+    }
+    fn json(&self) -> Value {
+        json!({ "name": self.name, "steps": self.steps.iter().map(MacroStep::json).collect::<Vec<_>>() })
+    }
+    fn from_json(v: &Value) -> Self {
+        Self { name: v.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
+               steps: v.get("steps").and_then(Value::as_array).into_iter().flatten()
+                   .take(CS_MAX_STEPS).map(MacroStep::from_json).collect() }
     }
 }
 
@@ -261,11 +330,11 @@ pub struct DisplayConfig {
 }
 
 impl DisplayConfig {
-    fn parse(b: &[u8]) -> Self {
+    pub(crate) fn parse(b: &[u8]) -> Self {
         Self { mode: b[0], home_page: b[1], dwell: u16_at(b, 2), overlay_hold: u16_at(b, 4), brightness: b[6],
                flags: b[7], edit_timeout: u16_at(b, 8), scroll_step: b[10] }
     }
-    fn encode(&self) -> [u8; 12] {
+    pub(crate) fn encode(&self) -> [u8; 12] {
         let mut b = [0u8; 12];
         b[0] = self.mode;
         b[1] = self.home_page;
@@ -317,60 +386,42 @@ pub struct NounDesc {
     pub dflags: u8,
 }
 
+/// Records from this caps version on hold a mask of channels.
+pub const CHANNEL_MASK_CAPS: u8 = 27;
+/// Automations have triggers from this one on.
+pub const AUTOMATION_CAPS: u8 = 28;
+
 /// Everything read from the device, kept between operations.
 #[derive(Debug, Clone, Default)]
 pub struct CsState {
     pub supported: bool,
+    /// Records the last full read could not get; they read as empty.
+    pub unread: u16,
     pub caps_version: u8,
     pub max_bindings: u8,
     pub types: Vec<(u16, u8, u8)>, // actions, pin count, pin class
     pub nouns: Vec<NounDesc>,
     pub max_ir: u8,
-    pub max_groups: u8,
     pub max_macros: u8,
     pub max_steps: u8,
     pub status: Vec<u8>,
     pub bindings: [Binding; CS_MAX_BINDINGS],
     pub names: Vec<String>,
     pub ir: [IrCommand; CS_MAX_IR],
-    pub groups: Vec<Group>,
     pub macros: Vec<Macro>,
+    /// What starts each macro by itself, and what it requires.
+    pub triggers: Vec<automation::Trigger>,
+    /// CS.AUTO_STATUS; empty until it is read.
+    pub auto_status: Vec<u8>,
     pub ext: Vec<u8>,
     pub display_limits: (u8, u8),
     pub display: DisplayConfig,
-    pub pages: [[u8; 4]; CS_MAX_PAGES],
+    pub pages: [DisplayPage; CS_MAX_PAGES],
     pub display_status: Vec<u8>,
     pub aux_state: [u8; 16],
     pub aux_level: [u16; 16],
     /// The last IR learn result from a notification: state, protocol, code.
     pub learn: Option<(u8, u8, u32)>,
-    /// The configuration as last saved (or loaded clean), to tell a real
-    /// unsaved edit from changes that were undone.
-    pub clean: Option<String>,
-}
-
-impl CsState {
-    fn config_key(&self) -> String {
-        // An empty slot is empty whatever its other bytes hold: a removed
-        // control reads back with the GUI's blank pins, not the factory's
-        let bindings: Vec<Binding> = self.bindings.iter()
-            .map(|b| if b.kind == 0 { Binding::default() } else { *b }).collect();
-        let ir: Vec<IrCommand> = self.ir.iter()
-            .map(|c| if c.protocol == 0 { IrCommand::default() } else { *c }).collect();
-        format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}", bindings, self.names, ir, self.groups, self.macros,
-                self.display, self.pages)
-    }
-    fn dirty(&self) -> bool {
-        self.status.get(3).copied().unwrap_or(0) != 0
-    }
-    /// Unsaved edits: the device says dirty and the configuration differs
-    /// from the clean one.
-    pub fn unsaved(&self) -> bool {
-        self.dirty() && self.clean.as_deref().map_or(true, |c| c != self.config_key())
-    }
-    fn mark_clean(&mut self) {
-        self.clean = Some(self.config_key());
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -426,29 +477,53 @@ impl CsIo<'_> {
     fn cs_set(&mut self, cmd: &VendorCommand, value: u16, data: &[u8], tag: u8) -> Result<u8> {
         let st = self.dev.set(cmd, value, data, true);
         self.dev.report(cmd, value, st);
-        if st != VcStatus::Ok {
-            return Err(st.into());
-        }
-        Ok(self.cs_wait(tag))
+        Ok(match st {
+            VcStatus::Ok => self.cs_wait(tag),
+            VcStatus::VcBusy => ST_BUSY,
+            VcStatus::VcBlocked => ST_USB_ONLY,
+            s if s.is_vendor_result() => ST_NO_ANSWER,
+            s => return Err(s.into()),
+        })
     }
 
     fn cs_read_status(&mut self) {
         if let Ok(s) = self.cs_get(&vc::CS::STATUS, 0) {
             self.cs.status = s;
         }
-        if self.cs.max_groups > 0 || self.cs.max_macros > 0 {
-            if let Ok(e) = self.cs_get(&vc::CS::EXT_STATUS, 0) {
-                self.cs.ext = e;
-            }
+        self.cs_read_auto_status();
+    }
+
+    /// Every step (an all-zero step clears it), then the header with the
+    /// count. A refused step stops there: the header would run the rest.
+    fn cs_write_macro(&mut self, idx: usize, m: &Macro) -> u8 {
+        let tag = 0x60 | idx as u8;
+        self.cs_stop_run(idx);
+        let mut st = 0;
+        for s in 0..self.cs.max_steps.max(1) as usize {
+            let step = m.steps.get(s).copied().unwrap_or_default();
+            st = self.cs_set(&vc::CS::MACRO_STEP, ((s as u16) << 8) | idx as u16, &step.encode(), tag).unwrap_or(ST_NO_ANSWER);
+            if st != 0 { break; }
         }
+        if st == 0 {
+            let mut header = [0u8; 36];
+            header[..32].copy_from_slice(&name_bytes(&m.name));
+            header[32] = m.steps.len() as u8;
+            st = self.cs_set(&vc::CS::MACRO_HEADER, idx as u16, &header, tag).unwrap_or(ST_NO_ANSWER);
+        }
+        if let Some(mc) = self.cs_get(&vc::CS::MACRO, idx as u16).ok().and_then(|b| Macro::parse(&b)) {
+            if idx < self.cs.macros.len() { self.cs.macros[idx] = mc; }
+        }
+        st
     }
 
     fn cs_read_binding(&mut self, slot: usize) {
-        if let Some(b) = self.cs_get(&vc::CS::BINDING, slot as u16).ok().and_then(|b| Binding::parse(&b)) {
-            self.cs.bindings[slot] = b;
+        match self.cs_get(&vc::CS::BINDING, slot as u16).ok().and_then(|b| Binding::parse(&b)) {
+            Some(b) => self.cs.bindings[slot] = b,
+            None => self.cs.unread += 1,
         }
-        if let Ok(n) = self.cs_get(&vc::CS::SLOT_NAME, slot as u16) {
-            self.cs.names[slot] = name_from(&n);
+        match self.cs_get(&vc::CS::SLOT_NAME, slot as u16) {
+            Ok(n) => self.cs.names[slot] = name_from(&n),
+            Err(_) => self.cs.unread += 1,
         }
     }
 
@@ -465,10 +540,10 @@ impl CsIo<'_> {
             }
         }
         for p in 0..CS_MAX_PAGES {
-            if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_PAGE, p as u16) {
-                if b.len() >= 4 {
-                    self.cs.pages[p].copy_from_slice(&b[..4]);
-                }
+            match self.cs_get(&vc::CS::DISPLAY_PAGE, p as u16).ok().and_then(|b| DisplayPage::parse(&b)) {
+                Some(page) => self.cs.pages[p] = page,
+                None if p < self.cs.display_limits.0 as usize => self.cs.unread += 1,
+                None => {}
             }
         }
         if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_STATUS, 0) {
@@ -493,7 +568,6 @@ impl CsIo<'_> {
     /// Read the whole configuration. Ok with `supported` false on firmware
     /// without control surfaces.
     pub fn cs_fetch_all(&mut self) -> Result<()> {
-        let clean = self.cs.clean.take();
         *self.cs = CsState { learn: self.cs.learn, ..CsState::default() };
         // Ask for more than the known header: the type table grows with the
         // caps version, and the tail is found from the type count.
@@ -507,6 +581,11 @@ impl CsIo<'_> {
         let noun_count = h[3] as usize;
         let tail = 4 + 4 * type_count;
         self.cs.caps_version = h[0];
+        // Older records have the same lengths but another layout (macOS
+        // `fetchControlSurfaces`): left alone rather than misread
+        if h[0] < CHANNEL_MASK_CAPS {
+            return Ok(());
+        }
         self.cs.max_bindings = (h[1] as usize).min(CS_MAX_BINDINGS) as u8;
         for t in 0..type_count {
             let o = 4 + 4 * t;
@@ -514,11 +593,10 @@ impl CsIo<'_> {
                 self.cs.types.push((u16_at(&h, o), h[o + 2], h[o + 3]));
             }
         }
-        if h.len() >= tail + 4 {
+        if h.len() >= tail + 3 {
             self.cs.max_ir = h[tail].min(CS_MAX_IR as u8);
-            self.cs.max_groups = h[tail + 1].min(CS_MAX_GROUPS as u8);
-            self.cs.max_macros = h[tail + 2].min(CS_MAX_MACROS as u8);
-            self.cs.max_steps = h[tail + 3].min(CS_MAX_STEPS as u8);
+            self.cs.max_macros = h[tail + 1].min(CS_MAX_MACROS as u8);
+            self.cs.max_steps = h[tail + 2].min(CS_MAX_STEPS as u8);
         }
         // A noun that can't be read stays a hole (no actions), so the list
         // remains indexed by noun
@@ -527,6 +605,7 @@ impl CsIo<'_> {
                 kind: b[0], enum_count: b[1], actions: u16_at(&b, 2), min: i16_at(&b, 4), max: i16_at(&b, 6),
                 unit: b[8], target_kind: b[9], target_count: b[10], dflags: b[11],
             });
+            self.cs.unread += d.is_none() as u16;
             self.cs.nouns.push(d.unwrap_or_default());
         }
         self.cs.names = vec![String::new(); CS_MAX_BINDINGS];
@@ -534,26 +613,24 @@ impl CsIo<'_> {
             self.cs_read_binding(slot);
         }
         for sub in 0..self.cs.max_ir as usize {
-            if let Some(c) = self.cs_get(&vc::CS::IR_CMD, sub as u16).ok().and_then(|b| IrCommand::parse(&b)) {
-                self.cs.ir[sub] = c;
+            match self.cs_get(&vc::CS::IR_CMD, sub as u16).ok().and_then(|b| IrCommand::parse(&b)) {
+                Some(c) => self.cs.ir[sub] = c,
+                None => self.cs.unread += 1,
             }
         }
-        for g in 0..self.cs.max_groups as usize {
-            self.cs.groups.push(self.cs_get(&vc::CS::GROUP, g as u16).ok().and_then(|b| Group::parse(&b)).unwrap_or_default());
-        }
         for m in 0..self.cs.max_macros as usize {
-            self.cs.macros.push(self.cs_get(&vc::CS::MACRO, m as u16).ok().and_then(|b| Macro::parse(&b)).unwrap_or_default());
+            let read = self.cs_get(&vc::CS::MACRO, m as u16).ok().and_then(|b| Macro::parse(&b));
+            self.cs.unread += read.is_none() as u16;
+            self.cs.macros.push(read.unwrap_or_default());
+            if h[0] >= AUTOMATION_CAPS {
+                self.cs.triggers.push(Default::default());
+                self.cs.unread += self.cs_read_trigger(m).is_none() as u16;
+            }
         }
         self.cs_read_display();
         self.cs_read_aux();
         self.cs_read_status();
         self.cs.supported = true;
-        // A device that isn't dirty is the baseline; a dirty one keeps the
-        // known baseline (none at first read: its edits count as unsaved)
-        self.cs.clean = clean;
-        if !self.cs.dirty() {
-            self.cs.mark_clean();
-        }
         Ok(())
     }
 
@@ -609,15 +686,13 @@ impl DspiCore {
         let s = &c.status;
         let byte = |o: usize| s.get(o).copied().unwrap_or(0);
         let status = json!({
-            "lastStatus": byte(0), "lastSlot": byte(1), "dirty": c.unsaved(),
+            "lastStatus": byte(0), "lastSlot": byte(1), 
             "activeMask": if s.len() >= 6 { u16_at(s, 4) } else { 0 },
             "slotStatus": (0..16).map(|i| byte(6 + i)).collect::<Vec<_>>(),
             "irActiveMask": if s.len() >= 24 { u16_at(s, 22) } else { 0 },
             "learnState": byte(24),
             "irStatus": (0..16).map(|i| byte(25 + i)).collect::<Vec<_>>(),
         });
-        let e = &c.ext;
-        let eb = |o: usize| e.get(o).copied().unwrap_or(0);
         let ds = &c.display_status;
         let db = |o: usize| ds.get(o).copied().unwrap_or(0);
         let bar_supported = c.types.len() > 8 && c.caps_version >= 13;
@@ -633,22 +708,23 @@ impl DspiCore {
                 "targetCount": n.target_count, "deferred": n.dflags & 1 != 0,
                 "bindable": n.is_bindable(), "displayable": n.is_displayable(),
                 "pageNoun": catalog::is_page_noun(i, &c.nouns),
+                "watchable": catalog::is_watchable(i, &c.nouns),
                 "barAllowed": catalog::bar_allowed(i, &c.nouns, bar_supported) })).collect::<Vec<_>>(),
             // A page may carry a level bar (caps v13); text pages scroll (caps v24)
             "displayBar": bar_supported,
             "displayScroll": c.types.len() > 8 && catalog::scroll_supported(c.caps_version, &c.nouns),
-            "maxIr": c.max_ir, "maxGroups": c.max_groups, "maxMacros": c.max_macros, "maxSteps": c.max_steps,
+            "maxIr": c.max_ir, "maxMacros": c.max_macros, "maxSteps": c.max_steps,
             "status": status,
             "bindings": c.bindings[..c.max_bindings as usize].iter().map(Binding::json).collect::<Vec<_>>(),
             "names": c.names,
             "ir": c.ir[..c.max_ir as usize].iter().map(IrCommand::json).collect::<Vec<_>>(),
-            "groups": c.groups.iter().map(|g| json!({ "targetKind": g.target_kind, "memberMask": g.member_mask, "name": g.name })).collect::<Vec<_>>(),
-            "macros": c.macros.iter().map(|m| json!({ "name": m.name, "steps": m.steps.iter().map(MacroStep::json).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-            "ext": { "macroRunning": if e.len() > 3 { eb(3) as i64 } else { 0xFF }, "macroStep": eb(4),
-                     "groupStatus": (0..8).map(|i| eb(8 + i)).collect::<Vec<_>>(),
-                     "macroStatus": (0..8).map(|i| eb(16 + i)).collect::<Vec<_>>() },
+            "macros": c.macros.iter().map(Macro::json).collect::<Vec<_>>(),
+            "triggers": c.triggers.iter().map(automation::Trigger::json).collect::<Vec<_>>(),
+            // What runs, waits and was stopped: polled, so the GUI keeps it
+            // apart from the rest
+            "runs": automation::live_json(&c.auto_status, &c.ext),
             "display": { "maxPages": c.display_limits.0, "modelCount": c.display_limits.1, "config": c.display.json(),
-                         "pages": c.pages.iter().map(|p| json!({ "noun": p[0], "target": p[1], "index": p[2], "flags": p[3] })).collect::<Vec<_>>(),
+                         "pages": c.pages.iter().map(DisplayPage::json).collect::<Vec<_>>(),
                          "status": { "init": db(0), "page": db(1), "flags": db(2), "model": db(3),
                                      "naks": if ds.len() >= 6 { u16_at(ds, 4) } else { 0 } } },
             "auxState": c.aux_state.to_vec(),
@@ -676,7 +752,8 @@ impl DspiCore {
                         None => return Ok(json!({ "ok": false, "locked": true })),
                     }
                 }
-                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: a revert is running
+                // VC_ERR_STATE: no receiver bound; VC_ERR_BUSY: the stored
+                // settings are being put back
                 let r = match self.cs_action(&vc::CS::IR_LEARN_ARM, 0) {
                     Ok(VcStatus::Ok) => return Ok(json!({ "ok": true })),
                     Ok(VcStatus::VcBusy) => Ok(json!({ "ok": false, "status": ST_BUSY })),
@@ -760,46 +837,13 @@ impl CsIo<'_> {
                 self.cs_read_status();
                 done(st)
             }
-            "group" if idx < CS_MAX_GROUPS => {
-                let g = op.get("group").unwrap_or(&Value::Null);
-                let g = Group { target_kind: jn(g, "targetKind") as u8, member_mask: jn(g, "memberMask") as u32,
-                                name: g.get("name").and_then(Value::as_str).unwrap_or("").to_string() };
-                let st = self.cs_set(&vc::CS::GROUP, idx as u16, &g.encode(), 0x40 | idx as u8)?;
-                if let Some(g) = self.cs_get(&vc::CS::GROUP, idx as u16).ok().and_then(|b| Group::parse(&b)) {
-                    if idx < self.cs.groups.len() { self.cs.groups[idx] = g; }
-                }
-                // Bindings using the group may have changed state
-                for slot in 0..self.cs.max_bindings as usize {
-                    self.cs_read_binding(slot);
-                }
-                self.cs_read_status();
-                done(st)
-            }
             "macro" if idx < CS_MAX_MACROS => {
-                // Steps first, then the header with the step count
-                let m = op.get("macro").unwrap_or(&Value::Null);
-                let steps: Vec<MacroStep> = m.get("steps").and_then(Value::as_array).into_iter().flatten()
-                    .take(CS_MAX_STEPS).map(MacroStep::from_json).collect();
-                // Every step (an all-zero step clears it), then the header;
-                // the first failure is the result
-                let mut worst = 0;
-                for s in 0..self.cs.max_steps.max(1) as usize {
-                    let step = steps.get(s).copied().unwrap_or_default();
-                    let st = self.cs_set(&vc::CS::MACRO_STEP, ((s as u16) << 8) | idx as u16, &step.encode(), 0x60 | idx as u8)?;
-                    if worst == 0 { worst = st; }
-                }
-                let mut header = [0u8; 36];
-                header[..32].copy_from_slice(&name_bytes(m.get("name").and_then(Value::as_str).unwrap_or("")));
-                header[32] = steps.len() as u8;
-                let st = self.cs_set(&vc::CS::MACRO_HEADER, idx as u16, &header, 0x60 | idx as u8)?;
-                if worst == 0 { worst = st; }
-                let st = worst;
-                if let Some(mc) = self.cs_get(&vc::CS::MACRO, idx as u16).ok().and_then(|b| Macro::parse(&b)) {
-                    if idx < self.cs.macros.len() { self.cs.macros[idx] = mc; }
-                }
+                let m = Macro::from_json(op.get("macro").unwrap_or(&Value::Null));
+                let st = self.cs_write_macro(idx, &m);
                 self.cs_read_status();
                 done(st)
             }
+            "automation" | "autoArm" | "autoStatus" => self.apply_automation(op)?,
             "displayConfig" => {
                 let d = DisplayConfig::from_json(op.get("config").unwrap_or(&Value::Null), &self.cs.display);
                 let st = self.cs_set(&vc::CS::DISPLAY_CONFIG, 0, &d.encode_for(self.cs.caps_version), 0x50)?;
@@ -811,14 +855,11 @@ impl CsIo<'_> {
                 done(st)
             }
             "displayPage" if idx < CS_MAX_PAGES => {
-                let p = op.get("page").unwrap_or(&Value::Null);
-                let data = [jn(p, "noun") as u8, jn(p, "target") as u8, jn(p, "index") as u8, jn(p, "flags") as u8];
-                let st = self.cs_set(&vc::CS::DISPLAY_PAGE, idx as u16, &data, 0x50 | idx as u8)?;
+                let p = DisplayPage::from_json(op.get("page").unwrap_or(&Value::Null));
+                let st = self.cs_set(&vc::CS::DISPLAY_PAGE, idx as u16, &p.encode(), 0x50 | idx as u8)?;
                 // That page and the status (macOS `performDisplayPageSet`)
-                if let Ok(b) = self.cs_get(&vc::CS::DISPLAY_PAGE, idx as u16) {
-                    if b.len() >= 4 {
-                        self.cs.pages[idx].copy_from_slice(&b[..4]);
-                    }
+                if let Some(p) = self.cs_get(&vc::CS::DISPLAY_PAGE, idx as u16).ok().and_then(|b| DisplayPage::parse(&b)) {
+                    self.cs.pages[idx] = p;
                 }
                 self.cs_read_status();
                 done(st)
@@ -827,29 +868,12 @@ impl CsIo<'_> {
                 self.cs_read_display_status();
                 json!({ "ok": true })
             }
-            "save" | "revert" => {
-                let cmd = if kind == "save" { vc::CS::SAVE } else { vc::CS::REVERT };
-                // A refusal means busy: the reason is in the status
-                let st = match self.cs_action(&cmd, 0)? {
-                    VcStatus::Ok => self.cs_wait(TAG_SAVE),
-                    VcStatus::VcBusy => ST_BUSY,
-                    _ => {
-                        self.cs_read_status();
-                        self.cs.status.first().copied().unwrap_or(ST_PENDING)
-                    }
-                };
-                // Saving folds live aux values into their power-on fields;
-                // reverting reloads everything
-                self.cs_fetch_all()?;
-                if st == 0 {
-                    self.cs.mark_clean();
-                }
-                done(st)
-            }
             "macroFire" => {
                 let st = match self.cs_action(&vc::CS::MACRO_FIRE, idx as u16)? {
                     VcStatus::Ok => 0,
-                    VcStatus::VcBusy => ST_BUSY, // a revert is running
+                    VcStatus::VcBusy => ST_BUSY,
+                    VcStatus::VcState => ST_CONDITION_FALSE,
+                    VcStatus::VcBlocked => ST_USB_ONLY,
                     _ => ST_INVALID_MACRO,
                 };
                 self.cs_read_status();
@@ -950,45 +974,55 @@ mod tests {
         let mut c = DspiCore::new();
         c.device_manager.attach_for_test(t.clone());
         let r = c.cs_io(|io| io.cs_set(&vc::CS::IR_CMD, 0, &[0u8; 16], 0x80));
-        assert!(r.is_err(), "the refusal, not the earlier SET's OK: {r:?}");
+        assert_eq!(r.unwrap(), ST_NO_ANSWER, "the refusal, not the earlier SET's OK");
         assert!(!t.requests().iter().any(|q| q.id() == vc::CS::STATUS.id), "no STATUS poll after a refusal");
     }
 
+    /// Busy and USB-only are worded for the user (macOS `csSetAndPoll`).
     #[test]
-    fn removed_control_is_not_unsaved() {
-        let mut cs = CsState::default();
-        cs.status = vec![0, 0, 0, 1];
-        cs.mark_clean();
-        // Added: unsaved
-        cs.bindings[0] = Binding { kind: 1, gpio: [5, 0xFF], ..Default::default() };
-        cs.ir[0] = IrCommand { protocol: 1, code: 0x1234, ..Default::default() };
-        assert!(cs.unsaved());
-        // Removed again, with leftover bytes in the empty slots: saved
-        cs.bindings[0] = Binding { gpio: [0, 0xFF], ..Default::default() };
-        cs.ir[0] = IrCommand { code: 0x1234, ..Default::default() };
-        assert!(!cs.unsaved());
+    fn refusals_keep_their_reason() {
+        for (answer, want) in [(VcStatus::VcBusy, ST_BUSY), (VcStatus::VcBlocked, ST_USB_ONLY), (VcStatus::VcValue, ST_NO_ANSWER)] {
+            let t = crate::transport::mock::MockTransport::new(move |r| {
+                if r.dir == crate::transport::Dir::Set { Err(answer) } else { Ok(vec![0; r.w_length as usize]) }
+            });
+            let mut c = DspiCore::new();
+            c.device_manager.attach_for_test(t);
+            let r = c.cs_apply(&json!({ "op": "displayPage", "index": 1, "page": { "noun": 0, "flags": 1 } })).unwrap();
+            assert_eq!((r["ok"].clone(), r["status"].clone()), (json!(false), json!(want)));
+        }
+        for (answer, want) in [(VcStatus::VcState, ST_CONDITION_FALSE), (VcStatus::VcBlocked, ST_USB_ONLY),
+                               (VcStatus::VcBusy, ST_BUSY), (VcStatus::VcAddress, ST_INVALID_MACRO)] {
+            let t = crate::transport::mock::MockTransport::new(move |r| {
+                if r.id() == vc::CS::MACRO_FIRE.id { Err(answer) } else { Ok(vec![0; r.w_length as usize]) }
+            });
+            let mut c = DspiCore::new();
+            c.device_manager.attach_for_test(t);
+            let r = c.cs_apply(&json!({ "op": "macroFire", "index": 0 })).unwrap();
+            assert_eq!(r["status"], want);
+        }
     }
 
+    /// The V42 records: same lengths as before, other places (macOS
+    /// `testBindingRecordRoundTrip` and its neighbours).
     #[test]
     fn binding_round_trip() {
-        let b = Binding { kind: 4, noun: 0, action: 1, flags: 0x0A, gpio: [3, 4], event: 0, target: 0, index: 0,
-                          base_bright: 0, value: -256, step: 128, range_min: -15360, range_max: 0,
-                          on_delay: 50, off_delay: 0, extras: 0 };
+        let b = Binding { kind: 4, noun: 17, action: 1, flags: 0x0A, gpio: [3, 4], targets: 0x0103, event: 5, index: 6,
+                          base_bright: 7, value: -256, step: 128, range_min: -15360, range_max: 1,
+                          on_delay: 50, off_delay: 0x0201, extras: 8 };
         let e = b.encode();
-        assert_eq!(&e[..6], &[4, 0, 1, 0x0A, 3, 4]);
-        assert_eq!(&e[10..12], &(-256i16).to_le_bytes());
+        assert_eq!(e, [4, 17, 1, 0x0A, 3, 4, 0x03, 0x01, 5, 6, 7, 8, 0x00, 0xFF, 0x80, 0x00, 0x00, 0xC4, 1, 0,
+                       50, 0, 0x01, 0x02]);
         assert_eq!(Binding::parse(&e), Some(b));
         assert_eq!(Binding::from_json(&b.json()), b);
     }
 
     #[test]
-    fn ir_group_macro_layouts() {
-        let c = IrCommand { noun: 0, action: 2, flags: 0x10, target: 0, index: 0, protocol: 1, value: 0, step: 256, code: 0x20DF10EF };
+    fn ir_macro_and_page_layouts() {
+        let c = IrCommand { noun: 17, action: 2, flags: 0x10, targets: 0x0201, index: 3, protocol: 1, value: 4, step: 256, code: 0x20DF10EF };
         let e = c.encode();
-        assert_eq!(&e[12..16], &0x20DF10EFu32.to_le_bytes());
+        assert_eq!(e, [17, 2, 0x10, 3, 0x01, 0x02, 4, 0, 0, 1, 1, 0, 0xEF, 0x10, 0xDF, 0x20]);
         assert_eq!(IrCommand::parse(&e), Some(c));
-        let g = Group { target_kind: 2, member_mask: 0b11, name: "Fronts".into() };
-        assert_eq!(Group::parse(&g.encode()), Some(g));
+        assert_eq!(IrCommand::from_json(&c.json()), c);
         let mut m = [0u8; 132];
         m[..4].copy_from_slice(b"Film");
         m[32] = 2;
@@ -997,8 +1031,65 @@ mod tests {
         m[48] = 0;
         let mac = Macro::parse(&m).unwrap();
         assert_eq!((mac.name.as_str(), mac.steps.len(), mac.steps[0].noun, mac.steps[0].pre_delay), ("Film", 2, 7, 150));
-        let s = MacroStep { noun: 6, action: 5, flags: 0, target: 0, index: 0, value: 2, step: 0, pre_delay: 30 };
+        let s = MacroStep { noun: 6, action: 5, flags: 4, targets: 0x8001, index: 9, value: 2, step: 3, pre_delay: 30 };
+        assert_eq!(s.encode(), [6, 5, 4, 9, 0x01, 0x80, 2, 0, 3, 0, 30, 0]);
         assert_eq!(MacroStep::parse(&s.encode()), s);
+        let p = DisplayPage { noun: 21, index: 4, targets: 0x0301, flags: 5, label: "Kühlschrank".into() };
+        let e = p.encode();
+        assert_eq!(&e[..5], &[21, 4, 0x01, 0x03, 5]);
+        assert_eq!((DisplayPage::parse(&e), DisplayPage::from_json(&p.json())), (Some(p.clone()), p));
+        // 18 bytes at most, whole characters, always a NUL
+        let long = DisplayPage { label: "seventeen letters\u{fc}\u{fc}".into(), ..Default::default() };
+        let e = long.encode();
+        assert_eq!((DisplayPage::parse(&e).unwrap().label.as_str(), e[22], e[23]), ("seventeen letters", 0, 0));
+        assert_eq!(DisplayPage::default().encode(), [0u8; 24]);
+    }
+
+    /// Caps v30 is 51 bytes: IR commands, macros and steps follow the types;
+    /// the running macro and the macro results moved in the extended status.
+    #[test]
+    fn caps_v30_and_extended_status() {
+        use crate::transport::Dir;
+        let t = crate::transport::mock::MockTransport::new(move |r| {
+            if r.dir == Dir::Set {
+                return Ok(vec![]);
+            }
+            Ok(match r.id() {
+                id if id == vc::CS::CAPS.id => {
+                    let mut c = vec![30, 16, 11, 0];
+                    c.extend_from_slice(&[0u8; 44]);
+                    c.extend_from_slice(&[16, 8, 7]);
+                    c
+                }
+                id if id == vc::CS::EXT_STATUS.id => vec![8, 8, 2, 5, 0, 0x21, 0, 0, 0, 0, 0, 0],
+                _ => vec![0; r.w_length as usize],
+            })
+        });
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t);
+        c.cs_fetch_all().unwrap();
+        assert_eq!((c.cs.caps_version, c.cs.max_ir, c.cs.max_macros, c.cs.max_steps), (30, 16, 8, 7));
+        let s = c.cs_snapshot();
+        assert_eq!((s["runs"]["running"].clone(), s["runs"]["step"].clone()), (json!(2), json!(5)));
+        assert_eq!(s["runs"]["macroStatus"][1], 0x21);
+        assert_eq!(s["triggers"].as_array().unwrap().len(), 8);
+        assert!(s.get("groups").is_none());
+    }
+
+    /// A refused step leaves the header alone: the macro never runs the
+    /// steps that were not written.
+    #[test]
+    fn a_refused_step_stops_the_macro_write() {
+        let t = crate::transport::mock::MockTransport::new(move |r| {
+            if r.dir == crate::transport::Dir::Set { return Ok(vec![]); }
+            Ok(if r.id() == vc::CS::STATUS.id { vec![0x21, 0x60, 16, 0] } else { vec![0; r.w_length as usize] })
+        });
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        c.cs.max_steps = 8;
+        let r = c.cs_apply(&json!({ "op": "macro", "index": 0, "macro": { "name": "A", "steps": [{ "noun": 1 }] } })).unwrap();
+        assert_eq!(r["status"], 0x21);
+        assert!(!t.requests().iter().any(|q| q.id() == vc::CS::MACRO_HEADER.id));
     }
 
     #[test]

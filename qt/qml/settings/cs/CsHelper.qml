@@ -1,10 +1,13 @@
 import QtQuick 2.15
+import "channels.js" as Channels
+import "automations.js" as Automations
 
 // Control Surfaces model helpers shared by the Control pages: the device's
 // capability tables (`controlSurfaces.model`), the noun catalogue
 // (`controlSurfaces.catalog`, core/src/cs/catalog.rs: the macOS Console's
 // names, families and labels), its phrases, the wire encodings, and the
-// rules for new and edited records. Records are plain objects with the
+// rules for new and edited records (channels.js and automations.js hold those
+// about channels and triggers). Records are plain objects with the
 // core's field names (see core/src/cs.rs).
 QtObject {
     id: cs
@@ -14,6 +17,8 @@ QtObject {
     // Changes only on connect / disconnect (bridge.connected notifies on
     // every status poll)
     readonly property bool connected: bridge.connected
+    // What the automations are doing (polled, apart from the model)
+    readonly property var runs: controlSurfaces.runs
 
     // ── Enums (firmware control_surfaces.h) ──
     readonly property int typeNone: 0
@@ -46,9 +51,8 @@ QtObject {
     readonly property int flagWrap: 0x04
     readonly property int flagAccel: 0x08
     readonly property int flagRepeat: 0x10
-    readonly property int flagGroup: 0x20
-    readonly property int flagLinkAbs: 0x40
-    readonly property int flagGroupAll: 0x80
+    readonly property int flagMatchAbs: 0x40       // Adjust: every channel to the same value
+    readonly property int flagRequireAll: 0x80     // indicators: every channel must match
 
     readonly property int kindContinuous: 0
     readonly property int kindBool: 1
@@ -62,6 +66,7 @@ QtObject {
     readonly property int unitPercent: 4
     readonly property int unitMs: 5
     readonly property int unitMsLog: 6
+    readonly property int unitKbps: 7
 
     readonly property int targetNone: 0
     readonly property int targetInput: 1
@@ -84,7 +89,6 @@ QtObject {
     readonly property int dcfgOverlayAny: 0x01
     readonly property int dcfgEditGated: 0x02
     readonly property int dpageActive: 0x01
-    readonly property int dpageGroup: 0x02
     readonly property int dpageLarge: 0x04
     readonly property int dpageBar: 0x08
 
@@ -110,6 +114,8 @@ QtObject {
     readonly property int nounPresetSave: 79
     readonly property int nounOutputLatency: 80
     readonly property int nounBtPlaying: 90
+    readonly property int nounWifiConnected: 97
+    readonly property int nounBtConnected: 108
 
     readonly property var adcPins: [26, 27, 28]
     readonly property var macroStepActions: [actSet, actToggle, actInc, actDec, actTrigger]
@@ -121,7 +127,6 @@ QtObject {
     readonly property bool supported: m.supported === true
     readonly property int slotCount: supported ? Math.min(16, m.maxBindings) : 0
     readonly property int irCount: supported ? Math.min(16, m.maxIr) : 0
-    readonly property int groupCount: supported ? Math.min(8, m.maxGroups) : 0
     readonly property int macroCount: supported ? Math.min(8, m.maxMacros) : 0
     readonly property int stepCount: supported ? Math.min(8, m.maxSteps) : 0
     readonly property int pageCount: supported && m.display ? Math.min(16, m.display.maxPages) : 0
@@ -131,32 +136,31 @@ QtObject {
     readonly property var bindings: supported ? m.bindings : []
     readonly property var names: supported ? m.names : []
     readonly property var irCommands: supported ? m.ir : []
-    readonly property var groups: supported ? m.groups : []
     readonly property var macros: supported ? m.macros : []
+    // What starts each macro by itself, under the same index
+    readonly property var triggers: supported ? m.triggers : []
     readonly property var status: supported ? m.status : ({})
-    readonly property var ext: supported ? m.ext : ({})
     readonly property var display: supported ? m.display : ({})
     readonly property bool auxSupported: types.length > typeAuxPwm
     readonly property bool displaySupported: types.length > typeDisplay
 
     function typeDesc(t) { return t >= 0 && t < types.length ? types[t] : null }
     function nounDesc(n) { return n >= 0 && n < nouns.length ? nouns[n] : null }
-    function isTargeted(nd) { return !!nd && nd.targetKind !== targetNone && nd.targetCount > 0 }
-    function hasBand(nd) { return !!nd && nd.targetKind === targetBand }
+    function isTargeted(nd) { return Channels.isTargeted(nd) }
+    function hasBand(nd) { return Channels.hasBand(nd) }
     function isSlotActive(slot) { return !!status.activeMask && ((status.activeMask >> slot) & 1) === 1 }
     function slotHealth(slot) { return status.slotStatus ? status.slotStatus[slot] : 0 }
     function isConfigured(b) { return !!b && b.type !== typeNone }
     function irConfigured(c) { return !!c && c.protocol !== 0 }
-    function groupConfigured(g) { return !!g && g.targetKind !== targetNone && g.memberMask !== 0 }
     function isAuxType(t) { return t === typeAuxOut || t === typeAuxPwm }
     function isIndicatorType(t) { return t === typeLed || t === typeLedPwm }
     function actBit(a) { return 1 << a }
 
     // ── Records ──
-    readonly property var bindingKeys: ["type", "noun", "action", "flags", "gpio0", "gpio1", "event", "target",
+    readonly property var bindingKeys: ["type", "noun", "action", "flags", "gpio0", "gpio1", "event", "targets",
         "index", "baseBright", "value", "step", "rangeMin", "rangeMax", "onDelay", "offDelay", "extras"]
-    readonly property var irKeys: ["noun", "action", "flags", "target", "index", "protocol", "value", "step", "code"]
-    readonly property var stepKeys: ["noun", "action", "flags", "target", "index", "value", "step", "preDelay"]
+    readonly property var irKeys: ["noun", "action", "flags", "targets", "index", "protocol", "value", "step", "code"]
+    readonly property var stepKeys: ["noun", "action", "flags", "targets", "index", "value", "step", "preDelay"]
 
     function blank(keys) {
         var o = {}
@@ -174,9 +178,6 @@ QtObject {
     }
     function sameBinding(a, b) { return same(a, b, bindingKeys) }
     function sameIr(a, b) { return same(a, b, irKeys) }
-    function sameGroup(a, b) {
-        return !!a && !!b && a.targetKind === b.targetKind && a.memberMask === b.memberMask && a.name === b.name
-    }
     function sameMacro(a, b) {
         if (!a || !b || a.name !== b.name || a.steps.length !== b.steps.length) return false
         for (var i = 0; i < a.steps.length; i++) if (!same(a.steps[i], b.steps[i], stepKeys)) return false
@@ -296,6 +297,8 @@ QtObject {
         case 31: case 32: case 25: return on ? "Active" : "Idle"
         case 33: return on ? "Present" : "Absent"
         case nounBtPlaying: return on ? "Playing" : "Not playing"
+        case nounWifiConnected: return on ? "Connected" : "Offline"
+        case nounBtConnected: return on ? "Connected" : "Not connected"
         default: return on ? "On" : "Off"
         }
     }
@@ -325,7 +328,7 @@ QtObject {
             for (var i = 0; i < opts.length; i++) if (opts[i].id === v + 1) return latencyMs(opts[i].latencyUs)
             return fixed && v >= 0 && v < fixed.length ? fixed[v] : "Option " + (v + 1)
         }
-        case nounDisplayPage: return "Page " + (v + 1)
+        case nounDisplayPage: return pageMenuLabel(v)
         }
         if (fixed) {
             if (v >= 0 && v < fixed.length) return fixed[v]
@@ -333,6 +336,7 @@ QtObject {
             case 30: return "Rate " + v
             case 14: return "Speed " + v
             case 11: return "Preset " + v
+            case 107: return "Format " + v
             case 72: case 23: return "Type " + v
             default: return "Mode " + v
             }
@@ -340,140 +344,159 @@ QtObject {
         return "" + v
     }
 
-    function groupName(g) {
-        var grp = groups[g]
-        return grp && grp.name !== "" ? grp.name : "Group " + (g + 1)
-    }
     function macroName(i) {
         var mc = macros[i]
-        return mc && mc.name !== "" ? mc.name : "Macro " + (i + 1)
+        return mc && mc.name !== "" ? mc.name : "Automation " + (i + 1)
     }
     function auxName(slot) {
         return names[slot] ? names[slot] : "Aux " + (slot + 1)
     }
 
     // ── Channels and targets ──
-    function channelName(appId) {
-        var n = appId >= 0 ? bridge.channelName(appId) : ""
-        return n !== "" ? n : "Channel " + (appId + 1)
-    }
-    // DSP channels are numbered inputs first, then outputs
-    function dspName(w) {
-        var ins = bridge.numInputChannels
-        return w < ins ? channelName(bridge.inputAppId(w)) : channelName(2 + (w - ins))
-    }
-    function targetName(nd, t) {
-        switch (nd.targetKind) {
-        case targetInput: return channelName(bridge.inputAppId(t))
-        case targetOutput: return channelName(2 + t)
-        case targetAux: return auxName(t)
-        default: return dspName(t)
+    // What the channel rules (channels.js) go by. Moves only when a channel,
+    // a link, a limiter group or a name does
+    property var layout: ({ inputs: 0, outputs: 0, links: [], limiterGroups: [], names: [] })
+    function readLayout() {
+        var ins = bridge.numInputChannels, outs = bridge.numOutputChannels
+        var next = { inputs: ins, outputs: outs, links: channelLinks.all(), limiterGroups: [], names: [] }
+        for (var i = 0; i < ins; i++) next.names.push(bridge.channelName(bridge.inputAppId(i)))
+        for (var o = 0; o < outs; o++) {
+            next.names.push(bridge.channelName(2 + o))
+            next.limiterGroups.push(bridge.limiterLinkGroup(o))
         }
+        if (JSON.stringify(next) !== JSON.stringify(layout)) layout = next
     }
-    function targetNoun(nd) { return nd.targetKind === targetAux ? "Auxiliary Output" : "Channel" }
-    function targetNounPlural(nd) { return nd.targetKind === targetAux ? "Auxiliary Outputs" : "Channels" }
+    property Connections layoutFollowsBridge: Connections {
+        target: bridge
+        function onStateChanged() { cs.readLayout() }
+    }
+    property Connections layoutFollowsLinks: Connections {
+        target: channelLinks
+        function onChanged() { cs.readLayout() }
+    }
+    Component.onCompleted: readLayout()
+
+    // A target's name. DSP channels are numbered inputs first, then outputs
+    function targetName(nd, t) {
+        if (nd.targetKind === targetAux) return auxName(t)
+        var wire = nd.targetKind === targetOutput ? layout.inputs + t : t
+        return layout.names[wire] || "Channel " + (wire + 1)
+    }
+    function namer(nd) { return function (t) { return cs.targetName(nd, t) } }
     function bandName(b) { return b >= 20 && b <= 23 ? "Crossover " + (b - 19) : "Band " + (b + 1) }
 
-    // Channels a target picker offers; an aux noun offers the slots holding
-    // an aux output on the device (a dimmable one for the level noun)
-    function targetChoices(nd, noun) {
+    // The slots an aux noun may name: those holding an aux output on the
+    // device (a dimmable one for the level noun)
+    function auxChoices(noun) {
         var list = []
-        if (nd.targetKind !== targetAux) {
-            for (var t = 0; t < nd.targetCount; t++) list.push(t)
-            return list
-        }
-        for (var s = 0; s < Math.min(nd.targetCount, slotCount); s++) {
+        for (var s = 0; s < slotCount; s++) {
             var ty = bindings[s].type
             if (noun === nounAuxLevel ? ty === typeAuxPwm : isAuxType(ty)) list.push(s)
         }
         return list
     }
+    // The aux output picker's entries; one that is gone keeps its own
+    function auxOptions(noun, targets) {
+        var list = auxChoices(noun), current = Channels.list(targets)
+        if (current.length > 0 && list.indexOf(current[0]) < 0) list = list.concat(current[0]).sort(function (a, b) { return a - b })
+        var opts = list.map(function (s) { return { value: 1 << s, text: cs.auxName(s) } })
+        return targets === 0 ? [{ value: 0, text: "Choose..." }].concat(opts) : opts
+    }
+    function bandOptions(noun, targets) {
+        return Channels.bands(layout, nounDesc(noun), noun, targets).map(function (b) { return { value: b, text: cs.bandName(b) } })
+    }
 
-    // Groups whose channel space matches what the noun targets
-    function compatibleGroups(noun) {
+    // The channels as a closed picker shows them, and in full
+    function channelSummary(noun, targets, band) {
         var nd = nounDesc(noun)
-        if (!isTargeted(nd)) return []
-        var wanted = nd.targetKind === targetBand ? targetDsp : nd.targetKind
-        var list = []
-        for (var g = 0; g < groupCount; g++)
-            if (groupConfigured(groups[g]) && groups[g].targetKind === wanted) list.push(g)
-        return list
+        return isTargeted(nd) ? Channels.summary(layout, nd, noun, band, targets, namer(nd)) : ""
     }
-    function memberList(mask) {
-        var list = []
-        for (var i = 0; i < 32; i++) if ((mask >>> i) & 1) list.push(i)
-        return list
-    }
-    function groupMenuLabel(g) {
-        var grp = groups[g]
-        if (!groupConfigured(grp)) return groupName(g) + " (empty)"
-        return groupName(g) + " (" + memberList(grp.memberMask).length + " ch)"
-    }
-
-    // The merged channel / group picker: channel t is t, group g is 1000 + g
-    function targetOptions(noun, rec, groupsAllowed) {
+    function channelNames(noun, targets, band) {
         var nd = nounDesc(noun)
-        var opts = [{ header: targetNounPlural(nd) }]
-        var ch = targetChoices(nd, noun)
-        for (var i = 0; i < ch.length; i++) opts.push({ value: ch[i], text: targetName(nd, ch[i]) })
-        var usable = groupsAllowed ? compatibleGroups(noun) : []
-        var grouped = (rec.flags & flagGroup) !== 0
-        if (usable.length > 0 || grouped) {
-            opts.push({ header: "Groups" })
-            for (var k = 0; k < usable.length; k++) opts.push({ value: 1000 + usable[k], text: groupMenuLabel(usable[k]) })
-            // A group since emptied or re-kinded still shows, or the picker
-            // would quietly retarget the record to a channel
-            if (grouped && usable.indexOf(rec.target) < 0)
-                opts.push({ value: 1000 + rec.target, text: groupMenuLabel(rec.target) })
-        }
-        return opts
+        return isTargeted(nd) ? Channels.list(Channels.moved(layout, nd, noun, band, targets)).map(namer(nd)).join(", ") : ""
     }
-    function targetValue(rec) { return (rec.flags & flagGroup) ? 1000 + rec.target : rec.target }
+    function collapsedNames(noun, targets, band) {
+        var nd = nounDesc(noun)
+        return isTargeted(nd) ? Channels.collapsedNames(layout, nd, noun, band, targets, namer(nd)) : ""
+    }
+    function isOneLink(rec) { return isTargeted(nounDesc(rec.noun)) && Channels.isOneLink(layout, nounDesc(rec.noun), rec.noun, rec.index, rec.targets) }
+    function inputsHideCrossover(rec) { return Channels.inputsHideCrossover(layout, nounDesc(rec.noun), rec.noun, rec.targets) }
+    // Why a record cannot be applied because of its channels, or ""
+    function channelProblem(rec) { return Channels.problem(layout, nounDesc(rec.noun), rec.noun, rec.index, rec.targets) }
+    // The first of a list that cannot be: "Action 2: choose at least one channel"
+    function listProblem(records, what) {
+        for (var i = 0; i < records.length; i++) {
+            var p = channelProblem(records[i])
+            if (p !== "") return what + " " + (i + 1) + ": " + p.charAt(0).toLowerCase() + p.substring(1)
+        }
+        return ""
+    }
+    // The device holds this record without a channel, which only a settings
+    // upgrade can leave behind. (An empty record has noun 0, which takes none.)
+    function storedWithoutChannels(rec) { return !!rec && rec.targets === 0 && isTargeted(nounDesc(rec.noun)) }
+    readonly property string noChannelsStored: "No channels are selected, so this does nothing. It used a channel group that was empty or did not fit."
+    readonly property string crossoverNeedsOutputs: "Crossover bands appear when only outputs are selected."
 
-    // PEQ bands 0-9 always; crossover bands 20-23 on outputs for frequency
-    // and bypass
-    function bandOptionsDsp(noun, dspCh) {
-        var bands = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-        if (dspCh >= bridge.numInputChannels && (noun === nounFilterFreq || noun === nounFilterBypass))
-            bands = bands.concat([20, 21, 22, 23])
-        return bands
-    }
-    // A group offers only the bands every member has
-    function bandOptions(noun, target, grouped) {
-        if (!grouped) return bandOptionsDsp(noun, target)
-        var members = groups[target] ? memberList(groups[target].memberMask) : []
-        if (members.length === 0) return bandOptionsDsp(noun, 0)
-        var common = bandOptionsDsp(noun, members[0])
-        for (var i = 1; i < members.length; i++) {
-            var s = bandOptionsDsp(noun, members[i])
-            common = common.filter(function (b) { return s.indexOf(b) >= 0 })
+    // The channels and band a record keeps when its function changes: {targets,
+    // index, dropped}, `dropped` saying what went. `rec` is null for a new one
+    function retarget(rec, noun) {
+        var nd = nounDesc(noun), old = rec ? nounDesc(rec.noun) : null
+        if (!nd) return { targets: 0, index: 0, dropped: "" }
+        var next = Channels.retarget(layout, rec ? rec.targets : 0, rec ? rec.index : 0, old, nd, noun)
+        if (nd.targetKind === targetAux) {
+            var choices = auxChoices(noun)
+            next.targets &= Channels.maskOf(choices)
+            if (next.targets === 0) next.targets = Channels.maskOf(choices.slice(0, 1))
         }
-        return common
+        var names = next.dropped.map(namer(old))
+        var gone = names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names.join("")
+        return { targets: next.targets, index: next.band,
+                 dropped: gone === "" ? "" : gone + " removed. " + nounName(noun) + " does not apply there." }
     }
-
-    // Retarget a record to a picker value (channel t or group 1000 + g)
-    function withTarget(rec, value, groupFlags) {
-        var r = copy(rec)
-        if (value >= 1000) { r.flags |= flagGroup; r.target = value - 1000 }
-        else { r.flags &= ~(groupFlags || flagGroup); r.target = value }
-        var nd = nounDesc(r.noun)
-        if (hasBand(nd)) {
-            var opts = bandOptions(r.noun, r.target, (r.flags & flagGroup) !== 0)
-            if (opts.indexOf(r.index) < 0) r.index = opts.length > 0 ? opts[0] : 0
-        }
-        return r
+    // The device refuses the flags about several channels on a single one
+    function withChannelFlags(rec) {
+        var nd = nounDesc(rec.noun), several = Channels.count(rec.targets) > 1
+        if (!(several && rec.action === actAdjust && nd && nd.kind === kindContinuous)) rec.flags &= ~flagMatchAbs
+        if (!(several && (rec.action === actIndEquals || rec.action === actIndAbove))) rec.flags &= ~flagRequireAll
+        return rec
     }
 
-    function groupChannelCount(kind) {
-        for (var n = 0; n < nouns.length; n++) {
-            var nd = nouns[n]
-            if (nd.actions === 0 || nd.targetCount === 0) continue
-            if (nd.targetKind === kind) return nd.targetCount
-            if (kind === targetDsp && nd.targetKind === targetBand) return nd.targetCount
-        }
-        return 0
+    // Holding the button is Repeat's and Hold's own, on the plain press; the
+    // device refuses either with another gesture, and Repeat with an action
+    // that does not step
+    function withPressRules(b) {
+        if (b.type !== typeButton) return b
+        if (b.action === actMomentary) b.event = eventPress
+        if (b.event !== eventPress || (b.action !== actInc && b.action !== actDec)) b.flags &= ~flagRepeat
+        return b
     }
-    function groupChannelName(kind, ch) { return targetName({ targetKind: kind, targetCount: 255 }, ch) }
+
+    // ── Display pages ──
+    function pageActive(p) { return !!p && (p.flags & dpageActive) !== 0 }
+    // The page's own label, or its channels and function when it has none
+    function pageSummary(p) {
+        if (p.label && Channels.drawsTitle(p.noun)) return p.label
+        var noun = nounName(p.noun, typeNone), nd = nounDesc(p.noun)
+        if (!isTargeted(nd)) return noun
+        return channelSummary(p.noun, p.targets, p.index) + " " + (hasBand(nd) ? bandName(p.index) + " " : "") + noun
+    }
+    // A page within a sentence: "page 2 (Sub Trim)" (macOS displayPageName)
+    function pageName(i) {
+        var p = display.pages ? display.pages[i] : null
+        return "page " + (i + 1) + (pageActive(p) ? " (" + pageSummary(p) + ")" : "")
+    }
+    function pageMenuLabel(i) {
+        var p = display.pages ? display.pages[i] : null
+        if (!p) return "Page " + (i + 1)
+        return pageActive(p) ? (i + 1) + ". " + pageSummary(p) : "Page " + (i + 1) + " (empty)"
+    }
+    // The title the panel draws for a page with no label of its own
+    function automaticPageLabel(p, model) {
+        var base = cat.pageLabels && cat.pageLabels[p.noun] ? cat.pageLabels[p.noun] : "?"
+        return Channels.pageLabel(layout, nounDesc(p.noun), p, base, Channels.displayColumns(model),
+                                  function (s) { return cs.names[s] || "" })
+    }
+    function drawsTitle(noun) { return Channels.drawsTitle(noun) }
 
     // ── Units ──
     function unitIsFixed(u) { return u === unitDb || u === unitQ || u === unitPercent || u === unitMs }
@@ -494,6 +517,7 @@ QtObject {
         case unitQ: return "Q"
         case unitPercent: return "%"
         case unitMs: case unitMsLog: return "ms"
+        case unitKbps: return "kbps"
         default: return ""
         }
     }
@@ -505,12 +529,13 @@ QtObject {
         case unitDb: return v.toFixed(1) + " dB"
         case unitMs: return v.toFixed(2) + " ms"
         case unitMsLog: return v.toFixed(0) + " ms"
+        case unitKbps: return v.toFixed(0) + " kbps"
         default: return v.toFixed(0)
         }
     }
     function unitWheelStep(u) {
         switch (u) {
-        case unitHz: case unitMsLog: return 10
+        case unitHz: case unitMsLog: case unitKbps: return 10
         case unitQ: case unitMs: return 0.1
         case unitPercent: return 1
         default: return 0.5
@@ -518,7 +543,7 @@ QtObject {
     }
     function unitDecimals(u) {
         switch (u) {
-        case unitHz: case unitPercent: case unitMsLog: return 0
+        case unitHz: case unitPercent: case unitMsLog: case unitKbps: return 0
         case unitQ: case unitMs: return 2
         default: return 1
         }
@@ -536,7 +561,7 @@ QtObject {
         if (mins === 0) return secs + " s"
         return secs === 0 ? mins + " min" : mins + " min " + secs + " s"
     }
-    // Macro step waits: 10 ms units
+    // Action waits: 10 ms units
     function fmtSeconds(s) {
         if (s < 60) return (s < 10 ? Number(s.toPrecision(2)) : Math.round(s)) + " s"
         var mins = s / 60
@@ -602,8 +627,10 @@ QtObject {
         return out
     }
     // Menu data for the function picker: CascadeMenu categories
-    function nounMenu(type, nounList) {
+    // (`usualFirst`: in the order automations are usually about)
+    function nounMenu(type, nounList, usualFirst) {
         var groupsFor = nounGroups(type, nounList), out = []
+        if (usualFirst) groupsFor = Automations.ordered(groupsFor)
         for (var g = 0; g < groupsFor.length; g++) {
             var opts = []
             for (var i = 0; i < groupsFor[g].nouns.length; i++) {
@@ -643,7 +670,7 @@ QtObject {
         return isAuxType(type) || (isIndicatorType(type) && (action === actIndEquals || action === actIndAbove))
     }
 
-    // Reset the operands for the binding's action and kind; target and band stay
+    // Reset the operands for the binding's action and kind; channels and band stay
     function defaultOperands(binding) {
         var b = copy(binding)
         var nd = nounDesc(b.noun)
@@ -671,40 +698,23 @@ QtObject {
             break
         }
         if (b.noun === nounPageValue) { b.value = 0; b.step = 0; b.rangeMin = 0; b.rangeMax = 0 }
-        return sanitizeGroupFlags(b)
-    }
-
-    // The firmware rejects a group flag left where it doesn't belong
-    function sanitizeGroupFlags(binding) {
-        var b = binding
-        if (!(b.flags & flagGroup)) { b.flags &= ~(flagLinkAbs | flagGroupAll); return b }
-        var usable = compatibleGroups(b.noun)
-        if (usable.length === 0 || b.action === actTrigger) {
-            b.flags &= ~(flagGroup | flagLinkAbs | flagGroupAll)
-            b.target = 0
-            return b
-        }
-        if (usable.indexOf(b.target) < 0) b.target = usable[0]
-        var nd = nounDesc(b.noun), kind = nd ? nd.kind : kindBool
-        if (!(b.action === actAdjust && kind === kindContinuous)) b.flags &= ~flagLinkAbs
-        if (!(b.action === actIndEquals || b.action === actIndAbove)) b.flags &= ~flagGroupAll
-        return b
+        return withPressRules(withChannelFlags(b))
     }
 
     // A remote button's operands for its action and kind; the learned code,
-    // target and band stay
+    // channels and band stay
     function defaultIrOperands(c) {
         var d = nounDesc(c.noun)
         var k = c.noun === nounPageValue ? 255 : (d ? d.kind : kindBool)
-        c.value = 0; c.step = 0; c.flags &= flagGroup
+        c.value = 0; c.step = 0; c.flags = 0
         if ((c.action === actInc || c.action === actDec) && k === kindEnum) c.step = 1
         if (c.action === actSet || c.action === actMomentary) {
             if (k === kindContinuous) c.value = d.max
             else if (k === kindBool) c.value = 1
         }
-        return c
+        return withChannelFlags(c)
     }
-    // A macro step's operands; only WRAP and GROUP are legal on a step
+    // A macro step's operands; only WRAP is legal on a step
     function defaultStepOperands(st) {
         var d = nounDesc(st.noun)
         var k = d ? d.kind : kindBool
@@ -714,8 +724,7 @@ QtObject {
             if (k === kindContinuous) st.value = d.max
             else if (k === kindBool) st.value = 1
         }
-        if (st.action === actTrigger || !isTargeted(d)) { st.flags &= ~flagGroup; st.target = 0 }
-        return st
+        return withChannelFlags(st)
     }
     readonly property var stepNouns: {
         var mask = 0, list = []
@@ -729,26 +738,41 @@ QtObject {
         var d = nounDesc(noun)
         return d ? macroStepActions.filter(function (a) { return (d.actions & (1 << a)) !== 0 }) : []
     }
+    function onFirstChannels(rec) {
+        var t = retarget(null, rec.noun)
+        rec.targets = t.targets
+        rec.index = t.index
+    }
     function newIrCommand() {
         var c = emptyIr()
         var vn = validNouns(typeIr)
         c.noun = vn.length > 0 ? vn[0] : nounUserVolume
+        onFirstChannels(c)
         c.action = defaultAction(typeIr, c.noun)
         return defaultIrOperands(c)
     }
     function newStep() {
         var st = emptyStep()
         st.noun = stepNouns.length > 0 ? stepNouns[0] : nounUserMute
+        onFirstChannels(st)
         var acts = stepActions(st.noun)
         st.action = acts.length > 0 ? acts[0] : actSet
         return defaultStepOperands(st)
     }
 
-    function withNoun(binding, noun) {
-        var b = copy(binding)
-        b.noun = noun; b.target = 0; b.index = 0
-        if (validActions(b.type, noun).indexOf(b.action) < 0) b.action = defaultAction(b.type, noun)
-        return defaultOperands(b)
+    // A record moved to another function, its channels kept where they fit:
+    // {rec, dropped}. `mode` is "binding", "ir" or "step"
+    function changedNoun(rec, noun, mode) {
+        var r = copy(rec), t = retarget(rec, noun)
+        r.noun = noun; r.targets = t.targets; r.index = t.index
+        if (mode === "step") {
+            var acts = stepActions(noun)
+            if (acts.indexOf(r.action) < 0) r.action = acts.length > 0 ? acts[0] : actSet
+            return { rec: defaultStepOperands(r), dropped: t.dropped }
+        }
+        var type = mode === "ir" ? typeIr : r.type
+        if (validActions(type, noun).indexOf(r.action) < 0) r.action = defaultAction(type, noun)
+        return { rec: mode === "ir" ? defaultIrOperands(r) : defaultOperands(r), dropped: t.dropped }
     }
     function withAction(binding, action) {
         var b = copy(binding)
@@ -777,6 +801,7 @@ QtObject {
         var vn = validNouns(type)
         b.noun = vn.length > 0 ? vn[0] : nounMasterVolume
         b.action = defaultAction(type, b.noun)
+        onFirstChannels(b)
         var td = typeDesc(type)
         var twoPin = !!td && td.pins >= 2
         var pins = freePins(slot, type, 0), a = csAvail(slot, type)
@@ -884,9 +909,7 @@ QtObject {
     function targetSuffix(rec) {
         var nd = nounDesc(rec.noun)
         if (!isTargeted(nd)) return ""
-        var s = " (" + ((rec.flags & flagGroup) ? groupName(rec.target) : targetName(nd, rec.target))
-        if (hasBand(nd)) s += ", " + bandName(rec.index)
-        return s + ")"
+        return " (" + channelSummary(rec.noun, rec.targets, rec.index) + (hasBand(nd) ? ", " + bandName(rec.index) : "") + ")"
     }
     function displayModelName(model) {
         switch (model) {
@@ -935,15 +958,15 @@ QtObject {
         case actStep: return "Turn to move through the pages on screen."
         case actInc: return press + " to show the next page."
         case actDec: return press + " to show the previous page."
-        case actSet: return press + " to show a set page."
-        case actIndEquals: return "Lights while a set page is on screen."
+        case actSet: return press + " to show " + pageName(b.value) + "."
+        case actIndEquals: return "Lights while " + pageName(b.value) + " is on screen."
         default: return ""
         }
     }
     function actionPhrase(b) {
         if (b.type === typeIr) return "Receives commands from an IR remote."
         if (isAuxType(b.type)) {
-            var boots = (b.extras & auxBootSaved) ? "comes back as last saved"
+            var boots = (b.extras & auxBootSaved) ? "comes back as you left it"
                       : (b.extras & auxBootOn) ? "starts on" : "starts off"
             return (b.type === typeAuxPwm ? "Dimmable output" : "On/off output") + " on GPIO " + b.gpio0 + ", " + boots + "."
         }
@@ -992,7 +1015,7 @@ QtObject {
             switch (c.action) {
             case actInc: return "Show the next page"
             case actDec: return "Show the previous page"
-            case actSet: return "Show a set page"
+            case actSet: return "Show " + pageName(c.value)
             default: return "Show Page"
             }
         }
@@ -1017,8 +1040,7 @@ QtObject {
     }
     function macroStepSummary(st) {
         var noun = nounName(st.noun, typeButton)
-        var nd = nounDesc(st.noun)
-        var target = isTargeted(nd) ? " (" + ((st.flags & flagGroup) ? groupName(st.target) : targetName(nd, st.target)) + ")" : ""
+        var target = targetSuffix(st)
         var wait = st.preDelay === 0 ? "" : "After " + fmtSeconds(st.preDelay / 100) + ", "
         var verb
         switch (st.action) {
@@ -1034,6 +1056,33 @@ QtObject {
         default: verb = noun
         }
         return wait === "" ? verb.charAt(0).toUpperCase() + verb.substring(1) : wait + verb
+    }
+
+    // ── Automations ──
+    // An automation is a macro (its actions) plus the trigger with the same
+    // number (what starts it, and what it checks)
+    readonly property var watchNouns: {
+        var list = []
+        for (var n = 0; n < nouns.length; n++) if (nouns[n].watchable && offered(n)) list.push(n)
+        return list
+    }
+    function newTerm(noun) {
+        var t = retarget(null, noun)
+        return Automations.newTerm(noun, nounDesc(noun), t.targets, t.index)
+    }
+    // "S/PDIF Format is DTS", "Input Signal Level is below -45.0 dB"
+    function termSummary(t) {
+        var nd = nounDesc(t.noun), kind = nd ? nd.kind : kindBool
+        var name = nounName(t.noun, typeLed), where = targetSuffix(t)
+        if (kind === kindBool) {
+            // "Bluetooth Connected is Connected" says it twice
+            var on = " " + boolLabel(t.noun, true)
+            if (name.slice(-on.length) === on) name = name.slice(0, -on.length)
+            return name + where + " is " + boolLabel(t.noun, Automations.boolState(t)).toLowerCase()
+        }
+        if (kind === kindEnum)
+            return name + where + " is " + (t.op === Automations.OP_NE ? "not " : "") + enumValueLabel(t.noun, t.value)
+        return name + where + " is " + (t.op === Automations.OP_LT ? "below" : "at least") + " " + fmtUnit(decodeValue(t.value, nd.unit), nd.unit)
     }
 
     function statusMessage(code) { return controlSurfaces.statusMessage(code) }

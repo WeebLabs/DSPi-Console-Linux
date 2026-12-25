@@ -163,7 +163,7 @@ fn ok_bodies_decode() {
     assert_eq!(auth.session, 12);
     assert_eq!(auth.role, Role::Control);
     let policy = auth.policy.unwrap();
-    assert_eq!(policy.denied_commands(), vec![(0x0130, Direction::Set), (0x0230, Direction::Set)]);
+    assert_eq!(policy.denied_commands(), vec![(0x0130, Direction::Set), (0x0231, Direction::Set)]);
     assert_eq!(policy.denied, Some(vec![]));
 
     let list: DeviceListBody = ok_body("device_list_ok.json");
@@ -172,7 +172,7 @@ fn ok_bodies_decode() {
     assert!(d.speaks_paged());
     assert_eq!(d.state, Some(DeviceState::Online));
     assert_eq!(d.link, Some(LinkKind::Usb));
-    assert_eq!(d.wire_version, Some(32));
+    assert_eq!(d.wire_version, Some(42));
 
     let clients: AuthListBody = ok_body("auth_list_ok.json");
     assert_eq!(clients.clients.len(), 2);
@@ -251,13 +251,13 @@ fn the_device_captures_decode() {
     assert_eq!(p.beta.map(u64::from), capture["platform"]["fw_beta"].as_u64());
     assert_eq!(p.outputs as u64, num(&capture["platform"], "outputs"));
 
-    let bulk = read("device/bulk_v32.bin");
+    let bulk = read("device/bulk_v42.bin");
     assert_eq!(bulk.len() as u64, num(&capture["bulk"], "size"));
     assert_eq!(bulk[0] as u64, num(&capture["bulk"], "wire_version"));
 
     // peaks[num_channels] u16, cpu0 u8, cpu1 u8, clip_flags u32,
     // active_input_channels u8.
-    let status = read("device/status_wvalue9.bin");
+    let status = read("device/levels.bin");
     let s = &capture["status"];
     assert_eq!(status.len() as u64, num(s, "size"));
     let channels = num(&capture["bulk"], "num_channels") as usize;

@@ -17,21 +17,26 @@
 //! - [`store`] / [`secret`]: control tokens (Secret Service, else a 0600 file)
 //!   and the records of adopted devices.
 //! - [`discovery`]: DISCOVER rounds and mDNS; [`controller`]: routes, the
-//!   selected Wi-Fi device, and USB↔Wi-Fi failover.
+//!   device the core is on over Wi-Fi or Bluetooth, moves between the two,
+//!   automatic connects, and a board waited for ([`sleep`]).
 //! - [`ffi`]: the C ABI (`dspi_wifi_*`, `dspi_radio_*`).
 //!
 //! Tokens and passphrases are never logged: requests print with the token
 //! hidden, and nothing here formats a token or key into a message.
 
 pub mod adoption;
+pub mod carrier;
 pub mod clock;
 pub mod controller;
 pub mod discovery;
 pub mod engine;
 pub mod ffi;
+pub mod inputs;
 pub mod link;
 pub mod radio;
 pub mod secret;
+pub mod sleep;
+pub mod sources;
 pub mod store;
 pub mod telemetry;
 pub mod transport;

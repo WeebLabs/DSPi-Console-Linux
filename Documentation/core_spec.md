@@ -338,7 +338,7 @@ All constants are `#define`s in the C header. The most important ones for GUI de
 
 ### Status codes
 
-**Flash operations** (`dspi_save_params`, `dspi_load_params`, `dspi_factory_reset`):
+**Flash operations** (`dspi_factory_reset`, the `loadParams` job):
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
@@ -347,7 +347,7 @@ All constants are `#define`s in the C header. The most important ones for GUI de
 | `FLASH_ERR_NO_DATA` | 2 | No saved data found |
 | `FLASH_ERR_CRC` | 3 | CRC check failed |
 
-**Preset operations** (`dspi_save_preset`, `dspi_load_preset`, `dspi_delete_preset`):
+**Preset operations** (the `status` of the preset jobs, see [Preset Management](#19-preset-management)):
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
@@ -408,6 +408,8 @@ Opens and claims the USB device with the given serial number (NUL-terminated C s
 **On Linux:** Automatically calls `set_auto_detach_kernel_driver(true)` to handle kernel driver conflicts.
 
 **After connecting**, call `dspi_fetch_all` to populate the state.
+
+Both hold the core while they work (a third of a second, seconds for a board that is still starting). The app does not call them: it connects with the `connect` job below.
 
 ### `dspi_disconnect`
 
@@ -490,8 +492,8 @@ After this call, `dspi_get_state` returns fully populated state.
 
 **When to call:**
 - After `dspi_select_device` succeeds
-- After `dspi_load_preset` (called automatically by the library)
-- After `dspi_load_params` (called automatically by the library)
+- After a preset load (done by the job)
+- After a `loadParams` job (done by the job)
 - After `dspi_factory_reset` (called automatically by the library)
 
 ### `dspi_fetch_status`
@@ -832,34 +834,31 @@ Fetches the channel name from the device and writes it as a NUL-terminated strin
 
 The firmware supports 10 preset slots (0–9). Each preset stores the complete DSP configuration.
 
-### `dspi_save_preset`
+### Save, load, copy, delete, undo: jobs
+
+Operations that keep the device busy (preset save, load, copy, delete and undo, reset sound, imports, pin moves, settings undo, a full reload) run off the GUI thread as jobs (`core/src/jobs.rs`):
 
 ```c
-uint8_t dspi_save_preset(struct FfiCore *core, uint8_t slot);
+struct FfiJob *dspi_job_start(struct FfiCore *core, const char *op);   // GUI thread; JSON, e.g. {"op":"savePreset","slot":2}
+void dspi_job_run(const struct FfiJob *job);                           // worker thread: the device I/O, without the core's lock
+float dspi_job_progress(const struct FfiJob *job);                     // any thread, 0..1 during an import
+uint32_t dspi_job_finish(struct FfiCore *core, const struct FfiJob *job); // GUI thread: 1 adopted, 0 run it again first
+uint32_t dspi_job_result(const struct FfiJob *job, char *buf, uint32_t len); // JSON: status, texts, gone, relinked
+void dspi_job_free(struct FfiJob *job);
 ```
 
-Save the current device configuration to a preset slot. Returns a preset status code (see [Constants](#6-constants)). On success (`PRESET_OK`), updates `state.active_preset_slot` and sets the slot's bit in `state.preset_occupied`.
+One job at a time. The app queues them in `qt/src/DeviceOperations.cpp`.
 
-### `dspi_load_preset`
+### Connect: a job of its own
 
-```c
-uint8_t dspi_load_preset(struct FfiCore *core, uint8_t slot);
-```
+`{"op":"connect","serial":"…"}` opens a USB board and reads it, `{"op":"fetch"}` reads the board in use (a hub's or a wireless one). `DSPiBridge` runs these itself, beside the queue (`openBoard`, `runLoad`, `loaded`):
 
-Load a preset from a slot. On success, the library:
-1. Updates `state.active_preset_slot`
-2. Waits 10ms for firmware mute period
-3. Calls `fetch_all` internally to refresh all state
-
-**This is a blocking call** that takes at least 10ms plus USB transfer time.
-
-### `dspi_delete_preset`
-
-```c
-uint8_t dspi_delete_preset(struct FfiCore *core, uint8_t slot);
-```
-
-Delete a preset from a slot. On success, clears the slot's bit in `state.preset_occupied`.
+- `dspi_job_start` closes the last board and empties the state at once, so nothing of it is left to show. `dspi_job_finish` puts the new board and its state in the core.
+- The newest start wins. Finish an older connect job too: a board it opened may be kept for sharing.
+- The result has `open` (false: not opened, or gone again), `left` (it is not plugged in any more) and `gone` (another board was chosen meanwhile). A board that DSPi Link already holds open is only read, and has no `open`.
+- `dspi_wanted_device` names a USB board picked through DSPi Link or given back by the wireless link: the app connects to it.
+- `dspi_cancel_connect` ends an opening early. Call it before waiting for workers when quitting.
+- `dspi_poll_hotplug` reports arrivals and departures; the app opens a returning board.
 
 ### `dspi_set_preset_name`
 
@@ -913,22 +912,6 @@ When `true`, saving a preset also stores the current pin configuration. When loa
 ## 20. Flash Storage
 
 These are the **legacy** save/load functions that store a single configuration in flash (not a preset slot). They predate the preset system.
-
-### `dspi_save_params`
-
-```c
-uint8_t dspi_save_params(struct FfiCore *core);
-```
-
-Save current parameters to flash. Returns a flash status code. Does **not** call `fetch_all` afterward.
-
-### `dspi_load_params`
-
-```c
-uint8_t dspi_load_params(struct FfiCore *core);
-```
-
-Load parameters from flash. On success (`FLASH_OK`), calls `fetch_all` internally to refresh state.
 
 ### `dspi_factory_reset`
 
@@ -1187,7 +1170,7 @@ The core instance is protected by an internal **Mutex**. Every FFI function lock
 
 All three can safely share the same core pointer. The mutex ensures correctness.
 
-**Do not call blocking FFI functions from the GUI thread** if you need smooth 60fps rendering. Specifically, `dspi_load_preset` blocks for at least 10ms. Consider running it on a worker thread.
+**Do not call blocking FFI functions from the GUI thread** if you need smooth 60fps rendering. The long ones are jobs (`dspi_job_*`).
 
 ---
 
@@ -1267,8 +1250,8 @@ After `dspi_fetch_all`, check `state.platform_id` to determine the hardware plat
 1. core = dspi_core_new()
 2. Register hot-plug callback:  dspi_set_hotplug_callback(core, ...)
 3. Scan for devices:            dspi_scan_devices(core, ...)
-4. If device found:             dspi_select_device(core, serial)
-5. Fetch everything:            dspi_fetch_all(core)
+4. If device found:             job = dspi_job_start(core, {"op":"connect","serial":…})
+5. Worker: dspi_job_run(job);   GUI thread: dspi_job_finish(core, job)
 6. Read state:                  state = dspi_get_state(core)
 7. Populate UI from state fields
 8. Start 60ms status poll timer
@@ -1300,12 +1283,11 @@ User changes band 0 on channel 0 to: Peaking, 1kHz, Q=1.41, -3 dB
 ### User loads a preset
 
 ```
-uint8_t status = dspi_load_preset(core, slot);
-if (status == PRESET_OK) {
-    // State is already refreshed internally
-    state = dspi_get_state(core);
-    refreshEntireUI(state);
-}
+job = dspi_job_start(core, "{\"op\":\"loadPreset\",\"slot\":2}");
+worker: dspi_job_run(job);
+GUI thread, when it is done:
+while (!dspi_job_finish(core, job)) worker: dspi_job_run(job);
+read dspi_job_result(job), dspi_job_free(job), refreshEntireUI(dspi_get_state(core));
 ```
 
 ### Device unplugged
@@ -1345,7 +1327,7 @@ All Rust source files are in `core/src/`. Here is what each file contains and wh
 | **`device.rs`** | `DeviceManager` struct handling device enumeration by VID/PID, serial-based selection, `poll_changes()` for hot-plug, auto-reconnect logic. | Exposed via `dspi_scan_devices`, `dspi_select_device`, `dspi_disconnect`, `dspi_is_connected`, `dspi_poll_hotplug`. |
 | **`state.rs`** | `DspState` struct with all cached parameters, `apply_bulk_params()` method, `platform_name()` and `pdm_output_index()` helpers. | Exposed via `dspi_get_state`. This is how you read all device state. |
 | **`commands.rs`** | All `set_*` and `fetch_*` command methods on `DspiCore`: EQ, preamp, bypass, delay, loudness (3 params), crossfeed (5 params), matrix route, output enable/gain/mute/delay, core1 mode/conflict, pin config, channel names, flash save/load/reset, clip clear. | Every `dspi_set_*` and `dspi_fetch_*` FFI function calls into here. |
-| **`preset.rs`** | Preset `save_preset`, `load_preset`, `delete_preset`, name get/set, directory, startup mode, include-pins, active preset. Includes the 10ms sleep after load. | Exposed via `dspi_save_preset`, `dspi_load_preset`, etc. |
+| **`preset.rs`** | Preset `save_preset`, `load_preset`, `delete_preset`, name get/set, directory, startup mode, include-pins, active preset. Includes the 10ms sleep after load. | Saves, loads, copies and deletes run through `jobs.rs`. |
 | **`lib.rs`** | `DspiCore` struct definition, `FfiCore` mutex wrapper, all 40+ `extern "C"` FFI functions, hot-plug callback type, `with_core` / `with_core_const` helpers. | This is the entire public API surface. Every function listed in this document is defined here. |
 
 ### Dependency graph (simplified)
@@ -1452,9 +1434,8 @@ lib.rs  (FFI layer, DspiCore struct)
 ### Presets
 | Function | Signature | Returns |
 |----------|-----------|---------|
-| `dspi_save_preset` | `(*core, slot) → u8` | Status code |
-| `dspi_load_preset` | `(*core, slot) → u8` | Status code |
-| `dspi_delete_preset` | `(*core, slot) → u8` | Status code |
+| `dspi_job_start` | `(*core, *json) → *FfiJob` | Null: no board, nothing to do |
+| `dspi_job_run` / `_progress` / `_finish` / `_result` / `_free` | see above | |
 | `dspi_set_preset_name` | `(*core, slot, *name) → bool` | Success |
 | `dspi_get_preset_name` | `(*core, slot, *buf, len) → bool` | Success |
 | `dspi_get_preset_directory` | `(*core, *PresetDirectory) → bool` | Success |
@@ -1464,8 +1445,6 @@ lib.rs  (FFI layer, DspiCore struct)
 ### Flash Storage
 | Function | Signature | Returns |
 |----------|-----------|---------|
-| `dspi_save_params` | `(*core) → u8` | Flash status |
-| `dspi_load_params` | `(*core) → u8` | Flash status |
 | `dspi_factory_reset` | `(*core) → u8` | Flash status |
 
 ### Core 1

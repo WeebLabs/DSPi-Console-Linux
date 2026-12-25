@@ -639,6 +639,15 @@ impl Sharing {
         Plan { want: own, push, epoch: self.epoch }
     }
 
+    /// The averaging time the device runs for `own` or for the configuration
+    /// we follow: its bins are averaged here with the time it averages its
+    /// bands with, clamped or chosen by another console (macOS
+    /// `adoptedAvgMs`, `want = f.config`).
+    pub(crate) fn bin_avg_ms(&self, own: &RtaConfig) -> u16 {
+        let shown = self.following.unwrap_or(*own);
+        self.device.filter(|d| d.matches(&shown)).unwrap_or(shown).avg_ms
+    }
+
     /// Whether this tick's status read should read the config back too:
     /// once the device announces its configurations, only to tell a refused
     /// push from one still being applied.
@@ -1085,9 +1094,7 @@ impl Poller {
             let routed_before = sh.device.is_some_and(|d| d.matches(&sh.following.unwrap_or(own)));
             (sh.plan(own), routed_before)
         };
-        // Bin averaging is local: always ours, even while following
-        let mut want = plan.want;
-        want.avg_ms = own.avg_ms;
+        let want = plan.want;
         if self.last_tap != Some(want.tap) {
             // A new tap: nothing held belongs to it
             self.last_tap = Some(want.tap);
@@ -1194,7 +1201,8 @@ impl Poller {
                 frame = self.read_bins(len).ok().and_then(|b| BinFrame::parse(&b));
             }
             if let Some(f) = frame.filter(|f| f.channel as u32 == want.mask.trailing_zeros()) {
-                self.bin_avg.add(&f, &caps, want.avg_ms, now);
+                let avg_ms = self.hub.sharing.lock().unwrap().bin_avg_ms(&own);
+                self.bin_avg.add(&f, &caps, avg_ms, now);
             }
         } else if !(req.wants_bins && single && routed) {
             self.bin_avg.reset();
@@ -1283,6 +1291,22 @@ mod tests {
         let p = sh.plan(own);
         sh.read_back(device, own, p.epoch);
         p.push
+    }
+
+    #[test]
+    fn bins_are_averaged_with_the_time_the_device_runs() {
+        let mut sh = Sharing::default();
+        let own = cfg(1);
+        sh.plan(own);
+        assert_eq!(sh.bin_avg_ms(&own), 300);
+        // Clamped by the device
+        sh.read_back(RtaConfig { avg_ms: 250, ..own }, own, sh.epoch);
+        assert_eq!(sh.bin_avg_ms(&own), 250);
+        // Another console's selection, and then only its averaging
+        sh.announced(RtaConfig { avg_ms: 1000, ..cfg(2) }, false);
+        assert_eq!(sh.bin_avg_ms(&own), 1000);
+        sh.announced(RtaConfig { avg_ms: 50, ..cfg(2) }, false);
+        assert_eq!(sh.bin_avg_ms(&own), 50);
     }
 
     #[test]

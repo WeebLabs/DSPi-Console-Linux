@@ -3,39 +3,38 @@ import QtQuick.Controls 2.15
 import "../components"
 
 // Settings > Inputs: the Bluetooth input (macOS BluetoothInputSection). Its
-// switches are edited as a draft (kept in the settings context, so a device
-// switch asks about it) and written with Apply; Revert drops the draft. The
+// switches are edited as a draft (kept by `wifi`, so a device switch asks
+// about it) and written with Apply; Revert drops the draft. The
 // live status follows the device's Bluetooth notifications. Changes go over
 // USB only.
 SettingsSection {
     id: section
-    property var ctx
     readonly property var copy: wifi.strings.bluetooth || ({})
-    readonly property var reply: wifi.bluetooth
+    readonly property var reply: wifi.inputs
     readonly property var stored: reply.ok === true ? reply.config : null
     readonly property var live: reply.ok === true && reply.live ? reply.live : ({})
     readonly property var op: wifi.op
     readonly property bool busy: op.running === true
     readonly property var result: op.result || ({})
-    readonly property bool readOnly: bridge.onWifi || bridge.isRemote
+    readonly property bool readOnly: bridge.onWireless || bridge.isRemote
     readonly property bool locked: readOnly || busy
     readonly property bool isInputSource: bridge.hardware.inputSource === 7
     readonly property bool sinkHeld: isInputSource && !!stored && stored.sink === true
     readonly property int storedBits: stored ? stored.raw : 0
-    readonly property int draftBits: ctx && ctx.btDraft >= 0 ? ctx.btDraft : storedBits
+    readonly property int draftBits: wifi.bluetoothEdits >= 0 ? wifi.bluetoothEdits : storedBits
     readonly property bool dirty: !!stored && draftBits !== storedBits
     function bit(b) { return (draftBits & b) !== 0 }
     function edit(b, on) {
-        if (!ctx) return
-        ctx.btStored = storedBits
-        ctx.btDraft = on ? (draftBits | b) : (draftBits & ~b)
+        var bits = on ? (draftBits | b) : (draftBits & ~b)
+        wifi.bluetoothEdits = bits === storedBits ? -1 : bits
         applyStatus = ""
     }
-    // Firmware with the Auto Switch bit (control-surface caps 23), or a
-    // device that already has it on
-    readonly property bool autoSwitchSupported: (controlSurfaces.model.capsVersion || 0) >= 23 || (!!stored && stored.auto_switch === true)
+    // Firmware without RADIO.WL_SOURCES: nothing here can be changed
+    readonly property bool needsUpdate: reply.needs_update === true
     property string applyStatus: ""
     property bool applyError: false
+    // The device has the switches but not yet in flash
+    readonly property bool saving: reply.queued === true
     property bool pairingsForgotten: false
 
     readonly property color secondary: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
@@ -44,30 +43,21 @@ SettingsSection {
 
     title: "Bluetooth Input"
     icon: "radiowaves"
-    footnote: copy.footer || ""
+    footnote: needsUpdate ? "" : copy.footer || ""
 
-    Component.onCompleted: wifi.refreshBluetooth()
-    onStoredBitsChanged: {
-        if (!ctx) return
-        ctx.btStored = storedBits
-        // The device now holds what was drafted
-        if (ctx.btDraft === storedBits) ctx.btDraft = -1
-    }
+    Component.onCompleted: wifi.refreshInputs()
     Connections {
         target: wifi
-        function onBluetoothChanged() {
-            // Another board: its draft went with it
-            if (wifi.bluetooth.ok === undefined) { if (section.ctx) section.ctx.btDraft = -1; wifi.refreshBluetooth() }
+        function onInputsChanged() {
+            // Another board
+            if (wifi.inputs.ok === undefined) wifi.refreshInputs()
         }
         function onOpFinished(name, result) {
             if (name === "set_bt_config") {
                 section.applyError = result.ok !== true
                 section.applyStatus = result.ok === true ? (wifi.strings.saved || "Saved to the device")
                     : (result.bluetooth_message || (result.error ? (result.error.line || result.error.message) : ""))
-                if (result.ok === true && section.ctx) section.ctx.btDraft = -1
             } else if (name === "forget_pairings" || name === "reset_wireless") {
-                // A confirmed reset replaces unapplied edits (macOS)
-                if (result.ok === true && section.ctx) section.ctx.btDraft = -1
                 section.pairingsForgotten = name === "forget_pairings" && result.ok === true
             }
         }
@@ -102,12 +92,21 @@ SettingsSection {
     }
 
     WiredOnlyCaption {
-        visible: section.readOnly
+        visible: section.readOnly && !section.needsUpdate
         text: section.copy.usb_only_caption || "Connect over USB to change these settings."
+    }
+
+    SettingsRow {
+        visible: section.needsUpdate
+        title: section.copy.update_title || ""
+        detail: section.copy.update_note || ""
+        icon: "arrow-down-circle"
+        iconAlways: true
     }
 
     // ── Enable ──
     DraftRow {
+        visible: !section.needsUpdate
         title: "Enable Bluetooth Input"
         detail: section.copy.enable_caption || ""
         icon: "power"
@@ -145,21 +144,21 @@ SettingsSection {
 
     // ── Switches under the input ──
     DraftRow {
-        visible: section.bit(0x01)
+        visible: section.bit(0x01) && section.reply.scan_modes_supported !== false
         title: "Discoverable"
         detail: "Devices nearby can find this DSPi to pair."
         icon: "eye"
         mask: 0x02
     }
     DraftRow {
-        visible: section.bit(0x01)
+        visible: section.bit(0x01) && section.reply.scan_modes_supported !== false
         title: "Connectable"
         detail: "Paired devices can connect."
         icon: "link"
         mask: 0x04
     }
     DraftRow {
-        visible: section.bit(0x01) && section.autoSwitchSupported
+        visible: section.bit(0x01) && section.reply.auto_switch_supported === true
         title: "Auto Switch"
         detail: section.copy.auto_switch_detail || ""
         icon: "swap"
@@ -169,7 +168,7 @@ SettingsSection {
     // ── Pairings ──
     SettingsRow {
         readonly property int bonds: section.live.bonds || 0
-        visible: section.bit(0x01) || bonds > 0
+        visible: !section.needsUpdate && (section.bit(0x01) || bonds > 0)
         title: "Paired Devices"
         icon: "bluetooth"
         iconAlways: true
@@ -213,6 +212,7 @@ SettingsSection {
 
     // ── Apply / Revert ──
     Item {
+        visible: !section.needsUpdate
         width: parent ? parent.width : 400
         height: 42
         Rectangle { x: 14; width: parent.width - 14; height: 1; color: Qt.rgba(1, 1, 1, 0.07) }
@@ -220,15 +220,15 @@ SettingsSection {
             x: 14
             width: parent.width - buttons.width - 40
             anchors.verticalCenter: parent.verticalCenter
-            visible: section.applyStatus !== "" && !section.dirty
+            visible: section.applyStatus !== "" && !section.dirty && !(section.saving && !section.applyError)
             text: section.applyStatus
             error: section.applyError
         }
         Text {
             x: 14
             anchors.verticalCenter: parent.verticalCenter
-            visible: section.dirty
-            text: "Unapplied changes"
+            visible: section.dirty || (section.saving && !section.applyError)
+            text: section.dirty ? "Unapplied changes" : section.copy.saving || ""
             font.pixelSize: 12
             color: section.secondary
         }
@@ -249,13 +249,15 @@ SettingsSection {
                 text: "Revert"
                 font.pixelSize: 13
                 readonly property bool usable: section.dirty && !section.busy
-                color: usable ? (isMacOS ? MacColors.accent : "#3a96ff") : Qt.rgba(1, 1, 1, 0.3)
+                color: usable ? (isMacOS ? MacColors.accent : btRevert.containsMouse ? "#6cb0ff" : "#3a96ff") : Qt.rgba(1, 1, 1, 0.3)
                 MouseArea {
+                    id: btRevert
                     anchors.fill: parent
                     anchors.margins: -4
                     enabled: parent.usable
+                    hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: { if (section.ctx) section.ctx.btDraft = -1; section.applyStatus = "" }
+                    onClicked: { wifi.bluetoothEdits = -1; section.applyStatus = "" }
                 }
             }
             HelpButton {

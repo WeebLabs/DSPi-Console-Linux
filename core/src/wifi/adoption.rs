@@ -18,12 +18,15 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::radio::{
-    bluetooth, commit_security, country_code, replies, validate_join, ControlConfig, ErrorKind, Failure, JoinReason, JoinStage, JoinState,
+    bluetooth, commit_security, replies, validate_join, ControlConfig, Country, ErrorKind, Failure, JoinReason, JoinStage, JoinState,
     RadioSnapshot, ScanEntry, ScanStatus, Security, TokenState, WifiStatus,
 };
-use super::store::{new_token, RecordStore, TokenBackend, WifiRecord};
+use super::sources::{self, Sources, VbanName};
+use super::store::{new_token, RecordStore, StoreError, TokenBackend, WifiRecord};
+use crate::ble::{records::BleRecords, UsbFacts};
 use crate::registry::{vc, VendorCommand};
 use crate::transport::{Device, VcStatus};
+use crate::types::{WIRELESS_SOURCE_BLUETOOTH, WIRELESS_SOURCE_VBAN};
 
 /// Every wait and poll. Tests pass short ones.
 #[derive(Debug, Clone)]
@@ -80,7 +83,18 @@ pub struct Radio<'a> {
     pub dev: &'a Device,
     pub tokens: &'a dyn TokenBackend,
     pub records: &'a RecordStore,
+    /// Which boards have Bluetooth control on.
+    pub ble: &'a BleRecords,
     pub timing: Timing,
+}
+
+/// One read of the radio's inputs (`Radio::read_inputs`).
+#[derive(Debug, Default)]
+pub struct InputsReading {
+    pub needs_update: bool,
+    pub sources: Option<Sources>,
+    pub live: Option<bluetooth::Live>,
+    pub vban_name: Option<VbanName>,
 }
 
 impl Radio<'_> {
@@ -118,10 +132,10 @@ impl Radio<'_> {
 
     /// RADIO.PRESENCE gate: a radio build with a radio fitted.
     pub fn ensure_radio(&self) -> Result<()> {
-        if self.dev.implements(&vc::RADIO::WIFI_STATUS) == Some(false) || !super::radio::radio_present(self.dev) {
-            return Err(Failure::of(ErrorKind::RadioAbsent));
+        if self.dev.implements(&vc::RADIO::WIFI_STATUS) != Some(false) && super::radio::radio_presence(self.dev).map_err(failure)? {
+            return Ok(());
         }
-        Ok(())
+        Err(Failure::of(ErrorKind::RadioAbsent))
     }
 
     pub fn wifi_status(&self) -> Result<WifiStatus> {
@@ -130,10 +144,6 @@ impl Radio<'_> {
 
     pub fn control_config(&self) -> Result<ControlConfig> {
         ControlConfig::decode(&self.read(&vc::RADIO::CTRL_CONFIG, ControlConfig::LEN)?).ok_or_else(|| failure(VcStatus::VcLength))
-    }
-
-    fn has_token(&self, serial: &str) -> bool {
-        matches!(self.tokens.get(serial), Ok(Some(_)))
     }
 
     /// Everything the Wireless page shows (GETs only).
@@ -149,18 +159,22 @@ impl Radio<'_> {
         let enabled = self.dev.get_len(&vc::RADIO::WIFI_ENABLE, 0, 1).ok().and_then(|d| d.first().map(|&b| b != 0)).unwrap_or(wifi.enabled());
         let token_state = if !ctrl.token_provisioned() {
             TokenState::NotSet
-        } else if self.has_token(&serial) {
-            TokenState::SetOnThisComputer
         } else {
-            TokenState::SetByAnotherComputer
+            match self.tokens.get(&serial) {
+                Ok(Some(_)) => TokenState::SetOnThisComputer,
+                Err(StoreError::Locked) => TokenState::KeyringLocked,
+                _ => TokenState::SetByAnotherComputer,
+            }
         };
         let joined = wifi.state == JoinState::Joined;
+        let ble = if self.dev.implements(&vc::RADIO::BLE_STATUS) == Some(false) { None } else { self.dev.get(&vc::RADIO::BLE_STATUS, 0).ok() };
         Ok(RadioSnapshot {
             serial,
             mac,
             wifi_state: wifi.state,
             wifi_reason: wifi.reason,
             wifi_enabled: enabled,
+            key_stored: ssid.is_some() && wifi.key_stored(),
             ssid,
             rssi: joined.then_some(wifi.rssi),
             channel: joined.then_some(wifi.channel),
@@ -175,6 +189,11 @@ impl Radio<'_> {
             open_mode: ctrl.open_stored(),
             open_mode_live: ctrl.open_live(),
             write_pending: wifi.write_pending() || ctrl.write_pending(),
+            country: self.dev.get(&vc::RADIO::WIFI_COUNTRY, 0).ok().and_then(|d| Country::decode(&d)),
+            ble_supported: ble.is_some(),
+            ble_enabled: ctrl.ble_stored(),
+            ble_live: ctrl.ble_live(),
+            ble_address: ble.and_then(|b| UsbFacts::parse(&[ctrl.bits], &b)).and_then(|f| f.address),
         })
     }
 
@@ -246,21 +265,18 @@ impl Radio<'_> {
 
     /// Send a network and wait for the join and an address. The password goes
     /// to the device and is wiped here.
-    pub fn join(&self, ssid: &str, password: &str, security: Security, country: Option<&str>, progress: &dyn Fn(JoinStage)) -> Result<RadioSnapshot> {
-        if let Some(k) = validate_join(ssid, password, security, country) {
+    pub fn join(&self, ssid: &str, password: &str, security: Security, progress: &dyn Fn(JoinStage)) -> Result<RadioSnapshot> {
+        if let Some(k) = validate_join(ssid, password, security) {
             return Err(Failure::of(k));
         }
-        let commit = commit_security(security, password);
-        let cc = country_code(country);
-        let mut key: Vec<u8> = if commit == Security::Open { Vec::new() } else { password.as_bytes().to_vec() };
+        let mut key: Vec<u8> = if security == Security::Open { Vec::new() } else { password.as_bytes().to_vec() };
         let r = (|| {
             self.ensure_radio()?;
-            if let Some(cc) = &cc {
-                progress(JoinStage::SettingCountry);
-                self.write(&vc::RADIO::WIFI_COUNTRY, 0, cc.as_bytes())?;
-                self.wait_for_write(ErrorKind::TimedOut)?;
-            }
             progress(JoinStage::SendingNetwork);
+            // Its password stays when the stored network is joined again
+            // without typing it. Automatic would store WPA2, whatever it was.
+            let stored = if security == Security::Auto && key.is_empty() { self.stored_security(ssid)? } else { None };
+            let commit = commit_security(security, password, stored);
             self.write(&vc::RADIO::WIFI_SSID, 0, ssid.as_bytes())?;
             if !key.is_empty() {
                 self.write(&vc::RADIO::WIFI_PASSPHRASE, 0, &key[..key.len().min(32)])?;
@@ -294,6 +310,18 @@ impl Radio<'_> {
         r
     }
 
+    /// The security the device has stored for `ssid`: None unless it is the
+    /// stored network and has a password.
+    fn stored_security(&self, ssid: &str) -> Result<Option<Security>> {
+        let b = self.read(&vc::RADIO::WIFI_SSID, 33)?;
+        let n = (b[0] as usize).min(32);
+        if b[1..1 + n] != *ssid.as_bytes() {
+            return Ok(None);
+        }
+        let w = self.wifi_status()?;
+        Ok(w.key_stored().then(|| Security::from_u8(w.security).filter(|s| !matches!(s, Security::Open)).unwrap_or(Security::Auto)))
+    }
+
     /// WIFI_FORGET scope 0: the stored network only.
     pub fn forget_network(&self) -> Result<RadioSnapshot> {
         self.ensure_radio()?;
@@ -310,6 +338,15 @@ impl Radio<'_> {
         self.snapshot()
     }
 
+    /// A token someone else may hold is only replaced after asking.
+    fn may_replace(&self, state: TokenState, allowed: bool) -> Result<()> {
+        match state {
+            TokenState::SetByAnotherComputer if !allowed => Err(Failure::of(ErrorKind::NeedsConfirmation)),
+            TokenState::KeyringLocked if !allowed => Err(Failure::of(ErrorKind::TokenStoreUnavailable)),
+            _ => Ok(()),
+        }
+    }
+
     /// Make a fresh token and switch UDP control on (adoption). The token is
     /// stored here before it goes to the device (a token no store holds locks
     /// everyone out), and put back if the device write fails. A token another
@@ -320,22 +357,8 @@ impl Radio<'_> {
         if p != 0 && p < 1024 {
             return Err(Failure::of(ErrorKind::InvalidPort));
         }
-        if snap.token_state == TokenState::SetByAnotherComputer && !allow_replace {
-            return Err(Failure::of(ErrorKind::NeedsConfirmation));
-        }
-        let saved = self.tokens.get(&snap.serial).map_err(|_| Failure::of(ErrorKind::TokenStoreUnavailable))?;
-        let mut token = new_token();
-        self.tokens.set(&snap.serial, &token).map_err(|_| Failure::of(ErrorKind::TokenStoreUnavailable))?;
-        let sent = self.write_retrying_busy(&vc::RADIO::CTRL_TOKEN, 0, &token);
-        token.iter_mut().for_each(|b| *b = 0);
-        if let Err(e) = sent {
-            let _ = match saved {
-                Some(t) => self.tokens.set(&snap.serial, &t),
-                None => self.tokens.remove(&snap.serial),
-            };
-            return Err(e);
-        }
-        self.wait_for_write(ErrorKind::TimedOut)?;
+        self.may_replace(snap.token_state, allow_replace)?;
+        self.provision_token(&snap.serial)?;
         // Bluetooth and open-mode bits are kept: a new token does not change who may connect.
         let before = self.control_config()?;
         self.write_retrying_busy(&vc::RADIO::CTRL_CONFIG, 0, &ControlConfig::payload(before.bits | ControlConfig::UDP, p))?;
@@ -369,6 +392,85 @@ impl Radio<'_> {
         self.snapshot()
     }
 
+    /// Switch Bluetooth control on, keeping the other bits and the port. The
+    /// token and open mode are Wi-Fi's too: a token is made only when open
+    /// mode is off and this computer has none.
+    pub fn enable_ble(&self, allow_replace: bool) -> Result<RadioSnapshot> {
+        let snap = self.snapshot()?;
+        if !snap.ble_supported {
+            return Err(Failure::of(ErrorKind::BluetoothUnsupported));
+        }
+        if !snap.open_mode && snap.token_state != TokenState::SetOnThisComputer {
+            self.may_replace(snap.token_state, allow_replace)?;
+            self.provision_token(&snap.serial)?;
+        }
+        let c = self.control_config()?;
+        self.write_retrying_busy(&vc::RADIO::CTRL_CONFIG, 0, &ControlConfig::payload(c.bits | ControlConfig::BLE, c.stored_port))?;
+        self.wait_for_write(ErrorKind::TimedOut)?;
+        let start = Instant::now();
+        while !self.control_config()?.ble_live() {
+            if start.elapsed() >= self.timing.live_timeout {
+                return Err(Failure::of(ErrorKind::TimedOut));
+            }
+            std::thread::sleep(self.timing.live_poll);
+        }
+        let snap = self.snapshot()?;
+        self.note_ble(&snap);
+        Ok(snap)
+    }
+
+    /// A fresh token, and nothing else: any other holder loses access.
+    pub fn new_token(&self) -> Result<RadioSnapshot> {
+        let snap = self.snapshot()?;
+        self.provision_token(&snap.serial)?;
+        self.snapshot()
+    }
+
+    /// Switch Bluetooth control off. The device drops its central at once.
+    pub fn disable_ble(&self) -> Result<RadioSnapshot> {
+        self.change_control_bits(|b| b & !ControlConfig::BLE)
+    }
+
+    /// Remember whether Bluetooth control is on, the reason Console uses
+    /// Bluetooth at all. A board never seen with it on gets no record.
+    /// True when that is news.
+    pub fn note_ble(&self, snap: &RadioSnapshot) -> bool {
+        if !snap.ble_supported || !(snap.ble_enabled || self.ble.get(&snap.serial).is_some()) {
+            return false;
+        }
+        self.ble.update(&snap.serial, |r| {
+            r.control_on = snap.ble_enabled;
+            r.open_mode = snap.open_mode;
+            if snap.ble_address.is_some() {
+                r.address = snap.ble_address.clone();
+            }
+        })
+    }
+
+    /// The same from as few reads as it takes, for a board just plugged in.
+    pub fn learn_ble(&self) -> bool {
+        if self.dev.implements(&vc::RADIO::BLE_STATUS) != Some(true) {
+            return false;
+        }
+        let read = || -> Option<bool> {
+            let ctrl = ControlConfig::decode(&self.dev.get(&vc::RADIO::CTRL_CONFIG, 0).ok()?)?;
+            let serial = replies::serial(&self.read(&vc::SYS::SERIAL, 16).ok()?)?;
+            if !ctrl.ble_stored() && self.ble.get(&serial).is_none() {
+                return None;
+            }
+            let status = self.dev.get(&vc::RADIO::BLE_STATUS, 0).ok()?;
+            let facts = UsbFacts::parse(&[ctrl.bits], &status)?;
+            let name = self.dev.get(&vc::SYS::DEVICE_NAME, 0).ok().map(|n| super::wire::holder_name(&n)).filter(|n| !n.is_empty());
+            Some(self.ble.update(&serial, |r| {
+                r.control_on = facts.control_on;
+                r.open_mode = facts.open_mode;
+                r.address = facts.address.clone().or(r.address.take());
+                r.name = name.clone().or(r.name.take());
+            }))
+        };
+        read().unwrap_or(false)
+    }
+
     /// Switch UDP control off, keeping the port and the token. Open mode is
     /// kept as stored, so switching back on restores the same access (macOS
     /// `WiFiAdoption.disableControl`).
@@ -386,12 +488,32 @@ impl Radio<'_> {
         Ok(snap)
     }
 
+    /// A fresh token: stored here before it goes to the device (a token no
+    /// store holds locks everyone out), and put back if the write fails.
+    fn provision_token(&self, serial: &str) -> Result<()> {
+        let saved = self.tokens.get(serial).map_err(|_| Failure::of(ErrorKind::TokenStoreUnavailable))?;
+        let mut token = new_token();
+        self.tokens.set(serial, &token).map_err(|_| Failure::of(ErrorKind::TokenStoreUnavailable))?;
+        let sent = self.write_retrying_busy(&vc::RADIO::CTRL_TOKEN, 0, &token);
+        token.iter_mut().for_each(|b| *b = 0);
+        if let Err(e) = sent {
+            let _ = match saved {
+                Some(t) => self.tokens.set(serial, &t),
+                None => self.tokens.remove(serial),
+            };
+            return Err(e);
+        }
+        self.wait_for_write(ErrorKind::TimedOut)
+    }
+
     fn change_control_bits(&self, change: impl Fn(u8) -> u8) -> Result<RadioSnapshot> {
         self.ensure_radio()?;
         let c = self.control_config()?;
         self.write_retrying_busy(&vc::RADIO::CTRL_CONFIG, 0, &ControlConfig::payload(change(c.bits), c.stored_port))?;
         self.wait_for_write(ErrorKind::TimedOut)?;
-        self.snapshot()
+        let snap = self.snapshot()?;
+        self.note_ble(&snap);
+        Ok(snap)
     }
 
     /// WIFI_FORGET scope 1: every radio setting, the token, every pairing.
@@ -404,6 +526,8 @@ impl Radio<'_> {
         self.write_retrying_busy(&vc::RADIO::WIFI_FORGET, 0, &[bluetooth::FORGET_EVERYTHING])?;
         let _ = self.tokens.remove(&serial);
         let _ = self.records.remove(&serial);
+        // The reset also erases the board's Bluetooth address.
+        self.ble.remove(&serial);
         self.wait_for_write(ErrorKind::StillSaving)?;
         self.snapshot()
     }
@@ -447,9 +571,29 @@ impl Radio<'_> {
 
     // ── Bluetooth ──
 
-    pub fn bt_config(&self) -> Result<bluetooth::Config> {
-        let d = self.dev.get(&vc::RADIO::BT_CONFIG, 0).map_err(|e| failure(status_of(e)))?;
-        bluetooth::Config::from_reply(&d).ok_or_else(|| failure(VcStatus::VcLength))
+    /// The radio's inputs: every row of RADIO.WL_SOURCES, the Bluetooth
+    /// status and the VBAN stream name (GETs only).
+    pub fn read_inputs(&self) -> InputsReading {
+        if self.dev.implements(&vc::RADIO::WL_SOURCES) == Some(false) {
+            return InputsReading { needs_update: true, ..Default::default() };
+        }
+        let sources = self.dev.get_len(&vc::RADIO::WL_SOURCES, 0, sources::REPLY_LEN).ok().and_then(|d| Sources::decode(&d));
+        // Firmware that builds the VBAN row has the name command.
+        let vban = sources.as_ref().and_then(|s| s.row(WIRELESS_SOURCE_VBAN)).is_some_and(|r| r.is_built());
+        let vban_name = (vban && self.dev.implements(&vc::RADIO::VBAN_NAME) != Some(false))
+            .then(|| self.dev.get(&vc::RADIO::VBAN_NAME, 0).ok().and_then(|d| VbanName::decode(&d)))
+            .flatten();
+        InputsReading { needs_update: false, sources, live: self.bt_live().ok(), vban_name }
+    }
+
+    /// The settings of one WL_SOURCES row. The device stores them later: the
+    /// row reads `queued` until then.
+    pub fn write_source(&self, row: u8, settings: u8) -> Result<()> {
+        self.write_retrying_busy(&vc::RADIO::WL_SOURCES, 0, &[row, settings])
+    }
+
+    pub fn write_vban_name(&self, name: &str) -> Result<()> {
+        self.write_retrying_busy(&vc::RADIO::VBAN_NAME, 0, &VbanName::payload(name))
     }
 
     pub fn bt_live(&self) -> Result<bluetooth::Live> {
@@ -459,11 +603,10 @@ impl Radio<'_> {
 
     /// Write the Bluetooth switches. VC_STATE: the sink cannot go off while
     /// Bluetooth is the input source.
-    pub fn set_bt_config(&self, c: bluetooth::Config) -> Result<bluetooth::Config> {
+    pub fn set_bt_config(&self, c: bluetooth::Config) -> Result<()> {
         self.ensure_radio()?;
-        self.write_retrying_busy(&vc::RADIO::BT_CONFIG, 0, &[c.raw()])?;
-        self.wait_for_write(ErrorKind::StillSaving)?;
-        self.bt_config()
+        self.write_source(WIRELESS_SOURCE_BLUETOOTH, c.raw())?;
+        self.wait_for_write(ErrorKind::StillSaving)
     }
 
     /// WIFI_FORGET scope 2: every Bluetooth pairing and nothing else.
@@ -473,11 +616,6 @@ impl Radio<'_> {
         self.wait_for_write(ErrorKind::StillSaving)?;
         self.bt_live()
     }
-}
-
-/// The message for a Bluetooth write refused with `s`.
-pub fn bt_refusal_text(s: Option<VcStatus>) -> Option<&'static str> {
-    (s == Some(VcStatus::VcState)).then_some(bluetooth::INPUT_SOURCE_HOLDS_MESSAGE)
 }
 
 #[cfg(test)]
@@ -496,6 +634,7 @@ mod tests {
     struct Radio0 {
         state: u8,
         reason: u8,
+        security: u8,
         flags: u8,
         attempts: u16,
         joins: u16,
@@ -507,6 +646,8 @@ mod tests {
         port: u16,
         bt: u8,
         bonds: u8,
+        /// The firmware has RADIO.BLE_STATUS.
+        ble: bool,
         write_polls_left: u32,
         write_polls: u32,
         /// (state, reason, attempts, joins delta, ip after) applied per poll after the write lands.
@@ -522,6 +663,7 @@ mod tests {
             Radio0 {
                 state: 0,
                 reason: 0,
+                security: 0,
                 flags: 0x02,
                 attempts: 0,
                 joins: 0,
@@ -533,6 +675,7 @@ mod tests {
                 port: 0,
                 bt: 0x07,
                 bonds: 2,
+                ble: true,
                 write_polls_left: 0,
                 write_polls: 2,
                 script: Vec::new(),
@@ -571,6 +714,7 @@ mod tests {
             let mut b = vec![0u8; 40];
             b[0] = self.state;
             b[1] = self.reason;
+            b[2] = self.security;
             b[3] = self.flags;
             b[4] = (-58i8) as u8;
             b[5] = 6;
@@ -588,7 +732,7 @@ mod tests {
                 self.sets.push((id, r.w_value, r.payload.clone()));
                 return self.set(id, &r.payload);
             }
-            let ctrl_live = if self.ctrl_bits & 1 != 0 && self.ctrl_flags & 1 != 0 { 0x04 } else { 0 };
+            let ctrl_live = if self.ctrl_bits & 1 != 0 && self.ctrl_flags & 1 != 0 { 0x04 } else { 0 } | if self.ctrl_bits & 2 != 0 { 0x10 } else { 0 };
             Ok(match id {
                 x if x == vc::RADIO::PRESENCE.id => vec![self.presence, 1, 0, 0, 0, 0, 0, 0],
                 x if x == vc::RADIO::STATUS.id => {
@@ -620,7 +764,14 @@ mod tests {
                     b
                 }
                 x if x == vc::RADIO::WIFI_ENABLE.id => vec![self.enable],
-                x if x == vc::RADIO::BT_CONFIG.id => vec![self.bt, 0, 0, 0],
+                x if x == vc::RADIO::WL_SOURCES.id => vec![3, 4, 0, 0, self.bt, self.bt, 0x0F, 0, 0, 0, 0x0B, 0, 0, 0, 0x08, 0],
+                x if x == vc::RADIO::BLE_STATUS.id && self.ble => {
+                    let mut b = vec![0u8; 52];
+                    b[0] = 0x20;
+                    b[4..10].copy_from_slice(&[0xC6, 5, 4, 3, 2, 1]);
+                    b
+                }
+                x if x == vc::RADIO::WIFI_COUNTRY.id => b"DEDE\0\0".to_vec(),
                 x if x == vc::RADIO::BT_AUDIO_STATUS.id => {
                     let mut b = vec![0u8; 256];
                     b[0] = 1;
@@ -635,7 +786,6 @@ mod tests {
             match id {
                 x if x == vc::RADIO::WIFI_SSID.id => self.ssid = p.to_vec(),
                 x if x == vc::RADIO::WIFI_COMMIT.id => self.queue_write(),
-                x if x == vc::RADIO::WIFI_COUNTRY.id => self.queue_write(),
                 x if x == vc::RADIO::WIFI_ENABLE.id => {
                     self.enable = p[0];
                     self.queue_write();
@@ -667,8 +817,9 @@ mod tests {
                     }
                     self.queue_write();
                 }
-                x if x == vc::RADIO::BT_CONFIG.id => {
-                    self.bt = p[0];
+                x if x == vc::RADIO::WL_SOURCES.id => {
+                    assert_eq!(p[0], WIRELESS_SOURCE_BLUETOOTH);
+                    self.bt = p[1];
                     self.queue_write();
                 }
                 _ => {}
@@ -682,6 +833,7 @@ mod tests {
         dev: Device,
         tokens: MemoryTokens,
         records: RecordStore,
+        ble: BleRecords,
         dir: std::path::PathBuf,
     }
 
@@ -692,7 +844,7 @@ mod tests {
             let t = MockTransport::new(move |req| rr.lock().unwrap().answer(req));
             let (dev, _) = device(t);
             let dir = std::env::temp_dir().join(format!("dspi-adopt-{}-{:x}", std::process::id(), u64::from_le_bytes(new_token())));
-            Rig { radio, dev, tokens: MemoryTokens::default(), records: RecordStore::in_dir(&dir), dir }
+            Rig { radio, dev, tokens: MemoryTokens::default(), records: RecordStore::in_dir(&dir), ble: BleRecords::in_dir(&dir), dir }
         }
 
         fn r(&self) -> Radio<'_> {
@@ -701,6 +853,7 @@ mod tests {
                 dev: &self.dev,
                 tokens: &self.tokens,
                 records: &self.records,
+                ble: &self.ble,
                 timing: Timing {
                     write_timeout: ms(500),
                     write_poll: ms(1),
@@ -731,22 +884,72 @@ mod tests {
         (v, move |s| w.lock().unwrap().push(s))
     }
 
+    /// Joining the stored network again with the password left empty keeps
+    /// its password and security; a new network never gets the old key.
+    #[test]
+    fn a_blank_password_keeps_only_the_same_networks_key() {
+        for (name, flags, security, commit) in [
+            ("home", 0x13, Security::Wpa3, Security::Wpa3),
+            ("home", 0x13, Security::Wpa2Wpa3, Security::Wpa2Wpa3),
+            ("cafe", 0x13, Security::Wpa2, Security::Open),
+            ("hom", 0x13, Security::Wpa2, Security::Open),
+            ("home", 0x03, Security::Open, Security::Open),
+        ] {
+            let rig = Rig::new(Radio0 {
+                ssid: b"home".to_vec(),
+                flags,
+                security: security as u8,
+                script: vec![(2, 0, 1, 0, false), (3, 0, 1, 1, true)],
+                ..Radio0::default()
+            });
+            rig.r().join(name, "", Security::Auto, &|_| {}).unwrap();
+            let sets = rig.radio.lock().unwrap().sets.clone();
+            assert_eq!(sets.iter().map(|s| s.0).collect::<Vec<_>>(), [vc::RADIO::WIFI_SSID.id, vc::RADIO::WIFI_COMMIT.id]);
+            assert_eq!(sets[1].2, vec![commit as u8], "{name} {flags:#x}");
+        }
+        // Chosen "None" is meant.
+        let rig = Rig::new(Radio0 { ssid: b"home".to_vec(), flags: 0x13, security: 2, script: vec![(3, 0, 1, 1, true)], ..Radio0::default() });
+        rig.r().join("home", "", Security::Open, &|_| {}).unwrap();
+        assert_eq!(rig.radio.lock().unwrap().sets[1].2, vec![Security::Open as u8]);
+    }
+
+    /// A locked keyring is said to be locked, not taken for another
+    /// computer's token, and nothing is replaced behind it.
+    #[test]
+    fn a_locked_keyring_is_not_another_computer() {
+        let rig = Rig::new(Radio0 { ctrl_bits: 1, ctrl_flags: 1, ..Radio0::default() });
+        *rig.tokens.fail.lock().unwrap() = Some(StoreError::Locked);
+        let snap = rig.r().snapshot().unwrap();
+        assert_eq!(snap.token_state, TokenState::KeyringLocked);
+        assert_eq!(rig.r().provision(None, false, None).unwrap_err().kind, ErrorKind::TokenStoreUnavailable);
+        assert!(rig.radio.lock().unwrap().sets.is_empty());
+    }
+
+    /// A lost read says so, not that there is no radio.
+    #[test]
+    fn a_lost_presence_read_is_not_an_absent_radio() {
+        let rig = Rig::new(Radio0 { refuse: vec![(vc::RADIO::PRESENCE.id, VcStatus::Timeout)], ..Radio0::default() });
+        assert_eq!(rig.r().snapshot().unwrap_err().kind, ErrorKind::TimedOut);
+        assert!(rig.r().snapshot().is_ok(), "the next one is fine");
+        let rig = Rig::new(Radio0 { presence: 1, ..Radio0::default() });
+        assert_eq!(rig.r().snapshot().unwrap_err().kind, ErrorKind::RadioAbsent);
+    }
+
     #[test]
     fn join_happy_path_sends_the_network_and_waits_for_an_address() {
         let rig = Rig::new(Radio0 { script: vec![(2, 0, 1, 0, false), (2, 0, 1, 0, false), (3, 0, 1, 1, true)], ..Radio0::default() });
         let (seen, progress) = stages();
-        let snap = rig.r().join("home", "correct horse", Security::Wpa2, Some("gb"), &progress).unwrap();
+        let snap = rig.r().join("home", "correct horse", Security::Wpa2, &progress).unwrap();
         assert_eq!(snap.ssid.as_deref(), Some("home"));
         assert_eq!(snap.ip_address.as_deref(), Some("192.168.1.50"));
         let sets = rig.radio.lock().unwrap().sets.clone();
         let ids: Vec<u16> = sets.iter().map(|s| s.0).collect();
-        assert_eq!(ids, vec![vc::RADIO::WIFI_COUNTRY.id, vc::RADIO::WIFI_SSID.id, vc::RADIO::WIFI_PASSPHRASE.id, vc::RADIO::WIFI_COMMIT.id]);
-        assert_eq!(sets[0].2, b"GB");
-        assert_eq!(sets[2].2, b"correct horse");
-        assert_eq!(sets[3].2, vec![Security::Wpa2 as u8]);
+        assert_eq!(ids, vec![vc::RADIO::WIFI_SSID.id, vc::RADIO::WIFI_PASSPHRASE.id, vc::RADIO::WIFI_COMMIT.id]);
+        assert_eq!(sets[1].2, b"correct horse");
+        assert_eq!(sets[2].2, vec![Security::Wpa2 as u8]);
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![JoinStage::SettingCountry, JoinStage::SendingNetwork, JoinStage::Saving, JoinStage::Connecting, JoinStage::WaitingForAddress]
+            vec![JoinStage::SendingNetwork, JoinStage::Saving, JoinStage::Connecting, JoinStage::WaitingForAddress]
         );
     }
 
@@ -754,12 +957,12 @@ mod tests {
     fn long_passphrase_goes_in_two_halves_and_open_networks_send_none() {
         let rig = Rig::new(Radio0 { script: vec![(3, 0, 1, 1, true)], ..Radio0::default() });
         let pmk = "ab".repeat(32);
-        rig.r().join("home", &pmk, Security::Wpa2, None, &|_| {}).unwrap();
+        rig.r().join("home", &pmk, Security::Wpa2, &|_| {}).unwrap();
         let sets = rig.radio.lock().unwrap().sets.clone();
         let halves: Vec<(u16, usize)> = sets.iter().filter(|s| s.0 == vc::RADIO::WIFI_PASSPHRASE.id).map(|s| (s.1, s.2.len())).collect();
         assert_eq!(halves, vec![(0, 32), (1, 32)]);
         let rig = Rig::new(Radio0 { script: vec![(3, 0, 1, 1, true)], ..Radio0::default() });
-        rig.r().join("cafe", "", Security::Auto, None, &|_| {}).unwrap();
+        rig.r().join("cafe", "", Security::Auto, &|_| {}).unwrap();
         let sets = rig.radio.lock().unwrap().sets.clone();
         assert!(sets.iter().all(|s| s.0 != vc::RADIO::WIFI_PASSPHRASE.id));
         assert_eq!(sets.iter().find(|s| s.0 == vc::RADIO::WIFI_COMMIT.id).unwrap().2, vec![Security::Open as u8]);
@@ -768,9 +971,9 @@ mod tests {
     #[test]
     fn wrong_passphrase_and_failed_join_are_told_apart() {
         let rig = Rig::new(Radio0 { script: vec![(2, 0, 1, 0, false), (5, 2, 2, 0, false)], ..Radio0::default() });
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::WrongPassphrase);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::WrongPassphrase);
         let rig = Rig::new(Radio0 { script: vec![(5, 7, 1, 0, false)], ..Radio0::default() });
-        let e = rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err();
+        let e = rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err();
         assert_eq!((e.kind, e.join_reason), (ErrorKind::JoinFailed, JoinReason::Ioctl));
     }
 
@@ -783,12 +986,12 @@ mod tests {
         let mut r = Radio0 { attempts: 9, reason: 1, state: 4, ..Radio0::default() };
         r.script = vec![(2, 0, 0, 0, false), (4, 1, 1, 0, false), (2, 1, 2, 0, false), (3, 0, 2, 1, true)];
         let rig = Rig::new(r);
-        assert!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).is_ok());
+        assert!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).is_ok());
         // Three NOT_FOUND attempts in a row: given up early, before the timeout.
         let r = Radio0 { script: vec![(4, 1, 1, 0, false), (4, 1, 2, 0, false), (4, 1, 3, 0, false), (4, 1, 3, 0, false)], ..Radio0::default() };
         let rig = Rig::new(r);
         let start = Instant::now();
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::NetworkNotFound);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::NetworkNotFound);
         assert!(start.elapsed() < Duration::from_millis(250));
     }
 
@@ -799,12 +1002,12 @@ mod tests {
         // Join switch off: the device settles in OFF.
         let rig = Rig::new(Radio0 { enable: 0, script: vec![(0, 0, 0, 0, false)], ..Radio0::default() });
         let start = Instant::now();
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::WifiOff);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::WifiOff);
         assert!(start.elapsed() < Duration::from_millis(250));
         // Already joined to this network: the landed write did not restart it.
         let rig = Rig::new(Radio0 { state: 3, joins: 4, ip: Some([10, 0, 0, 9]), ssid: b"home".to_vec(), ..Radio0::default() });
         let start = Instant::now();
-        let snap = rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap();
+        let snap = rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap();
         assert!(start.elapsed() < Duration::from_millis(250));
         assert_eq!(snap.ip_address.as_deref(), Some("10.0.0.9"));
     }
@@ -812,15 +1015,15 @@ mod tests {
     #[test]
     fn join_timeout_and_no_address() {
         let rig = Rig::new(Radio0 { script: vec![(2, 0, 1, 0, false); 1000], ..Radio0::default() });
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::TimedOut);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::TimedOut);
         let rig = Rig::new(Radio0 { script: vec![(3, 0, 1, 1, false)], ..Radio0::default() });
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::NoAddress);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::NoAddress);
     }
 
     #[test]
     fn invalid_input_never_reaches_the_device() {
         let rig = Rig::new(Radio0::default());
-        assert_eq!(rig.r().join("", "x", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::InvalidSsid);
+        assert_eq!(rig.r().join("", "x", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::InvalidSsid);
         assert!(rig.radio.lock().unwrap().sets.is_empty());
     }
 
@@ -828,7 +1031,7 @@ mod tests {
     fn presence_gate_refuses_a_board_without_a_radio() {
         let rig = Rig::new(Radio0 { presence: 1, ..Radio0::default() });
         assert_eq!(rig.r().snapshot().unwrap_err().kind, ErrorKind::RadioAbsent);
-        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, None, &|_| {}).unwrap_err().kind, ErrorKind::RadioAbsent);
+        assert_eq!(rig.r().join("home", "password1", Security::Wpa2, &|_| {}).unwrap_err().kind, ErrorKind::RadioAbsent);
     }
 
     #[test]
@@ -919,26 +1122,81 @@ mod tests {
         let rig = Rig::new(Radio0 { refuse: vec![(vc::RADIO::WIFI_FORGET.id, VcStatus::VcState)], ..joined() });
         rig.tokens.set(SERIAL, &[3; 8]).unwrap();
         rig.records.put(WifiRecord { serial: SERIAL.into(), mac: None, name: None, port: 43715, last_host: None, token_set_here: true, open_mode: false, adopted_at: 1 }).unwrap();
-        let bt_before = rig.r().bt_config().unwrap();
         assert!(rig.r().reset_wireless().is_err());
         assert_eq!(rig.tokens.get(SERIAL).unwrap(), Some([3; 8]));
         assert!(rig.records.get(SERIAL).is_some());
-        assert_eq!(rig.r().bt_config().unwrap(), bt_before);
+        assert_eq!(rig.radio.lock().unwrap().bt, 0x07);
     }
 
     #[test]
     fn bluetooth_settings_and_pairings() {
         let rig = Rig::new(Radio0 { bt: 0x31, ..joined() });
-        let c = rig.r().bt_config().unwrap();
-        assert_eq!(c.other_bits, 0x30);
-        let c2 = rig.r().set_bt_config(bluetooth::Config { auto_switch: true, ..c }).unwrap();
-        assert_eq!(c2.raw(), 0x39, "unknown bits written back");
+        let got = rig.r().read_inputs();
+        let c = bluetooth::Config::from_raw(got.sources.unwrap().bluetooth().unwrap().in_effect);
+        assert_eq!((c.other_bits, got.live.unwrap().bonds, got.vban_name), (0x30, 2, None), "no name without a VBAN row");
+        rig.r().set_bt_config(bluetooth::Config { auto_switch: true, ..c }).unwrap();
+        assert_eq!(rig.radio.lock().unwrap().bt, 0x39, "unknown bits written back");
         assert_eq!(rig.r().bt_live().unwrap().bonds, 2);
         assert_eq!(rig.r().forget_pairings().unwrap().bonds, 0);
         assert_eq!(rig.radio.lock().unwrap().sets.last().unwrap().2, vec![2], "scope 2");
-        let rig = Rig::new(Radio0 { refuse: vec![(vc::RADIO::BT_CONFIG.id, VcStatus::VcState)], ..joined() });
+        let rig = Rig::new(Radio0 { refuse: vec![(vc::RADIO::WL_SOURCES.id, VcStatus::VcState)], ..joined() });
         let e = rig.r().set_bt_config(bluetooth::Config::from_raw(0)).unwrap_err();
-        assert_eq!(bt_refusal_text(e.status), Some(bluetooth::INPUT_SOURCE_HOLDS_MESSAGE));
+        assert_eq!(e.status, Some(VcStatus::VcState));
+    }
+
+    #[test]
+    fn bluetooth_control_makes_a_token_only_when_one_is_needed() {
+        let set = |rig: &Rig, cmd: &VendorCommand| rig.radio.lock().unwrap().sets.iter().filter(|s| s.0 == cmd.id).map(|s| s.2.clone()).collect::<Vec<_>>();
+        // Wi-Fi control off, no token anywhere: one is made, and the record kept.
+        let rig = Rig::new(Radio0 { port: 5000, ..joined() });
+        let s = rig.r().enable_ble(false).unwrap();
+        assert!(s.ble_supported && s.ble_enabled && s.ble_live && !s.control_enabled);
+        assert_eq!(set(&rig, &vc::RADIO::CTRL_TOKEN), [rig.tokens.get(SERIAL).unwrap().unwrap().to_vec()]);
+        assert_eq!(set(&rig, &vc::RADIO::CTRL_CONFIG), [vec![0x02, 0, 0x88, 0x13]], "the port is kept");
+        let rec = rig.ble.get(SERIAL).unwrap();
+        assert_eq!((rec.control_on, rec.open_mode, rec.address.as_deref()), (true, false, Some("C6:05:04:03:02:01")));
+        assert!(rig.records.get(SERIAL).is_none(), "not a Wi-Fi device");
+        // Wi-Fi control keeps the Bluetooth bit, and switching it off keeps both.
+        rig.r().provision(None, true, None).unwrap();
+        assert_eq!(set(&rig, &vc::RADIO::CTRL_CONFIG)[1], [0x03, 0, 0x88, 0x13]);
+        // Off: the record stays, saying so.
+        rig.r().disable_ble().unwrap();
+        assert_eq!(set(&rig, &vc::RADIO::CTRL_CONFIG)[2], [0x01, 0, 0x88, 0x13]);
+        assert!(!rig.ble.get(SERIAL).unwrap().control_on);
+        // On again with the token held here, or in open mode: no new token.
+        rig.r().enable_ble(false).unwrap();
+        assert_eq!(set(&rig, &vc::RADIO::CTRL_TOKEN).len(), 2);
+        let open = Rig::new(Radio0 { ctrl_bits: 0x04, ..joined() });
+        assert!(open.r().enable_ble(false).unwrap().open_mode);
+        assert!(set(&open, &vc::RADIO::CTRL_TOKEN).is_empty() && open.ble.get(SERIAL).unwrap().open_mode);
+        // A new token alone leaves the switches as they are.
+        let before = open.radio.lock().unwrap().ctrl_bits;
+        assert_eq!(open.r().new_token().unwrap().token_state, TokenState::SetOnThisComputer);
+        assert_eq!(set(&open, &vc::RADIO::CTRL_CONFIG).len(), 1);
+        assert_eq!(open.radio.lock().unwrap().ctrl_bits, before);
+        // Another computer's token is replaced only when asked to.
+        let other = Rig::new(Radio0 { ctrl_flags: 0x01, ..joined() });
+        assert_eq!(other.r().enable_ble(false).unwrap_err().kind, ErrorKind::NeedsConfirmation);
+        assert!(other.radio.lock().unwrap().sets.is_empty() && other.ble.get(SERIAL).is_none());
+        assert!(other.r().enable_ble(true).unwrap().ble_enabled);
+        // A refused token leaves nothing behind.
+        let refused = Rig::new(Radio0 { refuse: vec![(vc::RADIO::CTRL_TOKEN.id, VcStatus::VcState)], ..joined() });
+        assert!(refused.r().enable_ble(false).is_err());
+        assert!(refused.tokens.get(SERIAL).unwrap().is_none() && set(&refused, &vc::RADIO::CTRL_CONFIG).is_empty());
+        // Firmware without it.
+        let old = Rig::new(Radio0 { ble: false, ..joined() });
+        assert_eq!(old.r().enable_ble(false).unwrap_err().kind, ErrorKind::BluetoothUnsupported);
+        // A reset erases the board's address, so the record goes too.
+        rig.r().reset_wireless().unwrap();
+        assert!(rig.ble.get(SERIAL).is_none());
+    }
+
+    #[test]
+    fn a_board_never_seen_with_bluetooth_control_gets_no_record() {
+        let rig = Rig::new(joined());
+        let s = rig.r().snapshot().unwrap();
+        rig.r().note_ble(&s);
+        assert!(rig.ble.all().is_empty());
     }
 
     #[test]
@@ -949,5 +1207,6 @@ mod tests {
         assert_eq!(s.token_state, TokenState::SetByAnotherComputer);
         assert_eq!(s.mac, "28:cd:c1:01:02:03");
         assert_eq!(s.rssi, None);
+        assert_eq!(s.country.unwrap().in_use.as_deref(), Some("DE"));
     }
 }

@@ -3,7 +3,7 @@
 //! hardware: `DSPI_LINK_FAKE_DEVICE=1` attaches one when sharing starts.
 //!
 //! It answers `SYS.PLATFORM`, `SYS.SERIAL` and `SYS.DEVICE_NAME` from the
-//! capture, serves the V32 bulk image through `STORE.ALL_PARAMS_CHUNK`
+//! capture, serves the V42 bulk image through `STORE.ALL_PARAMS_CHUNK`
 //! sessions (a chunked write replaces it), `MEAS.LEVELS` with the captured
 //! status frame, any other GET with zeros and any other SET with OK.
 
@@ -14,9 +14,9 @@ use super::hub::device::{cmd, decode_name_field, HubDevice, HubDeviceInfo, BULK_
 use super::messages::DeviceProtocol;
 use super::status::LinkStatus;
 
-pub const FIXTURE_BULK: &[u8] = include_bytes!("../../../third_party/dspi-link/fixtures/device/bulk_v32.bin");
+pub const FIXTURE_BULK: &[u8] = include_bytes!("../../../third_party/dspi-link/fixtures/device/bulk_v42.bin");
 pub const FIXTURE_PLATFORM: &[u8] = include_bytes!("../../../third_party/dspi-link/fixtures/device/platform.bin");
-pub const FIXTURE_STATUS: &[u8] = include_bytes!("../../../third_party/dspi-link/fixtures/device/status_wvalue9.bin");
+pub const FIXTURE_STATUS: &[u8] = include_bytes!("../../../third_party/dspi-link/fixtures/device/levels.bin");
 pub const FIXTURE_SERIAL: &str = "0123456789ABCDEF";
 
 /// The environment switch that serves this device.
@@ -169,9 +169,9 @@ mod tests {
         let info = FixtureDevice::new().info();
         assert_eq!(info.serial, FIXTURE_SERIAL);
         assert_eq!(info.platform, 1);
-        assert_eq!(info.firmware.as_deref(), Some("1.1.6"));
-        assert_eq!(info.firmware_beta, Some(5));
-        assert_eq!(info.outputs, 9);
-        assert_eq!(info.wire_version, Some(32));
+        assert_eq!(info.firmware.as_deref(), Some("1.1.7"));
+        assert_eq!(info.firmware_beta, Some(3));
+        assert_eq!(info.outputs, 8);
+        assert_eq!(info.wire_version, Some(42));
     }
 }

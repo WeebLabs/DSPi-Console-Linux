@@ -28,22 +28,28 @@ Column {
         controlSurfaces.apply({ op: "displayConfig", config: c }, function (r) { host.displayStatus = host.result(r) })
     }
     function setCfgFlag(mask, on) { applyConfig({ flags: on ? (cfg.flags | mask) : (cfg.flags & ~mask) }) }
+    // Pages the device would refuse for want of a channel: held here, not sent
+    property var pageDrafts: ({})
+    // What the last change of function dropped, by page
+    property var pageDropped: ({})
+    function withKey(map, key, v) {
+        var o = Object.assign({}, map)
+        if (v === undefined) delete o[key]; else o[key] = v
+        return o
+    }
+    function page(i) { return pageDrafts[i] || pages[i] }
     function applyPage(i, p) {
+        if (cs.pageActive(p) && cs.channelProblem(p) !== "") { pageDrafts = withKey(pageDrafts, i, p); return }
+        if (pageDrafts[i]) pageDrafts = withKey(pageDrafts, i, undefined)
         controlSurfaces.apply({ op: "displayPage", index: i, page: p }, function (r) { host.displayStatus = host.result(r) })
     }
-    function pageActive(p) { return !!p && (p.flags & cs.dpageActive) !== 0 }
-    // "Out 3 Gain", "Out 1 Band 3 Filter Gain": the label the panel renders
-    function pageSummary(p) {
-        var noun = cs.nounName(p.noun, cs.typeNone)
-        var nd = cs.nounDesc(p.noun)
-        if (!cs.isTargeted(nd)) return noun
-        var where = (p.flags & cs.dpageGroup) ? cs.groupName(p.target) : cs.targetName(nd, p.target)
-        return cs.hasBand(nd) ? where + " " + cs.bandName(p.index) + " " + noun : where + " " + noun
+    // Another board, or another console's edit of the same page, ends a draft
+    onPagesChanged: {
+        for (var k in pageDrafts) if (!cs.pageActive(pages[k])) pageDrafts = withKey(pageDrafts, k, undefined)
     }
-    function pageMenuLabel(i) {
-        var p = pages[i]
-        if (!pageActive(p)) return "Page " + (i + 1) + " (empty)"
-        return (i + 1) + ". " + pageSummary(p)
+    Connections {
+        target: controlSurfaces
+        function onReloaded() { ds.pageDrafts = ({}); ds.pageDropped = ({}) }
     }
     // Large text is a graphic-OLED feature; character modules ignore it
     readonly property bool showLarge: graphic
@@ -56,23 +62,22 @@ Column {
                                     : "Draws the bar on the bottom row, moving the value up beside its name."
     function setPageNoun(i, p, n) {
         if (n === p.noun) return
-        var np = cs.copy(p)
-        np.noun = n; np.target = 0; np.index = 0
-        np.flags &= ~cs.dpageGroup
+        var np = cs.copy(p), kept = cs.retarget(p, n)
+        np.noun = n; np.targets = kept.targets; np.index = kept.index
         // The device refuses the whole page rather than ignore a bar it can't draw
         if (!cs.barAllowed(n)) np.flags &= ~cs.dpageBar
+        pageDropped = withKey(pageDropped, i, kept.dropped === "" ? undefined : { noun: n, targets: kept.targets, text: kept.dropped })
         applyPage(i, np)
     }
-    function setPageTarget(i, p, value) {
+    function removePage(i, empty) { pageDropped = withKey(pageDropped, i, undefined); applyPage(i, empty) }
+    function setPage(i, p, field, value) {
         var np = cs.copy(p)
-        if (value >= 1000) { np.flags |= cs.dpageGroup; np.target = value - 1000 }
-        else { np.flags &= ~cs.dpageGroup; np.target = value }
-        // The new channel or group may not offer the band
-        if (cs.hasBand(cs.nounDesc(np.noun))) {
-            var opts = cs.bandOptions(np.noun, np.target, (np.flags & cs.dpageGroup) !== 0)
-            if (opts.indexOf(np.index) < 0) np.index = opts.length > 0 ? opts[0] : 0
-        }
+        np[field] = value
         applyPage(i, np)
+    }
+    function newPage() {
+        var n = cs.pageNouns.length > 0 ? cs.pageNouns[0] : 0, t = cs.retarget(null, n)
+        return { noun: n, targets: t.targets, index: t.index, flags: cs.dpageActive, label: "" }
     }
     function setPageFlag(i, p, mask, on) {
         var np = cs.copy(p)
@@ -80,11 +85,11 @@ Column {
         applyPage(i, np)
     }
     readonly property bool anyPage: {
-        for (var i = 0; i < cs.pageCount; i++) if (pageActive(pages[i])) return true
+        for (var i = 0; i < cs.pageCount; i++) if (cs.pageActive(pages[i])) return true
         return false
     }
     readonly property int firstFreePage: {
-        for (var i = 0; i < cs.pageCount; i++) if (!pageActive(pages[i])) return i
+        for (var i = 0; i < cs.pageCount; i++) if (!cs.pageActive(pages[i])) return i
         return -1
     }
     // Editing gated with nothing able to arm it: a Browse/Adjust control only browses
@@ -189,7 +194,7 @@ Column {
         detail: "Which page rests on screen."
         options: {
             var list = []
-            for (var i = 0; i < ds.cs.pageCount; i++) list.push({ value: i, text: ds.pageMenuLabel(i) })
+            for (var i = 0; i < ds.cs.pageCount; i++) list.push({ value: i, text: ds.cs.pageMenuLabel(i) })
             return list
         }
         value: ds.cfg.homePage
@@ -297,9 +302,10 @@ Column {
 
     // ── Dashboard pages ──
     // One page to a line (macOS displayPagesSection): what it shows and for
-    // which channel or band, then Large and Bar under their column titles.
-    // A row too narrow for its pickers moves the channel and band under the
-    // parameter.
+    // which channels or band, then its label, Large and Bar under their column
+    // titles. A row too narrow for its pickers moves the channels and band
+    // under the parameter.
+    readonly property int labelWidth: 150
     CsHeading { text: "Dashboard Pages" }
     Item {
         visible: ds.anyPage
@@ -317,6 +323,13 @@ Column {
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
             spacing: 8
+            Text {
+                textFormat: Text.PlainText
+                width: ds.labelWidth
+                text: "Label"
+                font.pixelSize: 11
+                color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+            }
             Repeater {
                 model: [ds.showLarge ? "Large" : "", ds.showBar ? "Bar" : ""].filter(function (t) { return t !== "" })
                 Text {
@@ -335,20 +348,20 @@ Column {
         model: ds.cs.pageCount
         Item {
             id: pageRow
-            readonly property var p: ds.pages[index] || ({})
+            readonly property var p: ds.page(index) || ({ noun: 0, targets: 0, index: 0, flags: 0, label: "" })
             readonly property var nd: ds.cs.nounDesc(p.noun)
             readonly property bool targeted: ds.cs.isTargeted(nd)
             readonly property bool banded: ds.cs.hasBand(nd)
-            readonly property bool grouped: (p.flags & ds.cs.dpageGroup) !== 0
             readonly property bool shown: ds.st.page === index
             // Room left of the option columns
             readonly property real room: width - pickers.x - options.width - 12 - 8
             readonly property bool oneLine: pickersWide <= room
             readonly property real pickersWide: nounPicker.width + (targeted ? 8 + targetPicker.width : 0)
                                                 + (banded ? 8 + bandPicker.width : 0)
-            visible: ds.pageActive(p)
+            visible: ds.cs.pageActive(p)
             width: ds.width
-            height: visible ? (oneLine || !targeted ? 36 : 68) : 0
+            height: visible ? 8 + pickers.height + (notes.height > 0 ? notes.height + 2 : 0) : 0
+            readonly property bool titled: ds.cs.drawsTitle(p.noun)
 
             Rectangle { x: 14; width: parent.width - 14; height: 1; color: isMacOS ? Qt.rgba(1, 1, 1, 0.047) : Qt.rgba(1, 1, 1, 0.07) }
             // The page on screen now is picked out in the number column
@@ -373,7 +386,7 @@ Column {
                 x: 14 + 18 + 8
                 y: 4
                 width: pageRow.room
-                height: parent.height - 8
+                height: pageRow.oneLine || !pageRow.targeted ? 28 : 60
                 CsPicker {
                     id: nounPicker
                     maxWidth: 220
@@ -386,25 +399,61 @@ Column {
                     x: pageRow.oneLine ? nounPicker.width + 8 : 0
                     y: pageRow.oneLine ? 0 : 32
                     spacing: 8
-                    CsPicker {
+                    CsChannelPicker {
                         id: targetPicker
                         visible: pageRow.targeted
                         maxWidth: 200
-                        options: pageRow.visible && pageRow.targeted
-                                 ? ds.cs.targetOptions(pageRow.p.noun, { flags: pageRow.grouped ? ds.cs.flagGroup : 0, target: pageRow.p.target }, true) : []
-                        value: pageRow.grouped ? 1000 + pageRow.p.target : pageRow.p.target
-                        onChosen: ds.setPageTarget(index, pageRow.p, value)
+                        leading: true
+                        cs: ds.cs
+                        noun: pageRow.p.noun
+                        band: pageRow.p.index
+                        targets: pageRow.p.targets
+                        onChosen: ds.setPage(index, pageRow.p, "targets", targets)
                     }
                     CsPicker {
                         id: bandPicker
                         visible: pageRow.banded
                         maxWidth: 140
                         options: pageRow.visible && pageRow.banded
-                                 ? ds.cs.bandOptions(pageRow.p.noun, pageRow.p.target, pageRow.grouped)
-                                     .map(function (bd) { return { value: bd, text: ds.cs.bandName(bd) } }) : []
+                                 ? ds.cs.bandOptions(pageRow.p.noun, pageRow.p.targets) : []
                         value: pageRow.p.index
-                        onChosen: { var np = ds.cs.copy(pageRow.p); np.index = value; ds.applyPage(index, np) }
+                        onChosen: ds.setPage(index, pageRow.p, "index", value)
                     }
+                }
+            }
+            // What the pickers can't say: the names behind a count, why the
+            // crossover bands are missing, and what is wrong or was dropped
+            Column {
+                id: notes
+                x: pickers.x
+                y: pickers.y + pickers.height
+                width: pageRow.room
+                visible: pageRow.targeted
+                readonly property string detail: pageRow.targeted
+                    ? [ds.cs.collapsedNames(pageRow.p.noun, pageRow.p.targets, pageRow.p.index),
+                       ds.cs.inputsHideCrossover(pageRow.p) ? ds.cs.crossoverNeedsOutputs : ""]
+                      .filter(function (t) { return t !== "" }).join("\n") : ""
+                readonly property var dropped: ds.pageDropped[index]
+                readonly property string problem: pageRow.targeted ? ds.cs.channelProblem(pageRow.p) : ""
+                Text {
+                    textFormat: Text.PlainText
+                    visible: notes.detail !== ""
+                    width: parent.width
+                    topPadding: 3
+                    wrapMode: Text.WordWrap
+                    text: notes.detail
+                    font.pixelSize: 11
+                    color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
+                }
+                CsNote {
+                    indent: -14
+                    text: notes.dropped && notes.dropped.noun === pageRow.p.noun && notes.dropped.targets === pageRow.p.targets ? notes.dropped.text : ""
+                }
+                CsNote {
+                    indent: -14
+                    warning: true
+                    text: notes.problem === "" ? ""
+                        : pageRow.p.targets === 0 && ds.cs.storedWithoutChannels(ds.pages[index]) ? ds.cs.noChannelsStored : notes.problem + "."
                 }
             }
             Row {
@@ -413,6 +462,26 @@ Column {
                 anchors.rightMargin: 12
                 y: 4 + (28 - height) / 2
                 spacing: 8
+                // The column stays on a page that draws no title
+                Item {
+                    width: ds.labelWidth
+                    height: 24
+                    TextEntry {
+                        objectName: "pageLabel" + index
+                        visible: pageRow.titled
+                        width: parent.width
+                        fontSize: 12
+                        text: pageRow.p.label || ""
+                        placeholder: pageRow.visible ? ds.cs.automaticPageLabel(pageRow.p, ds.appliedModel) : ""
+                        tip: "The title the display shows for this page, up to 18 characters. Leave it empty for the automatic one."
+                        maxBytes: 18
+                        commitPause: 300
+                        onCommitted: {
+                            var t = text.trim()
+                            if (pageRow.visible && t !== (pageRow.p.label || "")) ds.setPage(index, pageRow.p, "label", t)
+                        }
+                    }
+                }
                 Item {
                     visible: ds.showLarge
                     width: 40
@@ -432,8 +501,8 @@ Column {
                     height: 24
                     CsCheck {
                         anchors.centerIn: parent
-                        enabled: ds.cs.barAllowed(pageRow.p.noun)
-                        tip: enabled ? ds.barHelp : "Only a value with a range can be drawn as a bar."
+                        usable: ds.cs.barAllowed(pageRow.p.noun)
+                        tip: usable ? ds.barHelp : "Only a value with a range can be drawn as a bar."
                         checked: (pageRow.p.flags & ds.cs.dpageBar) !== 0
                         onToggled: ds.setPageFlag(index, pageRow.p, ds.cs.dpageBar, on)
                     }
@@ -442,7 +511,7 @@ Column {
                     bare: true
                     icon: "minus-circle"
                     tip: "Remove this page"
-                    onClicked: ds.applyPage(index, { noun: 0, target: 0, index: 0, flags: 0 })
+                    onClicked: ds.removePage(index, { noun: 0, targets: 0, index: 0, flags: 0, label: "" })
                 }
             }
         }
@@ -457,8 +526,7 @@ Column {
             text: "Add Page"
             icon: "plus"
             enabled: ds.firstFreePage >= 0 && ds.cs.connected
-            onClicked: ds.applyPage(ds.firstFreePage, { noun: ds.cs.pageNouns.length > 0 ? ds.cs.pageNouns[0] : 0, target: 0, index: 0,
-                                                        flags: ds.cs.dpageActive })
+            onClicked: ds.applyPage(ds.firstFreePage, ds.newPage())
         }
         Text {
             textFormat: Text.PlainText

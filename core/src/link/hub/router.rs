@@ -23,7 +23,9 @@ use super::clock::Clock;
 use super::device::{cmd, HubDevice};
 use super::SessionId;
 use crate::link::frames::{CmdRequest, CmdResponse, Direction};
+use crate::link::messages::LinkKind;
 use crate::link::policy::{Policy, Role};
+use crate::registry::{coalesces_repeats, vc};
 use crate::attribution::WriterFifo;
 pub use crate::transport::LocalAdmission;
 use crate::link::status::LinkStatus;
@@ -52,6 +54,11 @@ impl RouterSession {
     pub fn internal() -> Self {
         RouterSession { id: session_ids::INTERNAL, role: Role::Admin, exempt_from_inflight_cap: true }
     }
+
+    /// A Link client, whose requests cannot say which reads are polls.
+    fn is_remote(&self) -> bool {
+        self.id != session_ids::LOCAL && self.id != session_ids::INTERNAL
+    }
 }
 
 /// A completed command and the session a successful SET is attributed to
@@ -71,7 +78,13 @@ pub type OtherSessionPolls = Arc<dyn Fn(&HashSet<u16>, SessionId) -> bool + Send
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
     pub command_timeout: Duration,
+    /// Over a wireless link a command must outlast a reliable request's whole
+    /// resend schedule, or the hub answers TIMEOUT for one that still lands.
+    pub wifi_command_timeout: Duration,
+    pub ble_command_timeout: Duration,
     pub bulk_timeout: Duration,
+    /// STORE.ALL_PARAMS over BLE: some 30 chunks of 256 bytes, one at a time.
+    pub ble_bulk_timeout: Duration,
     pub max_inflight_per_session: usize,
 }
 
@@ -79,8 +92,28 @@ impl Default for RouterConfig {
     fn default() -> Self {
         RouterConfig {
             command_timeout: Duration::from_secs(2),
+            wifi_command_timeout: crate::wifi::engine::Tuning::default().reliable_budget() + Duration::from_millis(500),
+            ble_command_timeout: BLE_RELIABLE_BUDGET + Duration::from_millis(500),
             bulk_timeout: Duration::from_secs(5),
+            ble_bulk_timeout: Duration::from_secs(15),
             max_inflight_per_session: 8,
+        }
+    }
+}
+
+/// How long a reliable request over Bluetooth LE can take at worst (macOS
+/// `BLETuning.reliableBudget`).
+const BLE_RELIABLE_BUDGET: Duration = Duration::from_secs(6);
+
+impl RouterConfig {
+    /// How long the device gets for one command over `link`.
+    fn timeout(&self, bulk: bool, link: &LinkKind) -> Duration {
+        match (bulk, link) {
+            (true, LinkKind::Ble) => self.ble_bulk_timeout,
+            (true, _) => self.bulk_timeout,
+            (false, LinkKind::Ble) => self.ble_command_timeout,
+            (false, LinkKind::Wifi) => self.wifi_command_timeout,
+            (false, _) => self.command_timeout,
         }
     }
 }
@@ -123,7 +156,9 @@ fn is_bulk(id: u16) -> bool {
 /// attribution: an entry would only sit in the queue and claim the next
 /// session's notification (the Windows hub's `NonNotifyingSets`; C-link 6.2).
 /// The analyser's start, stop and reset; OUTPUT.LATENCY; FX.SUBHARM_SOLO;
-/// CS.BINDING and CS.SLOT_NAME.
+/// CS.BINDING and CS.SLOT_NAME; the settings that save themselves, preset
+/// save and undo, the startup volume; LINK.MATCH, whose partners' values come
+/// from the firmware itself.
 pub fn is_non_notifying_set(id: u16) -> bool {
     matches!(
         id,
@@ -134,7 +169,17 @@ pub fn is_non_notifying_set(id: u16) -> bool {
             | cmd::FX_SUBHARM_SOLO
             | cmd::CS_BINDING
             | cmd::CS_SLOT_NAME
-    )
+    ) || [
+        vc::STORE::SAVE_POLICY.id,
+        vc::STORE::SAVE_NOW.id,
+        vc::STORE::SAVE_HOLD.id,
+        vc::STORE::TEMPORARY.id,
+        vc::STORE::PRESET_SAVE.id,
+        vc::STORE::PRESET_UNDO.id,
+        vc::ROUTE::STARTUP_VOLUME.id,
+        vc::LINK::MATCH.id,
+    ]
+    .contains(&id)
 }
 
 struct State {
@@ -147,7 +192,14 @@ struct State {
     writers: WriterFifo,
     rta_watchers: HashMap<SessionId, Instant>,
     stats: RouterStats,
+    /// Value writes waiting in the queue (spec 9.1.3): the newest per
+    /// session, command and address runs, and answers those it replaced.
+    newest_waiting: HashMap<WriteKey, u64>,
+    superseded: HashMap<WriteKey, Vec<(u16, Completion)>>,
+    next_write: u64,
 }
+
+type WriteKey = (SessionId, u16, u16);
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -168,6 +220,9 @@ struct Inner {
 pub struct CommandRouter {
     inner: Arc<Inner>,
     queue: Arc<Mutex<Option<Sender<Job>>>>,
+    /// Display polls of a wireless device run here, beside the ordered
+    /// queue. The thread starts with the first one.
+    polls: Arc<Mutex<Option<Sender<Job>>>>,
 }
 
 /// One blocking device call handed to the exec thread, so the router can give
@@ -205,6 +260,9 @@ impl CommandRouter {
                 writers: WriterFifo::default(),
                 rta_watchers: HashMap::new(),
                 stats: RouterStats::default(),
+                newest_waiting: HashMap::new(),
+                superseded: HashMap::new(),
+                next_write: 0,
             }),
             other_session_polls: Mutex::new(None),
             exec: Mutex::new(None),
@@ -257,7 +315,7 @@ impl CommandRouter {
             })
             .expect("spawn router thread");
 
-        CommandRouter { inner, queue: Arc::new(Mutex::new(Some(tx))) }
+        CommandRouter { inner, queue: Arc::new(Mutex::new(Some(tx))), polls: Arc::new(Mutex::new(None)) }
     }
 
     pub fn handle(&self) -> u8 {
@@ -278,6 +336,11 @@ impl CommandRouter {
     /// command, so a session's answers come in the order it sent them (spec
     /// 8.2). Every command completes exactly once.
     pub fn submit(&self, request: CmdRequest, session: RouterSession, done: Completion) {
+        self.submit_as(request, session, false, done)
+    }
+
+    /// `disposable`: a poll of the hub's own, which a wireless link may lose.
+    fn submit_as(&self, request: CmdRequest, session: RouterSession, disposable: bool, done: Completion) {
         let inner = Arc::clone(&self.inner);
         let completion: Completion = Box::new(move |result: RoutedResult| {
             {
@@ -290,8 +353,9 @@ impl CommandRouter {
             done(result);
         });
 
-        // 1. Role, by command id and direction (spec 6.3). Fails safe.
-        if !self.inner.policy.is_allowed(session.role, request.command_id(), request.direction) {
+        // 1. Role, by command id and direction (spec 6.3), and for a bulk
+        // write by what it carries. Fails safe.
+        if !session.role.permits(self.inner.policy.classify_request(&request)) {
             return self.answer_in_turn(reject(&request, LinkStatus::DENIED), completion);
         }
         let rejected = {
@@ -305,15 +369,34 @@ impl CommandRouter {
         if let Some(r) = rejected {
             return self.answer_in_turn(r, completion);
         }
+        // Over a wireless link a display poll skips the ordered queue: it must
+        // not wait behind a reliable request's resends, nor hold up a SET.
+        if request.direction == Direction::Get
+            && (disposable || (session.is_remote() && crate::wifi::wire::is_display_telemetry(request.command_id())))
+            && !matches!(request.command_id(), cmd::STORE_ALL_PARAMS | cmd::STORE_ALL_PARAMS_CHUNK)
+            && self.inner.device.info().link.is_wireless()
+        {
+            return self.enqueue_poll(request, session, completion);
+        }
         self.enqueue(request, session, completion);
     }
 
-    /// Submits and waits (for the hub's own reads and the poll scheduler,
-    /// which run off the UI thread). TIMEOUT if no answer within `wait`.
+    /// Submits and waits (for the hub's own reads, which run off the UI
+    /// thread). TIMEOUT if no answer within `wait`.
     pub fn run(&self, request: CmdRequest, session: RouterSession, wait: Duration) -> CmdResponse {
+        self.run_as(request, session, false, wait)
+    }
+
+    /// [`CommandRouter::run`] for the poll scheduler: over a wireless link
+    /// the read goes beside the queue and is sent once.
+    pub fn run_poll(&self, request: CmdRequest, wait: Duration) -> CmdResponse {
+        self.run_as(request, RouterSession::internal(), true, wait)
+    }
+
+    fn run_as(&self, request: CmdRequest, session: RouterSession, disposable: bool, wait: Duration) -> CmdResponse {
         let tag = request.tag;
         let (tx, rx) = channel();
-        self.submit(request, session, Box::new(move |r| {
+        self.submit_as(request, session, disposable, Box::new(move |r| {
             let _ = tx.send(r.response);
         }));
         rx.recv_timeout(wait).unwrap_or(CmdResponse { tag, status: LinkStatus::TIMEOUT, payload: vec![] })
@@ -361,28 +444,48 @@ impl CommandRouter {
         // queue reaches this command fails it rather than sending it to the
         // board that replaced the one it was meant for.
         let generation = self.inner.device.generation();
-        let timeout =
-            if is_bulk(request.command_id()) { self.inner.config.bulk_timeout } else { self.inner.config.command_timeout };
+        let timeout = self.inner.config.timeout(is_bulk(request.command_id()), &self.inner.device.info().link);
         let inner = Arc::clone(&self.inner);
+        // Held until the job is queued, so that the newest write recorded is
+        // also the last one in the queue.
+        let queue = self.queue.lock().unwrap();
+        let key: Option<WriteKey> = (queue.is_some()
+            && request.direction == Direction::Set
+            && coalesces_repeats(request.command_id(), &request.payload))
+        .then(|| (session.id, request.command_id(), request.w_value));
+        let write = key.map(|key| {
+            let mut st = self.inner.state.lock().unwrap();
+            let n = st.next_write;
+            st.next_write += 1;
+            st.newest_waiting.insert(key, n);
+            (key, n)
+        });
         let job: Job = Box::new(move || {
-            let result = execute(&inner, &request, session, generation, timeout);
-            {
+            // A superseded write leaves its answer with the newest, and stays
+            // in flight for the cap until that one's outcome is known.
+            let mut held = Vec::new();
+            if let Some((key, n)) = write {
                 let mut st = inner.state.lock().unwrap();
-                if let Some(n) = st.inflight.get_mut(&session.id) {
-                    if *n <= 1 {
-                        st.inflight.remove(&session.id);
-                    } else {
-                        *n -= 1;
-                    }
+                if st.newest_waiting.get(&key) != Some(&n) {
+                    st.superseded.entry(key).or_default().push((request.tag, completion));
+                    return;
                 }
+                st.newest_waiting.remove(&key);
+                held = st.superseded.remove(&key).unwrap_or_default();
+            }
+            let result = execute(&inner, &request, session, generation, timeout);
+            end_inflight(&mut inner.state.lock().unwrap(), session.id, 1 + held.len());
+            let status = result.response.status;
+            for (tag, done) in held {
+                done(RoutedResult { response: CmdResponse { tag, status, payload: vec![] }, attributed_to: 0 });
             }
             completion(result);
         });
-        let sender = self.queue.lock().unwrap().clone();
-        let failed = match sender {
+        let failed = match queue.as_ref() {
             Some(tx) => tx.send(job).err().map(|e| e.0),
             None => Some(job),
         };
+        drop(queue);
         if failed.is_some() {
             // Shut down between the check and the send: still answer.
             // (The job would answer NO_DEVICE itself; run it here.)
@@ -393,6 +496,53 @@ impl CommandRouter {
         }
     }
 
+    /// A display poll of a wireless device, on its own thread: a GET of
+    /// telemetry changes nothing and needs no order.
+    fn enqueue_poll(&self, request: CmdRequest, session: RouterSession, completion: Completion) {
+        let generation = self.inner.device.generation();
+        // Recorded now, as the ordered queue would, so a later STOP sees it.
+        rta_stop_is_swallowed(&self.inner, &request, session.id);
+        let inner = Arc::clone(&self.inner);
+        let job: Job = Box::new(move || {
+            let gone = |inner: &Inner| !inner.device.is_connected() || inner.device.generation() != generation;
+            let shut_down = inner.state.lock().unwrap().shut_down;
+            let result = if shut_down || gone(&inner) {
+                reject(&request, LinkStatus::NO_DEVICE)
+            } else {
+                let run = std::panic::AssertUnwindSafe(|| inner.device.execute_poll_as(&request, session.id));
+                match std::panic::catch_unwind(run) {
+                    Ok(_) if gone(&inner) => reject(&request, LinkStatus::NO_DEVICE),
+                    Ok(mut response) => {
+                        response.tag = request.tag;
+                        RoutedResult { response, attributed_to: 0 }
+                    }
+                    Err(_) => reject(&request, LinkStatus::ERROR),
+                }
+            };
+            end_inflight(&mut inner.state.lock().unwrap(), session.id, 1);
+            completion(result);
+        });
+        let mut polls = self.polls.lock().unwrap();
+        // Checked under the lock `shutdown` takes, so no thread outlives it.
+        if polls.is_none() && !self.is_shut_down() {
+            let (tx, rx) = channel::<Job>();
+            let started = std::thread::Builder::new()
+                .name(format!("DSPi Link polls {}", self.inner.handle))
+                .spawn(move || rx.into_iter().for_each(|job| job()));
+            if started.is_ok() {
+                *polls = Some(tx);
+            }
+        }
+        let unsent = match polls.as_ref() {
+            Some(tx) => tx.send(job).err().map(|e| e.0),
+            None => Some(job),
+        };
+        drop(polls);
+        if let Some(job) = unsent {
+            job();
+        }
+    }
+
     /// The device is gone: queued commands answer NO_DEVICE without touching
     /// it, and so does anything submitted later. A command already inside the
     /// device finishes and reports as usual. The threads end once the queue
@@ -400,6 +550,7 @@ impl CommandRouter {
     pub fn shutdown(&self) {
         self.inner.state.lock().unwrap().shut_down = true;
         self.queue.lock().unwrap().take();
+        self.polls.lock().unwrap().take();
     }
 
     pub fn is_shut_down(&self) -> bool {
@@ -514,6 +665,15 @@ impl CommandRouter {
 
     pub fn inflight(&self, session: SessionId) -> usize {
         self.inner.state.lock().unwrap().inflight.get(&session).copied().unwrap_or(0)
+    }
+}
+
+fn end_inflight(st: &mut State, session: SessionId, count: usize) {
+    if let Some(n) = st.inflight.get_mut(&session) {
+        *n = n.saturating_sub(count);
+        if *n == 0 {
+            st.inflight.remove(&session);
+        }
     }
 }
 
@@ -747,7 +907,7 @@ mod tests {
         let pending: Vec<_> = (0..2).map(|i| submit(&r.router, set(USER_VOLUME, 0, i), REMOTE)).collect();
         // Refused at once, answered in turn after the session's earlier two.
         let third = submit(&r.router, set(USER_VOLUME, 0, 9), REMOTE);
-        let local: Vec<_> = (0..5).map(|_| submit(&r.router, vol(), LOCAL)).collect();
+        let local: Vec<_> = (0..5).map(|i| submit(&r.router, set(USER_VOLUME, 10 + i, 1), LOCAL)).collect();
         assert!(third.recv_timeout(Duration::from_millis(100)).is_err(), "answered in turn, not at once");
         r.device.open_gate();
         for p in pending.iter().chain(local.iter()) {
@@ -915,7 +1075,7 @@ mod tests {
     fn shutdown_answers_every_queued_command() {
         let r = rig();
         r.device.close_gate();
-        let results: Vec<_> = (0..4).map(|_| submit(&r.router, vol(), LOCAL)).collect();
+        let results: Vec<_> = (0..4).map(|i| submit(&r.router, set(USER_VOLUME, i, 1), LOCAL)).collect();
         std::thread::sleep(Duration::from_millis(50));
         r.router.shutdown();
         r.device.open_gate();
@@ -951,6 +1111,142 @@ mod tests {
         let res = run(&r.router, req, RouterSession::internal());
         assert_eq!(res.response.status, LinkStatus::OK);
         assert_eq!(res.response.payload.len(), 6136);
+    }
+
+    // ── A bulk write's device flag (spec 6.3, macOS LinkHubCoreTests) ──
+
+    fn bulk(flags: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[crate::protocol::OFF_FLAGS..][..4].copy_from_slice(&flags.to_le_bytes());
+        b
+    }
+
+    fn bulk_set(id: u16, start: u16, payload: &[u8]) -> CmdRequest {
+        CmdRequest::for_command(1, 0, id, Direction::Set, start, payload.len() as u16, payload.to_vec())
+    }
+
+    #[test]
+    fn a_bulk_write_with_the_device_flag_needs_admin() {
+        const ALL: u16 = cmd::STORE_ALL_PARAMS;
+        const CHUNK: u16 = cmd::STORE_ALL_PARAMS_CHUNK;
+        let r = rig();
+        let (sound, wiring) = (bulk(0), bulk(1));
+        let status = |req: CmdRequest, session| run(&r.router, req, session).response.status;
+        for id in [ALL, CHUNK] {
+            assert_ne!(status(bulk_set(id, 0, &sound), REMOTE), LinkStatus::DENIED, "a sound is control");
+            assert_eq!(status(bulk_set(id, 0, &wiring), REMOTE), LinkStatus::DENIED);
+            assert_ne!(status(bulk_set(id, 0, &wiring), LOCAL), LinkStatus::DENIED);
+            assert_ne!(status(bulk_set(id, 0, &bulk(0xFE)), REMOTE), LinkStatus::DENIED, "only bit 0 counts");
+        }
+        // The header split over small chunks.
+        assert_eq!(status(bulk_set(CHUNK, 8, &wiring[8..13]), REMOTE), LinkStatus::DENIED);
+        assert_eq!(status(bulk_set(CHUNK, 12, &wiring[12..]), REMOTE), LinkStatus::DENIED);
+        assert_ne!(status(bulk_set(CHUNK, 8, &wiring[8..12]), REMOTE), LinkStatus::DENIED);
+        assert_ne!(status(bulk_set(CHUNK, 13, &[1; 32]), REMOTE), LinkStatus::DENIED, "past the flags");
+        assert_ne!(status(bulk_set(CHUNK, 2048, &[1; 32]), REMOTE), LinkStatus::DENIED);
+        // Reading is not writing.
+        assert_ne!(status(CmdRequest::for_command(1, 0, CHUNK, Direction::Get, 12, 64, vec![]), REMOTE), LinkStatus::DENIED);
+    }
+
+    // ── Merging waiting writes (spec 9.1.3, macOS WriteCoalescingTests) ──
+
+    fn value(id: u16, address: u16, tag: u16, byte: u8) -> CmdRequest {
+        CmdRequest::for_command(tag, 0, id, Direction::Set, address, 4, vec![byte, 0, 0, 0])
+    }
+
+    /// Holds the device on a first write, queues `requests` behind it, lets
+    /// all run, and answers each request's results by tag and the first
+    /// payload byte of what ran.
+    fn run_behind(r: &Rig, requests: Vec<(CmdRequest, RouterSession)>) -> (Vec<(u16, RoutedResult)>, Vec<u8>) {
+        r.device.close_gate();
+        let first = submit(&r.router, value(USER_VOLUME, 9, 999, 0), LOCAL);
+        std::thread::sleep(Duration::from_millis(30));
+        let pending: Vec<_> = requests.into_iter().map(|(q, s)| (q.tag, submit(&r.router, q, s))).collect();
+        r.device.open_gate();
+        wait(&first);
+        let answers = pending.iter().map(|(tag, rx)| (*tag, wait(rx))).collect();
+        for (_, rx) in &pending {
+            assert!(rx.try_recv().is_err(), "answered once");
+        }
+        (answers, r.device.requests()[1..].iter().map(|q| q.payload[0]).collect())
+    }
+
+    const MASTER_VOLUME: u16 = vc::ROUTE::MASTER_VOLUME.id;
+    const OUTPUT_GAIN: u16 = vc::ROUTE::OUTPUT_GAIN.id;
+
+    #[test]
+    fn only_the_newest_waiting_value_runs_and_every_write_is_answered() {
+        let r = rig();
+        let (answers, ran) = run_behind(&r, vec![
+            (value(MASTER_VOLUME, 0, 1, 1), REMOTE),
+            (value(OUTPUT_GAIN, 2, 2, 2), REMOTE),
+            (value(MASTER_VOLUME, 0, 3, 3), REMOTE),
+            (value(MASTER_VOLUME, 0, 4, 4), REMOTE),
+        ]);
+        assert_eq!(ran, [2, 4], "the other parameter keeps its place; the newest volume goes last");
+        for (tag, a) in &answers {
+            assert_eq!((a.response.tag, a.response.status), (*tag, LinkStatus::OK));
+        }
+        let attributed: Vec<_> = answers.iter().map(|(_, a)| a.attributed_to).collect();
+        assert_eq!(attributed, [0, REMOTE.id, 0, REMOTE.id]);
+        assert_eq!(r.router.inflight(REMOTE.id), 0);
+        assert_eq!(r.router.pending_writers().len(), 3, "a write that never ran wrote nothing");
+    }
+
+    #[test]
+    fn a_superseded_write_answers_with_the_outcome_of_the_newest() {
+        let r = rig();
+        r.device.refuse(MASTER_VOLUME, Direction::Set, LinkStatus::VC_VALUE);
+        let (answers, _) =
+            run_behind(&r, vec![(value(MASTER_VOLUME, 0, 1, 1), REMOTE), (value(MASTER_VOLUME, 0, 2, 2), REMOTE)]);
+        for (tag, a) in answers {
+            assert_eq!((a.response.tag, a.response.status), (tag, LinkStatus::VC_VALUE));
+        }
+    }
+
+    #[test]
+    fn different_addresses_and_sessions_never_merge() {
+        let r = rig();
+        let (_, ran) = run_behind(&r, vec![
+            (value(OUTPUT_GAIN, 0, 1, 1), REMOTE),
+            (value(OUTPUT_GAIN, 1, 2, 2), REMOTE),
+            (value(OUTPUT_GAIN, 0, 3, 3), OTHER),
+        ]);
+        assert_eq!(ran, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_superseded_write_stays_in_flight_until_the_newest_answers() {
+        let r = rig_with(RouterConfig { max_inflight_per_session: 2, ..RouterConfig::default() });
+        let (answers, ran) =
+            run_behind(&r, (1..=3).map(|i| (value(MASTER_VOLUME, 0, i, i as u8), REMOTE)).collect());
+        assert_eq!(ran, [2]);
+        assert_eq!(answers[2].1.response.status, LinkStatus::RATE_LIMITED);
+    }
+
+    #[test]
+    fn a_shutdown_answers_superseded_writes_too() {
+        let r = rig();
+        r.device.close_gate();
+        let first = submit(&r.router, value(USER_VOLUME, 9, 9, 0), LOCAL);
+        std::thread::sleep(Duration::from_millis(30));
+        let pending: Vec<_> = (1..=3).map(|i| submit(&r.router, value(MASTER_VOLUME, 0, i, 1), REMOTE)).collect();
+        r.router.shutdown();
+        r.device.open_gate();
+        wait(&first);
+        for rx in &pending {
+            assert_eq!(wait(rx).response.status, LinkStatus::NO_DEVICE);
+        }
+    }
+
+    #[test]
+    fn a_wireless_device_gets_its_whole_resend_schedule() {
+        let c = RouterConfig::default();
+        assert_eq!(c.timeout(false, &LinkKind::Usb), Duration::from_secs(2));
+        assert_eq!(c.timeout(false, &LinkKind::Wifi), Duration::from_millis(2750));
+        assert_eq!(c.timeout(false, &LinkKind::Ble), Duration::from_millis(6500));
+        assert_eq!(c.timeout(true, &LinkKind::Wifi), Duration::from_secs(5));
+        assert_eq!(c.timeout(true, &LinkKind::Ble), Duration::from_secs(15));
     }
 
     #[test]
@@ -1125,7 +1421,7 @@ mod tests {
     #[test]
     fn silent_sets_leave_no_attribution_behind() {
         let r = rig();
-        for id in [cmd::MEAS_RTA_START, cmd::MEAS_RTA_RESET, cmd::MEAS_RTA_STOP, 0x0420, 0x082B, 0x0A20, 0x0A21] {
+        for id in [cmd::MEAS_RTA_START, cmd::MEAS_RTA_RESET, cmd::MEAS_RTA_STOP, 0x0420, 0x082B, vc::CS::BINDING.id, vc::CS::SLOT_NAME.id] {
             run(&r.router, CmdRequest::for_command(1, 0, id, Direction::Set, 0, 1, vec![0]), LOCAL);
             assert_eq!(r.router.consume_attribution(Duration::from_secs(1)), 0, "0x{id:04X}");
         }

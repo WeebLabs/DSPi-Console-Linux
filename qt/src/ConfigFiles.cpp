@@ -1,5 +1,6 @@
 #include "ConfigFiles.h"
 #include "DSPiBridge.h"
+#include "DeviceOperations.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -55,9 +56,8 @@ QVariantMap ConfigFiles::exportConfiguration(const QUrl &file) {
     if (!m_bridge->connected()) return { { "ok", false }, { "error", "No device connected." } };
     const QByteArray name = QFileInfo(file.toLocalFile()).completeBaseName().toUtf8();
     const QByteArray version = QCoreApplication::applicationVersion().toUtf8();
-    const uint8_t links = m_bridge->inputLinks();
     QByteArray text = coreText([&](char *buf, uint32_t len) {
-        return dspi_config_export(m_bridge->core(), name.constData(), version.constData(), links, buf, len);
+        return dspi_config_export(m_bridge->core(), name.constData(), version.constData(), buf, len);
     });
     QString error;
     if (!writeFile(file, text, error)) return { { "ok", false }, { "error", error } };
@@ -91,21 +91,31 @@ QVariantMap ConfigFiles::inspectConfiguration(const QUrl &file) {
     return m;
 }
 
-QVariantMap ConfigFiles::importConfiguration(const QUrl &file, bool volumes, bool hardware) {
-    if (!m_bridge->connected()) return { { "ok", false }, { "error", "No device connected." } };
+// The device left before or during the import
+static QVariantMap importResult(const QJsonObject &r) {
+    if (r.contains("ok") && !r.contains("gone")) return r.toVariantMap();
+    return { { "ok", false }, { "error", "The device was disconnected before the import finished." } };
+}
+
+void ConfigFiles::importConfiguration(const QUrl &file, bool volumes, bool hardware, const QJSValue &done) {
     QString error;
-    if (m_configText.isEmpty() && !readFile(file, m_configText, error)) return { { "ok", false }, { "error", error } };
-    const uint32_t options = (volumes ? 1u : 0u) | (hardware ? 2u : 0u);
-    QVariantMap r = jsonMap(coreText([&](char *buf, uint32_t len) {
-        return dspi_config_import(m_bridge->core(), m_configText.constData(), options, buf, len);
-    }));
-    m_configText.clear();
-    if (r.value("ok").toBool()) {
-        if (!r.value("links").isNull()) m_bridge->restoreInputLinks(uint8_t(r.value("links").toUInt()));
-        if (r.value("hardwareWritten").toBool()) m_bridge->markHardwareUnsaved();
+    if (!m_bridge->connected()) error = "No device connected.";
+    else if (m_configText.isEmpty()) readFile(file, m_configText, error);
+    if (!error.isEmpty()) {
+        m_bridge->answer(done, { m_bridge->scriptValue({ { "ok", false }, { "error", error } }) });
+        return;
     }
-    m_bridge->refreshAll();
-    return r;
+    const QJsonObject op { { "op", "importConfig" }, { "text", QString::fromUtf8(m_configText) },
+                           { "options", (volumes ? 1 : 0) | (hardware ? 2 : 0) } };
+    m_configText.clear();
+    m_bridge->operations()->run(op, [this, done](const QJsonObject &r) {
+        m_bridge->refreshAll();
+        m_bridge->settingsWritten();
+        m_bridge->answer(done, { m_bridge->scriptValue(importResult(r)) });
+    }, [this, hardware]() {
+        // One step back for the settings a file carries
+        if (hardware) { emit m_bridge->aboutToEdit(HISTORY_DEVICE); emit m_bridge->aboutToEdit(HISTORY_WIRING); }
+    });
 }
 
 // ── Filter files ──
@@ -134,14 +144,16 @@ QVariantMap ConfigFiles::inspectFilters(const QUrl &file) {
     return m;
 }
 
-QVariantMap ConfigFiles::importFilters(const QVariantList &wires) {
-    if (!m_bridge->connected()) return { { "ok", false }, { "error", "No device connected." } };
-    QByteArray chosen;
-    for (const QVariant &w : wires) chosen.append(char(w.toInt()));
-    QVariantMap r = jsonMap(coreText([&](char *buf, uint32_t len) {
-        return dspi_filters_import(m_bridge->core(), m_filterText.constData(),
-                                   reinterpret_cast<const uint8_t *>(chosen.constData()), uint32_t(chosen.size()), buf, len);
-    }));
-    m_bridge->refreshAll();
-    return r;
+void ConfigFiles::importFilters(const QVariantList &wires, const QJSValue &done) {
+    if (!m_bridge->connected()) {
+        m_bridge->answer(done, { m_bridge->scriptValue({ { "ok", false }, { "error", "No device connected." } }) });
+        return;
+    }
+    QJsonArray chosen;
+    for (const QVariant &w : wires) chosen.append(w.toInt());
+    m_bridge->operations()->run({ { "op", "importFilters" }, { "text", QString::fromUtf8(m_filterText) }, { "wires", chosen } },
+                                [this, done](const QJsonObject &r) {
+        m_bridge->refreshAll();
+        m_bridge->answer(done, { m_bridge->scriptValue(importResult(r)) });
+    });
 }

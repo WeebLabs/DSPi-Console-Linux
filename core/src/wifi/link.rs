@@ -1,9 +1,9 @@
-//! The UDP control link: [`Engine`] on a socket.
+//! The control link: [`Engine`] on a [`Carrier`] (a UDP socket, or BLE).
 //!
 //! Threads (Windows bug 2: nothing a listener sees runs on the receive thread):
 //!
-//! - a **receive thread** per socket only reads datagrams and hands them to
-//!   the worker; a replaced socket's thread notices and ends;
+//! - the carrier's own thread (UDP: a **receive thread** per socket) only
+//!   reads messages and hands them to the worker;
 //! - the **worker** owns the engine and every timer (`recv_timeout` to the
 //!   engine's next deadline), sends, and completes requests;
 //! - link **events** (liveness, access, notifications, telemetry, claims) are
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::carrier::{Carrier, CarrierEvent, UdpCarrier};
 use super::clock::{random_u16, Clock, SystemClock};
 use super::engine::{Action, Delivery, Engine, Identity, LinkEvent, Outcome, RequestId, Submit, Tuning};
 use super::wire::{self, AccessProblem, Liveness};
@@ -35,7 +36,7 @@ pub type Done = Box<dyn FnOnce(Outcome) + Send>;
 enum Cmd {
     Submit(RequestId, Submit, Done),
     Abandon(RequestId),
-    Datagram(u64, Vec<u8>),
+    Carrier(u64, CarrierEvent),
     TakeControl,
     PrepareToConnect,
     Reset(Vec<u8>),
@@ -66,14 +67,6 @@ pub fn parse_host(host: &str) -> Option<Ipv4Addr> {
     host.trim().parse::<Ipv4Addr>().ok()
 }
 
-fn bind_for(to: SocketAddrV4) -> std::io::Result<UdpSocket> {
-    let local = if to.ip().is_loopback() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
-    let sock = UdpSocket::bind(SocketAddrV4::new(local, 0))?;
-    sock.connect(to)?;
-    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
-    Ok(sock)
-}
-
 impl UdpLink {
     /// Open a link to `host:port`. `token` is empty or all zero for open mode.
     /// `identity` None: firmware without HELLO (anonymous control).
@@ -85,18 +78,25 @@ impl UdpLink {
                      clock: Arc<dyn Clock>) -> Result<Arc<UdpLink>, String> {
         let ip = parse_host(host).ok_or_else(|| format!("not an IPv4 address: {host}"))?;
         let to = SocketAddrV4::new(ip, if port == 0 { wire::DEFAULT_PORT } else { port });
-        let sock = bind_for(to).map_err(|e| format!("socket for {to}: {e}"))?;
+        UdpLink::open_carrier(to, &to.to_string(), Box::new(UdpCarrier::new(to)), token, identity, tuning, listener, clock)
+    }
+
+    /// A link over any carrier. `to` is what [`UdpLink::peer`] answers
+    /// (unspecified for BLE), `name` what the log and the thread say.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_carrier(to: SocketAddrV4, name: &str, carrier: Box<dyn Carrier>, token: &[u8], identity: Option<Identity>, tuning: Tuning,
+                        listener: Listener, clock: Arc<dyn Clock>) -> Result<Arc<UdpLink>, String> {
         let budget = tuning.reliable_budget();
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(LinkSnapshot { liveness: Liveness::Idle, access: None, holding: false, running: true }));
         let mut engine = Engine::new(token, identity, tuning, random_u16());
         engine.start(clock.now());
         let events = SerialQueue::new("wifi link events");
-        let mut w = Worker { to, engine, cmds_tx: tx.clone(), sock: None, epoch: 0, clock, waiting: HashMap::new(), listener, events,
+        let mut w = Worker { name: name.to_string(), engine, cmds_tx: tx.clone(), carrier, stopping: false, epoch: 0, clock, waiting: HashMap::new(), listener, events,
                              snapshot: Arc::clone(&snapshot), rebind_at: None };
-        w.install(sock);
+        w.open()?;
         w.apply();
-        let worker = std::thread::Builder::new().name(format!("wifi link {to}")).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
+        let worker = std::thread::Builder::new().name(format!("wifi link {name}")).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
         Ok(Arc::new(UdpLink { to, cmds: tx, next_id: AtomicU64::new(1), snapshot, budget, worker: Mutex::new(Some(worker)) }))
     }
 
@@ -167,7 +167,8 @@ impl UdpLink {
         let _ = self.cmds.send(Cmd::Reset(token.to_vec()));
     }
 
-    /// A new socket (the network changed under the old one).
+    /// A new path: a socket (the network changed under the old one), or a
+    /// BLE connection (the old one was lost).
     pub fn rebind(&self) {
         let _ = self.cmds.send(Cmd::Rebind);
     }
@@ -194,10 +195,12 @@ impl Drop for UdpLink {
 }
 
 struct Worker {
-    to: SocketAddrV4,
+    name: String,
     engine: Engine,
     cmds_tx: mpsc::Sender<Cmd>,
-    sock: Option<Arc<UdpSocket>>,
+    carrier: Box<dyn Carrier>,
+    /// The next message is BYE, the last one.
+    stopping: bool,
     epoch: u64,
     clock: Arc<dyn Clock>,
     waiting: HashMap<RequestId, Done>,
@@ -208,34 +211,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn install(&mut self, sock: UdpSocket) {
+    /// A new path, in place of the old one, whose events no longer count.
+    fn open(&mut self) -> Result<(), String> {
         self.epoch += 1;
-        let sock = Arc::new(sock);
-        self.sock = Some(Arc::clone(&sock));
-        let epoch = self.epoch;
-        let tx = self.cmds_tx.clone();
-        let name = format!("wifi recv {}", self.to);
-        let _ = std::thread::Builder::new().name(name).spawn(move || {
-            let mut buf = vec![0u8; 2048];
-            loop {
-                match sock.recv(&mut buf) {
-                    Ok(n) => {
-                        if tx.send(Cmd::Datagram(epoch, buf[..n].to_vec())).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                    // ICMP port unreachable on a connected socket: a loss, keep listening.
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                }
-                // Ends when the socket is replaced or the link stops (only this
-                // thread and the worker hold it).
-                if Arc::strong_count(&sock) == 1 {
-                    return;
-                }
-            }
-        });
+        let (epoch, tx) = (self.epoch, self.cmds_tx.clone());
+        self.carrier.open(Arc::new(move |ev| tx.send(Cmd::Carrier(epoch, ev)).is_ok()))
     }
 
     fn run(mut self, rx: mpsc::Receiver<Cmd>) {
@@ -248,9 +228,7 @@ impl Worker {
             };
             match rx.recv_timeout(wait.max(Duration::from_millis(1)).min(Duration::from_millis(500))) {
                 Ok(Cmd::Stop(ack)) => {
-                    self.engine.stop(self.clock.now());
-                    self.apply();
-                    self.sock = None;
+                    self.stop();
                     self.events.stop();
                     let _ = ack.send(());
                     return;
@@ -258,8 +236,7 @@ impl Worker {
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.engine.stop(self.clock.now());
-                    self.apply();
+                    self.stop();
                     self.events.stop();
                     return;
                 }
@@ -274,6 +251,14 @@ impl Worker {
         }
     }
 
+    /// BYE when holding, then the path closes.
+    fn stop(&mut self) {
+        self.stopping = true;
+        self.engine.stop(self.clock.now());
+        self.apply();
+        self.carrier.close();
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         let now = self.clock.now();
         match cmd {
@@ -282,9 +267,13 @@ impl Worker {
                 self.engine.submit(now, id, s);
             }
             Cmd::Abandon(id) => self.engine.abandon(now, id),
-            Cmd::Datagram(epoch, d) => {
+            Cmd::Carrier(epoch, ev) => {
                 if epoch == self.epoch {
-                    self.engine.on_datagram(now, &d);
+                    match ev {
+                        CarrierEvent::Message(d) => self.engine.on_datagram(now, &d),
+                        CarrierEvent::Opened => self.engine.carrier_opened(now),
+                        CarrierEvent::Lost => self.engine.carrier_lost(now),
+                    }
                 }
             }
             Cmd::TakeControl => self.engine.take_control(),
@@ -296,13 +285,10 @@ impl Worker {
     }
 
     fn rebind(&mut self) {
-        match bind_for(self.to) {
-            Ok(s) => {
-                self.install(s);
-                self.engine.socket_replaced();
-            }
+        match self.open() {
+            Ok(()) => self.engine.socket_replaced(),
             Err(e) => {
-                log::warn!("[WIFI] new socket for {}: {e}", self.to);
+                log::warn!("[WIFI] new path to {}: {e}", self.name);
                 self.rebind_at = Some(self.clock.now() + Duration::from_secs(1));
             }
         }
@@ -324,18 +310,11 @@ impl Worker {
         for a in actions {
             match a {
                 Action::Send(d) => {
-                    let failed = match &self.sock {
-                        Some(s) => match s.send(&d) {
-                            Ok(_) => false,
-                            // Refused: the device's port is closed right now; a loss.
-                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => false,
-                            Err(e) => {
-                                log::debug!("[WIFI] send to {}: {e}", self.to);
-                                true
-                            }
-                        },
-                        None => true,
-                    };
+                    if self.stopping {
+                        self.carrier.send_final(&d);
+                        continue;
+                    }
+                    let failed = !self.carrier.send(&d);
                     // The network went away under the socket: a new one in a second.
                     if failed && self.rebind_at.is_none() && self.engine.running() {
                         self.rebind_at = Some(self.clock.now() + Duration::from_secs(1));
@@ -474,19 +453,27 @@ mod tests {
         assert!(UdpLink::open("dspi-1234.local", 43715, &TOKEN, None, Tuning::default(), quiet()).is_err());
         assert!(UdpLink::open("example.invalid", 43715, &TOKEN, None, Tuning::default(), quiet()).is_err());
         assert!(start.elapsed() < Duration::from_millis(50), "no lookup was made");
-        let fds = || std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
         let dev = FakeDevice::start(Model::new("ABCDEF0123456789"), Some(TOKEN));
-        let before = fds();
+        // Only the sockets connected to this test's device: other tests run
+        // in parallel and open their own
+        let peer = format!("0100007F:{:04X}", dev.port());
+        let open = || {
+            let table = std::fs::read_to_string("/proc/self/net/udp").unwrap();
+            table.lines().filter(|l| l.split_whitespace().nth(2) == Some(&peer)).count()
+        };
+        assert_eq!(open(), 0);
         for _ in 0..20 {
             let link = UdpLink::open(&dev.host(), dev.port(), &TOKEN, Some(ident(1, "Desk")), Tuning::default(), quiet()).unwrap();
             link.rebind();
             link.round_trip(serial_get()).unwrap();
+            assert!(open() > 0, "the count sees the link's socket");
             drop(link);
         }
-        std::thread::sleep(Duration::from_millis(250));
-        // Other tests run in parallel and open sockets too: allow slack, but
-        // 20 links with a rebind each leaking would be 40.
-        assert!(fds() < before + 20, "sockets leaked: {} -> {}", before, fds());
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while open() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(open(), 0, "sockets leaked");
     }
 
     #[test]

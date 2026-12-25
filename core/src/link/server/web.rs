@@ -12,9 +12,9 @@
 /// Every embedded file, by its path under the web root.
 static FILES: &[(&str, &[u8])] = &[
     ("index.html", include_bytes!("../../../link-web/index.html")),
-    ("assets/index-PaFQXaKP.js", include_bytes!("../../../link-web/assets/index-PaFQXaKP.js")),
+    ("assets/index-C-luAfuw.js", include_bytes!("../../../link-web/assets/index-C-luAfuw.js")),
     ("assets/index-CUIl9Kty.css", include_bytes!("../../../link-web/assets/index-CUIl9Kty.css")),
-    ("assets/wifi-DeENXRbx.js", include_bytes!("../../../link-web/assets/wifi-DeENXRbx.js")),
+    ("assets/wifi-U0zp0oOn.js", include_bytes!("../../../link-web/assets/wifi-U0zp0oOn.js")),
 ];
 
 /// The content type served for a file extension (no dot), or `None` when

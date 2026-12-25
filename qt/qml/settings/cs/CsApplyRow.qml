@@ -6,8 +6,10 @@ import "../../components"
 Item {
     id: row
     property bool dirty: false
-    property bool canApply: dirty
-    property string message: ""          // a failed apply, shown while not dirty
+    property bool canApply: dirty && problem === ""
+    property bool busy: false            // an apply is on its way
+    property string problem: ""          // why this edit can't be applied, while there is one
+    property string message: ""          // why the last apply was refused, shown until the next edit
     property string hint: ""             // why an edit can't be applied yet
     property alias leading: leadRow.data
     signal apply()
@@ -28,13 +30,14 @@ Item {
         width: buttons.x - x - 12
         anchors.verticalCenter: parent.verticalCenter
         spacing: 6
-        visible: row.message !== "" && !row.dirty
+        readonly property string text: row.dirty && row.problem !== "" ? row.problem + "." : row.message
+        visible: text !== ""
         Icon { name: "warning"; size: 14; color: "#ff9f0a"; anchors.verticalCenter: parent.verticalCenter }
         Text {
             textFormat: Text.PlainText
             width: parent.width - 20
             elide: Text.ElideRight
-            text: row.message
+            text: parent.text
             font.pixelSize: 12
             color: "#ff9f0a"
             anchors.verticalCenter: parent.verticalCenter
@@ -42,7 +45,7 @@ Item {
     }
     Text {
         textFormat: Text.PlainText
-        visible: row.hint !== "" && row.dirty
+        visible: row.hint !== "" && row.dirty && row.message === "" && row.problem === ""
         x: leadRow.width > 0 ? leadRow.x + leadRow.width + 12 : 14
         width: buttons.x - x - 12
         anchors.verticalCenter: parent.verticalCenter
@@ -57,7 +60,8 @@ Item {
         anchors.rightMargin: 14
         anchors.verticalCenter: parent.verticalCenter
         spacing: 8
-        CsButton { text: "Revert"; enabled: row.dirty; onClicked: row.revert() }
-        CsButton { text: "Apply"; primary: true; enabled: row.canApply; onClicked: row.apply() }
+        CsBusyDot { visible: row.busy; anchors.verticalCenter: parent.verticalCenter }
+        CsButton { text: "Revert"; enabled: row.dirty && !row.busy; onClicked: row.revert() }
+        CsButton { text: "Apply"; primary: true; enabled: row.canApply && !row.busy; onClicked: row.apply() }
     }
 }

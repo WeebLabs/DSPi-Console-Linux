@@ -36,6 +36,11 @@ Row {
     // True: a typed edit is reported as text (textEntered) for the owner to
     // read, instead of being parsed as a number here
     property bool rawText: false
+    // rawText: what the field holds when an edit starts, where that differs
+    // from the value at rest (e.g. "2.50k" for 2.50 with a kHz unit)
+    property string editText: ""
+    // Writes the value another way (e.g. as hex); null: a plain number
+    property var formatter: null
     // True: Tab / Shift+Tab report tabbed() instead of moving focus
     property bool tabSignals: false
 
@@ -74,8 +79,10 @@ Row {
         }
 
         text: formatValue(value)
+        property string startText: ""
 
         function formatValue(v) {
+            if (formatter) return formatter(v)
             if (!isNaN(offAt) && Math.abs(v - offAt) < 1e-4) return offText
             if (v <= infinityAt) return "-∞"
             var s = v.toFixed(Math.max(decimals, maxDecimals))
@@ -84,28 +91,38 @@ Row {
             return s.charAt(s.length - 1) === "." ? s.slice(0, -1) : s
         }
 
+        // Only what was typed is sent: text left as it was shown must not
+        // write back a value that changed elsewhere meanwhile
         onEditingFinished: {
+            if (text !== startText) commitTyped()
+            text = formatValue(valueFieldRoot.value)
+            startText = text
+        }
+        function commitTyped() {
             if (valueFieldRoot.rawText) {
                 var typed = text.trim()
-                if (typed !== "" && typed !== formatValue(valueFieldRoot.value)) valueFieldRoot.textEntered(typed)
-                text = formatValue(valueFieldRoot.value)
+                if (typed !== "" && typed !== formatValue(valueFieldRoot.value) && typed !== startText) valueFieldRoot.textEntered(typed)
                 return
             }
-            var cleaned = text.replace(suffix, "").trim()
-            var parsed = parseFloat(cleaned)
-            // Only a real edit commits: focus leaving an untouched field must
-            // not write back (or clamp) a value set elsewhere, e.g. +12 dB
-            // from a control surface in a field that stops at +10
+            var cleaned = text.trim()
+            var unit = suffix.toLowerCase()
+            if (unit !== "" && cleaned.toLowerCase().slice(-unit.length) === unit) cleaned = cleaned.slice(0, -unit.length).trim()
+            // Anything that isn't a number ("12abc") leaves the value alone
+            var parsed = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(cleaned) ? parseFloat(cleaned) : NaN
             if (!isNaN(parsed) && cleaned !== formatValue(valueFieldRoot.value)) {
                 parsed = Math.max(minValue, Math.min(maxValue, parsed))
                 valueFieldRoot.valueEdited(parsed)
             }
-            text = formatValue(valueFieldRoot.value)
         }
 
         onActiveFocusChanged: {
-            text = formatValue(value)
-            if (activeFocus) selectAll()
+            if (activeFocus) {
+                startText = valueFieldRoot.editText !== "" ? valueFieldRoot.editText : formatValue(value)
+                text = startText
+                selectAll()
+            } else {
+                text = formatValue(value)
+            }
         }
 
         // Esc drops the edit and the focus

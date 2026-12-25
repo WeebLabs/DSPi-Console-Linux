@@ -1,6 +1,6 @@
 //! The Control Surfaces noun catalogue: names, the families the pickers
 //! group nouns into, fixed enum labels, and the rules that decide which
-//! picker offers a noun (macOS `ControlSurfaceCatalog.swift`, caps v24).
+//! picker offers a noun (macOS `ControlSurfaceCatalog.swift`, caps v30).
 //! Ranges, kinds and action masks always come from the device (`NounDesc`);
 //! only presentation lives here. The GUI reads it once through the
 //! `catalog` operation, and the per-noun rules ride in the snapshot.
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::NounDesc;
 
-/// Firmware noun numbers (control_surfaces.h `CsNoun`), as far as caps v24.
+/// Firmware noun numbers (control_surfaces.h `CsNoun`), as far as caps v30.
 pub mod noun {
     pub const USER_VOLUME: u8 = 0;
     pub const MASTER_VOLUME: u8 = 1;
@@ -109,8 +109,32 @@ pub mod noun {
     pub const BT_PROGRESS: u8 = 91;
     pub const BT_NOW_PLAYING: u8 = 92;
     pub const BT_TRACK: u8 = 93;
-    /// Nouns caps v24 defines.
-    pub const COUNT: usize = 94;
+    // Caps v25-v30: wireless status and switches, the S/PDIF format, preset
+    // and automation triggers, tone
+    pub const WIFI_STATUS: u8 = 94;
+    pub const WIFI_IP: u8 = 95;
+    pub const WIFI_RSSI: u8 = 96;
+    pub const WIFI_CONNECTED: u8 = 97;
+    pub const WIFI_ENABLE: u8 = 98;
+    pub const BT_ENABLE: u8 = 99;
+    pub const AIRPLAY_ENABLE: u8 = 100;
+    pub const BT_STREAM: u8 = 101;
+    pub const BT_BITRATE: u8 = 102;
+    pub const BT_SIGNAL: u8 = 103;
+    pub const BT_BUFFER: u8 = 104;
+    pub const AIRPLAY_STREAM: u8 = 105;
+    pub const AIRPLAY_BITRATE: u8 = 106;
+    pub const SPDIF_FORMAT: u8 = 107;
+    pub const BT_CONNECTED: u8 = 108;
+    pub const PRESET_PREVIOUS: u8 = 109;
+    pub const AUTOMATION_ARM: u8 = 110;
+    pub const TONE: u8 = 111;
+    pub const TONE_BASS: u8 = 112;
+    pub const TONE_TREBLE: u8 = 113;
+    pub const TONE_TILT: u8 = 114;
+    pub const TONE_MODE: u8 = 115;
+    /// Nouns caps v30 defines.
+    pub const COUNT: usize = 116;
 }
 
 use noun::*;
@@ -127,8 +151,11 @@ const UNIT_Q: u8 = 3;
 const UNIT_PERCENT: u8 = 4;
 const UNIT_MS: u8 = 5;
 
-/// The noun range the Bluetooth family holds (caps v23-v24).
-pub const BLUETOOTH: std::ops::RangeInclusive<u8> = BT_PLAY..=BT_TRACK;
+/// The nouns the Bluetooth family holds, in picker order.
+pub const BLUETOOTH: &[u8] = &[
+    BT_ENABLE, BT_PLAY_PAUSE, BT_PLAY, BT_PAUSE, BT_STOP, BT_NEXT, BT_PREV, BT_CONNECTED, BT_PLAYING, BT_PROGRESS,
+    BT_NOW_PLAYING, BT_TRACK, BT_TITLE, BT_ARTIST, BT_ALBUM, BT_STREAM, BT_BITRATE, BT_SIGNAL, BT_BUFFER,
+];
 
 impl NounDesc {
     /// A control, indicator or macro step may drive it. Text never
@@ -173,6 +200,7 @@ const fn family(name: &'static str, nouns: &'static [u8], strip: &'static [&'sta
 pub const CATEGORIES: &[Category] = &[
     cat("Volume & Mute", &[USER_VOLUME, MASTER_VOLUME, USER_MUTE]),
     family("Loudness", &[LOUDNESS, LOUDNESS_SPL, LOUDNESS_INTENSITY], &["Loudness"], Some(LOUDNESS)),
+    family("Tone", &[TONE, TONE_MODE, TONE_BASS, TONE_TREBLE, TONE_TILT], &["Tone"], Some(TONE)),
     family("Crossfeed", &[CROSSFEED, CROSSFEED_PRESET, CROSSFEED_ITD], &["Crossfeed"], Some(CROSSFEED)),
     family("Volume Leveller", &[LEVELLER, LEVELLER_AMOUNT, LEVELLER_SPEED, LEVELLER_LOOKAHEAD],
            &["Leveller"], Some(LEVELLER)),
@@ -186,16 +214,17 @@ pub const CATEGORIES: &[Category] = &[
            &["Upmixer"], Some(UPMIX)),
     family("Output Limiter", &[LIMITER, LIMITER_THRESHOLD, LIMITER_RELEASE, LIMITER_LINK, LIMITER_GR],
            &["Limiter"], Some(LIMITER)),
-    cat("Device", &[PRESET, PRESET_RELOAD, PRESET_SAVE, INPUT_SOURCE, LG_SYNC, OUTPUT_LATENCY]),
-    family("Bluetooth", &[BT_PLAY_PAUSE, BT_PLAY, BT_PAUSE, BT_STOP, BT_NEXT, BT_PREV, BT_PLAYING, BT_PROGRESS,
-                          BT_NOW_PLAYING, BT_TRACK, BT_TITLE, BT_ARTIST, BT_ALBUM], &["Bluetooth"], None),
+    cat("Device", &[PRESET, PRESET_PREVIOUS, PRESET_RELOAD, PRESET_SAVE, INPUT_SOURCE, LG_SYNC, OUTPUT_LATENCY]),
+    family("Bluetooth", BLUETOOTH, &["Bluetooth"], Some(BT_ENABLE)),
+    family("AirPlay", &[AIRPLAY_ENABLE, AIRPLAY_STREAM, AIRPLAY_BITRATE], &["AirPlay"], Some(AIRPLAY_ENABLE)),
+    family("Wi-Fi", &[WIFI_ENABLE, WIFI_STATUS, WIFI_IP, WIFI_RSSI, WIFI_CONNECTED], &["Wi-Fi"], Some(WIFI_ENABLE)),
     cat("Channels", &[PREAMP, OUTPUT_GAIN, OUTPUT_MUTE, OUTPUT_ENABLE, OUTPUT_DELAY]),
     family("Filters", &[EQ_BYPASS, FILTER_FREQ, FILTER_GAIN, FILTER_Q, FILTER_TYPE, FILTER_BYPASS], &["Filter"], None),
-    cat("Tools", &[MACRO, SIGGEN, DAC_MUTE_TEST, CLIP]),
+    cat("Tools", &[MACRO, AUTOMATION_ARM, SIGGEN, DAC_MUTE_TEST, CLIP]),
     family("Display", &[DISPLAY_PAGE, PAGE_VALUE, DISPLAY_EDIT], &["Display"], None),
     family("Auxiliary Outputs", &[AUX, AUX_LEVEL], &["Aux"], Some(AUX)),
-    cat("Status", &[CPU_LOAD, CLIP_CH, LEVEL, INPUT_LEVEL_MAX, SPDIF_LOCK, SAMPLE_RATE, USB_STREAMING, ADAT_ACTIVE,
-                    LG_PRESENT, LG_MUTED]),
+    cat("Status", &[CPU_LOAD, CLIP_CH, LEVEL, INPUT_LEVEL_MAX, SPDIF_LOCK, SPDIF_FORMAT, SAMPLE_RATE, USB_STREAMING,
+                    ADAT_ACTIVE, LG_PRESENT, LG_MUTED]),
 ];
 
 /// Full display name. `indicator` is true for an LED, which shows a state
@@ -287,7 +316,7 @@ pub fn noun_name(n: usize, indicator: bool) -> String {
             LOUDNESS_SPL => "Loudness Reference SPL",
             LOUDNESS_INTENSITY => "Loudness Intensity",
             INPUT_LEVEL_MAX => "Input Signal Level",
-            MACRO => if indicator { "Running Macro" } else { "Macro" },
+            MACRO => if indicator { "Running Automation" } else { "Run Automation" },
             CPU_LOAD => "CPU Load",
             DISPLAY_PAGE => "Show Page",
             DISPLAY_EDIT => "Allow Editing",
@@ -308,6 +337,30 @@ pub fn noun_name(n: usize, indicator: bool) -> String {
             BT_PROGRESS => "Bluetooth Track Progress",
             BT_NOW_PLAYING => "Bluetooth Now Playing",
             BT_TRACK => "Bluetooth Track",
+            // The switches carry the family name, like Loudness
+            WIFI_ENABLE => "Wi-Fi",
+            BT_ENABLE => "Bluetooth",
+            AIRPLAY_ENABLE => "AirPlay",
+            WIFI_STATUS => "Wi-Fi Status",
+            WIFI_IP => "Wi-Fi IP Address",
+            WIFI_RSSI => "Wi-Fi Signal",
+            WIFI_CONNECTED => "Wi-Fi Connected",
+            BT_STREAM => "Bluetooth Stream",
+            BT_BITRATE => "Bluetooth Bitrate",
+            BT_SIGNAL => "Bluetooth Signal",
+            BT_BUFFER => "Bluetooth Buffer",
+            AIRPLAY_STREAM => "AirPlay Stream",
+            AIRPLAY_BITRATE => "AirPlay Bitrate",
+            SPDIF_FORMAT => "S/PDIF Format",
+            BT_CONNECTED => "Bluetooth Connected",
+            PRESET_PREVIOUS => "Previous Preset",
+            // Beside "Run Automation", so not "Automations"
+            AUTOMATION_ARM => "Automatic Runs",
+            TONE => "Tone",
+            TONE_BASS => "Tone Bass",
+            TONE_TREBLE => "Tone Treble",
+            TONE_TILT => "Tone Tilt",
+            TONE_MODE => "Tone Mode",
             n => return format!("Parameter {n}"),
         },
     };
@@ -348,6 +401,8 @@ pub fn enum_labels(n: u8) -> Option<&'static [&'static str]> {
         TUBE_TYPE => TUBE_NAMES,
         FILTER_TYPE => &["Flat", "Peaking", "Low Shelf", "High Shelf", "High Cut", "Low Cut", "Notch", "All Pass",
                          "All Pass (1st)", "Low Shelf (1st)", "High Shelf (1st)"],
+        SPDIF_FORMAT => &["PCM", "AC-3", "DTS", "Other Bitstream"],
+        TONE_MODE => &["Standard", "Quad 33", "Quad 34"],
         OUTPUT_LATENCY => &["0.67 ms", "1 ms", "2 ms", "3 ms", "4 ms", "6 ms", "8 ms"],
         _ => return None,
     })
@@ -413,6 +468,33 @@ fn g2(s: f64) -> String {
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// The device's short noun names, which a display page without a label of its
+/// own is titled from (firmware `s_noun_label`), by noun.
+pub const PAGE_LABELS: [&str; noun::COUNT] = [
+    "Volume", "Max Volume", "Mute", "Loudness", "Crossfeed", "Leveller", "Preset", "Input",
+    "Clip", "EQ Bypass", "LG Sync", "XF Preset", "XF ITD", "Lev Amount", "Lev Speed", "Lev Look",
+    "Preamp", "Gain", "Mute", "Enable", "Freq", "Flt Gain", "Q", "Flt Type",
+    "Flt Byp", "Generator", "DAC Mute", "Clip", "Level", "SPDIF Lock", "Rate", "USB Stream",
+    "ADAT Out", "LG Source", "LG Muted", "Upmix", "Centre Md", "Surr Mode", "Upmix Str", "Centre Wid",
+    "Presence", "PsyBass", "PB Cutoff", "PB Harm", "PB Drive", "PB Char", "PB Orig", "Delay",
+    "Reload", "Ref SPL", "Loud Amt", "In Level", "Macro", "CPU", "Page", "Edit",
+    "Value", "Subharm", "Sub 24-36", "Sub 36-56", "LF Boost", "Sub 56-80", "Sub Select", "Sub Depth",
+    "Sub Hold", "Sub Ceil", "Sub Link", "Sub Solo", "Aux", "Aux", "Tube", "Tube Drive",
+    "Tube Type", "Tube Mix", "Limiter", "Lim Thr", "Lim Rel", "Lim Link", "Lim GR", "Save",
+    "Latency", "BT Play", "BT Pause", "BT Stop", "BT Next", "BT Prev", "BT Toggle", "BT Title",
+    "BT Artist", "BT Album", "BT Playing", "BT Progress", "Now Playing", "BT Track", "Wi-Fi", "IP Address",
+    "Wi-Fi Signal", "Wi-Fi Link", "Wi-Fi Enable", "Bluetooth", "AirPlay", "Bluetooth", "BT Bitrate", "BT Signal",
+    "BT Buffer", "AirPlay", "AirPlay Bitrate", "SPDIF Format", "BT Link", "Previous", "Automations", "Tone",
+    "Bass", "Treble", "Tilt", "Tone Mode",
+];
+
+/// Nouns an automation can watch: those an indicator can show, less the
+/// running macro, which the firmware refuses in a term.
+pub fn is_watchable(n: usize, descs: &[NounDesc]) -> bool {
+    const READABLE: u16 = 1 << 8 | 1 << 10 | 1 << 11;     // indicate, indicate above, show level
+    descs.get(n).is_some_and(|d| d.is_bindable() && d.actions & READABLE != 0) && n != MACRO as usize
+}
+
 /// The static catalogue for the GUI.
 pub fn catalog_json() -> Value {
     let names: Vec<String> = (0..noun::COUNT).map(|n| noun_name(n, false)).collect();
@@ -435,9 +517,10 @@ pub fn catalog_json() -> Value {
         "names": names,
         "indicatorNames": indicator,
         "categories": categories,
-        "bluetooth": BLUETOOTH.collect::<Vec<u8>>(),
+        "bluetooth": BLUETOOTH,
         "enumLabels": labels,
         "btCommands": commands,
+        "pageLabels": PAGE_LABELS.to_vec(),
         "scrollSteps": SCROLL_STEP_CHOICES.iter()
             .map(|&s| json!({ "value": s, "text": scroll_step_label(s) })).collect::<Vec<_>>(),
     })
@@ -471,7 +554,7 @@ mod tests {
     #[test]
     fn every_firmware_noun_is_named_and_filed_once() {
         let t = radio();
-        assert_eq!(t.len(), noun::COUNT, "caps v24 defines nouns 0-93");
+        assert_eq!(t.len(), noun::COUNT, "caps v30 defines nouns 0-115");
         let mut seen = vec![0; t.len()];
         for c in CATEGORIES {
             for &n in c.nouns {
@@ -488,7 +571,7 @@ mod tests {
             assert!(!noun_name(n, true).starts_with("Parameter"), "noun {n} has no indicator name");
             assert_eq!(seen[n], 1, "noun {n} ({}) is in {} families", noun_name(n, false), seen[n]);
         }
-        assert_eq!(noun_name(94, false), "Parameter 94");
+        assert_eq!(noun_name(116, false), "Parameter 116");
     }
 
     #[test]
@@ -505,19 +588,43 @@ mod tests {
             assert_eq!(noun_name(n, true), name);
         }
         let device = CATEGORIES.iter().find(|c| c.name == "Device").unwrap();
-        assert_eq!(device.nouns, &[6, 48, 79, 7, 10, 80]);
+        assert_eq!(device.nouns, &[6, 109, 48, 79, 7, 10, 80]);
         assert!(CATEGORIES.iter().all(|c| c.name != "Input & Presets"));
         let bt = CATEGORIES.iter().find(|c| c.name == "Bluetooth").unwrap();
-        assert_eq!(bt.nouns, &[86, 81, 82, 83, 84, 85, 90, 91, 92, 93, 87, 88, 89]);
+        assert_eq!(bt.nouns, &[99, 86, 81, 82, 83, 84, 85, 108, 90, 91, 92, 93, 87, 88, 89, 101, 102, 103, 104]);
         assert_eq!(bt.strip, &["Bluetooth"]);
-        let mut sorted = bt.nouns.to_vec();
-        sorted.sort();
-        assert_eq!(sorted, BLUETOOTH.collect::<Vec<u8>>());
+        assert_eq!(bt.nouns, BLUETOOTH);
         for n in 81..=86 {
             assert!(bt_transport_command(n).is_some());
         }
         assert_eq!(bt_transport_command(BT_NEXT), Some("Next Track"));
         assert_eq!(bt_transport_command(BT_PLAYING), None);
+    }
+
+    /// Caps v25-v30 (macOS `testNewNounNames` and the family order).
+    #[test]
+    fn v30_names_and_families() {
+        let expect = [
+            (94, "Wi-Fi Status"), (95, "Wi-Fi IP Address"), (96, "Wi-Fi Signal"), (97, "Wi-Fi Connected"),
+            (98, "Wi-Fi"), (99, "Bluetooth"), (100, "AirPlay"), (101, "Bluetooth Stream"),
+            (102, "Bluetooth Bitrate"), (103, "Bluetooth Signal"), (104, "Bluetooth Buffer"),
+            (105, "AirPlay Stream"), (106, "AirPlay Bitrate"), (107, "S/PDIF Format"), (108, "Bluetooth Connected"),
+            (109, "Previous Preset"), (110, "Automatic Runs"), (111, "Tone"), (112, "Tone Bass"),
+            (113, "Tone Treble"), (114, "Tone Tilt"), (115, "Tone Mode"),
+        ];
+        for (n, name) in expect {
+            assert_eq!((noun_name(n, false).as_str(), noun_name(n, true).as_str()), (name, name));
+        }
+        assert_eq!((noun_name(52, false).as_str(), noun_name(52, true).as_str()), ("Run Automation", "Running Automation"));
+        let names: Vec<&str> = CATEGORIES.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Volume & Mute", "Loudness", "Tone", "Crossfeed", "Volume Leveller", "Psychoacoustic Bass",
+                           "Subharmonic Synth", "Tube Modeller", "Upmixer", "Output Limiter", "Device", "Bluetooth",
+                           "AirPlay", "Wi-Fi", "Channels", "Filters", "Tools", "Display", "Auxiliary Outputs", "Status"]);
+        let t = radio();
+        assert_eq!(enum_labels(TONE_MODE).unwrap(), ["Standard", "Quad 33", "Quad 34"]);
+        assert!(is_page_noun(WIFI_STATUS as usize, &t) && !t[WIFI_STATUS as usize].is_bindable());
+        assert!(!is_page_noun(PRESET_PREVIOUS as usize, &t) && t[PRESET_PREVIOUS as usize].is_bindable());
+        assert!(bar_allowed(TONE_BASS as usize, &t, true) && bar_allowed(BT_BITRATE as usize, &t, true));
     }
 
     #[test]
@@ -573,7 +680,7 @@ mod tests {
     #[test]
     fn bluetooth_is_absent_without_the_radio() {
         let t = plain();
-        for n in BLUETOOTH {
+        for &n in BLUETOOTH {
             let d = &t[n as usize];
             assert!(!d.is_bindable() && !d.is_displayable() && !is_page_noun(n as usize, &t), "noun {n}");
         }
@@ -631,19 +738,32 @@ mod tests {
         assert_eq!((s["displayBar"].as_bool(), s["displayScroll"].as_bool()), (Some(false), Some(false)));
     }
 
+    /// macOS `testTermNounsHaveAReadableValue`.
+    #[test]
+    fn automations_watch_what_an_indicator_shows() {
+        let t = radio();
+        for n in [107, 108, 110, 2, 28, 7, 6] {
+            assert!(is_watchable(n, &t), "noun {n}");
+        }
+        for n in [52, 109, 48, 81, 87, 56, 200] {
+            assert!(!is_watchable(n, &t), "noun {n}");
+        }
+    }
+
     #[test]
     fn catalog_json_shape() {
         let c = catalog_json();
         assert_eq!(c["names"].as_array().unwrap().len(), noun::COUNT);
         assert_eq!(c["names"][8], "Clear Clipping");
         assert_eq!(c["indicatorNames"][8], "Clipping");
-        assert_eq!(c["indicatorNames"][52], "Running Macro");
+        assert_eq!(c["indicatorNames"][52], "Running Automation");
         assert_eq!(c["enumLabels"]["80"][0], "0.67 ms");
         assert_eq!(c["btCommands"]["86"], "Play/Pause");
         let fams = c["categories"].as_array().unwrap();
-        assert_eq!(fams[9]["name"], "Device");
-        assert_eq!(fams[10]["name"], "Bluetooth");
-        assert_eq!(fams[10]["enable"], -1);
+        assert_eq!(fams[10]["name"], "Device");
+        assert_eq!(fams[11]["name"], "Bluetooth");
+        assert_eq!((fams[11]["enable"].clone(), fams[10]["enable"].clone()), (json!(99), json!(-1)));
         assert_eq!(fams[1]["enable"], 3);
+        assert_eq!((c["pageLabels"][1].clone(), c["pageLabels"][115].clone()), (json!("Max Volume"), json!("Tone Mode")));
     }
 }

@@ -39,8 +39,7 @@ AppWindow {
     property var meter: []
 
     function refreshHeadroom() {
-        var h = bridge.fetchSubharmHeadroom()
-        headroom = (h === undefined) ? 0 : h
+        bridge.fetchSubharmHeadroom(function (db) { headroom = db })
     }
     onParamsChanged: if (visible) refreshHeadroom()
     onVisibleChanged: {
@@ -52,7 +51,7 @@ AppWindow {
     Timer {
         interval: 100
         repeat: true
-        running: win.visible && bridge.connected && win.active
+        running: win.visible && win.visibility !== Window.Minimized && bridge.connected && win.active
         onTriggered: win.meter = bridge.fetchSubharmMeter()
         onRunningChanged: if (!running) win.meter = []
     }
@@ -71,6 +70,7 @@ AppWindow {
         bridge.setSubharmParam(pTop, -30)
     }
     function outputNames() {
+        bridge.namesRevision
         var n = []
         for (var o = 0; o < numOut; o++) n.push(bridge.channelName(o + 2))
         return n
@@ -188,11 +188,27 @@ AppWindow {
                         onPaint: {
                             var ctx = getContext("2d")
                             ctx.reset()
-                            var left = 24, w = width - left, h = height - 16
+                            // Above the curves, a strip names each source range
+                            // and points at the sub it makes
+                            var left = 24, w = width - left, top = 48, base = height - 16
                             var lo = Math.log(16), hi = Math.log(250)
                             var dbTop = 18, dbBottom = -42
                             function xOf(f) { return left + (Math.log(f) - lo) / (hi - lo) * w }
-                            function yOf(db) { return (dbTop - Math.max(dbBottom, Math.min(dbTop, db))) / (dbTop - dbBottom) * h }
+                            function yOf(db) { return top + (dbTop - Math.max(dbBottom, Math.min(dbTop, db))) / (dbTop - dbBottom) * (base - top) }
+                            // The LF boost: a 70 Hz bell, Q 0.9, on the whole output
+                            function bell(f) {
+                                if (boost <= 0) return 0
+                                var A = Math.pow(10, boost / 40), Q = 0.9, r = f / 70, k = 1 - r * r
+                                return 10 * Math.log((k * k + Math.pow(A * r / Q, 2)) / (k * k + Math.pow(r / (A * Q), 2))) / Math.LN10
+                            }
+                            // A label over the drawing, on a patch of the card's colour
+                            function label(text, x, y, colour) {
+                                var tw = ctx.measureText(text).width + 4
+                                ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.controlBackground, 0.85) : "rgba(24,24,26,0.85)"
+                                ctx.fillRect(x - tw / 2, y - 8, tw, 10)
+                                ctx.fillStyle = colour
+                                ctx.fillText(text, x, y)
+                            }
 
                             // Grid
                             ctx.lineWidth = 1
@@ -203,22 +219,23 @@ AppWindow {
                             var fm = [20, 50, 100, 200]
                             for (var i = 0; i < fm.length; i++) {
                                 var x = xOf(fm[i])
-                                ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke()
-                                ctx.fillText(String(fm[i]), x, h + 12)
+                                ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, base); ctx.stroke()
+                                ctx.fillText(String(fm[i]), x, base + 12)
                             }
                             ctx.textAlign = "right"
                             var dm = [12, 0, -12, -24, -36]
                             for (i = 0; i < dm.length; i++) {
                                 var y = yOf(dm[i])
+                                ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.gray, dm[i] === 0 ? 0.4 : 0.15) : "rgba(255,255,255," + (dm[i] === 0 ? 0.2 : 0.07) + ")"
                                 ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + w, y); ctx.stroke()
                                 ctx.fillText((dm[i] > 0 ? "+" : "") + dm[i], left - 4, y + 3)
                             }
+                            ctx.textAlign = "center"
 
                             if (!shown) {
-                                ctx.textAlign = "center"
                                 ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.5) : "rgba(255,255,255,0.35)"
                                 ctx.font = "12px sans-serif"
-                                ctx.fillText("Disabled", left + w / 2, h / 2)
+                                ctx.fillText("Disabled", left + w / 2, (top + base) / 2)
                                 return
                             }
 
@@ -229,62 +246,73 @@ AppWindow {
                                 { lvl: lvTop, src: [112, 160], sub: [56, 80], col: "191,90,242",  from: 136, to: 68 }]
                             var anyOn = false
                             for (i = 0; i < bands.length; i++) {
-                                var b = bands[i], isOn = b.lvl > -30
-                                anyOn = anyOn || isOn
-                                ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.label, isOn ? 0.10 : 0.04) : "rgba(255,255,255," + (isOn ? 0.06 : 0.025) + ")"
-                                ctx.fillRect(xOf(b.src[0]), 0, xOf(b.src[1]) - xOf(b.src[0]), h)
-                                if (!isOn) continue
-                                // The divider's own gain: 0 dB comes out 1.4 dB down
-                                var yTop = yOf(b.lvl + 20 * Math.log(0.849) / Math.LN10)
-                                ctx.fillStyle = isMacOS ? MacColors.opacity([MacColors.accent, MacColors.orange, MacColors.purple][i], 0.4) : "rgba(" + b.col + ",0.45)"
-                                ctx.strokeStyle = isMacOS ? MacColors.opacity([MacColors.accent, MacColors.orange, MacColors.purple][i], 0.9) : "rgba(" + b.col + ",0.95)"
-                                ctx.fillRect(xOf(b.sub[0]), yTop, xOf(b.sub[1]) - xOf(b.sub[0]), h - yTop)
-                                ctx.strokeRect(xOf(b.sub[0]) + 0.5, yTop + 0.5, xOf(b.sub[1]) - xOf(b.sub[0]) - 1, h - yTop - 1)
-                                // ÷2 arrow from source to sub
-                                var ya = 8 + i * 11
-                                ctx.setLineDash([2, 2])
-                                ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.label, 0.3) : "rgba(255,255,255,0.4)"
-                                ctx.beginPath(); ctx.moveTo(xOf(b.from), ya); ctx.lineTo(xOf(b.to), ya); ctx.stroke()
-                                ctx.setLineDash([])
-                                ctx.beginPath(); ctx.moveTo(xOf(b.to) + 4, ya - 3); ctx.lineTo(xOf(b.to), ya); ctx.lineTo(xOf(b.to) + 4, ya + 3); ctx.stroke()
-                                ctx.textAlign = "center"
-                                ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.8) : "rgba(255,255,255,0.55)"
-                                ctx.fillText("÷2", (xOf(b.from) + xOf(b.to)) / 2, ya - 2)
+                                var s = bands[i], sOn = s.lvl > -30, s0 = xOf(s.src[0]), s1 = xOf(s.src[1])
+                                anyOn = anyOn || sOn
+                                ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.label, sOn ? 0.10 : 0.04) : "rgba(255,255,255," + (sOn ? 0.06 : 0.025) + ")"
+                                ctx.fillRect(s0, top, s1 - s0, base - top)
+                                ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.secondaryLabel, sOn ? 0.5 : 0.25) : "rgba(255,255,255," + (sOn ? 0.35 : 0.18) + ")"
+                                ctx.beginPath(); ctx.moveTo(s0 + 1, 10); ctx.lineTo(s0 + 1, 6); ctx.lineTo(s1 - 1, 6); ctx.lineTo(s1 - 1, 10); ctx.stroke()
+                                label(s.src[0] + "-" + s.src[1], (s0 + s1) / 2, 9,
+                                      isMacOS ? MacColors.opacity(MacColors.secondaryLabel, sOn ? 0.85 : 0.4) : "rgba(255,255,255," + (sOn ? 0.65 : 0.3) + ")")
                             }
 
-                            // LF boost: a 70 Hz bell, Q 0.9, on the whole output
                             if (boost > 0) {
-                                var A = Math.pow(10, boost / 40), Q = 0.9
                                 ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.green, 0.8) : "#32d74b"
                                 ctx.lineWidth = 1.5
                                 ctx.beginPath()
                                 for (var px = 0; px <= w; px += 2) {
-                                    var f = Math.exp(lo + px / w * (hi - lo)), r = f / 70, k = 1 - r * r
-                                    var num = k * k + Math.pow(A * r / Q, 2), den = k * k + Math.pow(r / (A * Q), 2)
-                                    var g = 10 * Math.log(num / den) / Math.LN10
-                                    if (px === 0) ctx.moveTo(left + px, yOf(g)); else ctx.lineTo(left + px, yOf(g))
+                                    var yb = yOf(bell(Math.exp(lo + px / w * (hi - lo))))
+                                    if (px === 0) ctx.moveTo(left + px, yb); else ctx.lineTo(left + px, yb)
                                 }
                                 ctx.stroke()
                                 ctx.lineWidth = 1
+                                label("LF boost", xOf(70), Math.max(top + 9, yOf(bell(70)) - 5), isMacOS ? MacColors.green : "#32d74b")
                             }
 
-                            // Sub ceiling (0 dBFS = off)
-                            if (ceiling < 0) {
+                            for (i = 0; i < bands.length; i++) {
+                                var b = bands[i]
+                                if (b.lvl <= -30) continue
+                                // The divider's own gain: 0 dB comes out 1.4 dB
+                                // down. The boost tilts the top
+                                var x0 = xOf(b.sub[0]), x1 = xOf(b.sub[1]), own = b.lvl + 20 * Math.log(0.849) / Math.LN10
+                                ctx.fillStyle = isMacOS ? MacColors.opacity([MacColors.accent, MacColors.orange, MacColors.purple][i], 0.4) : "rgba(" + b.col + ",0.45)"
+                                ctx.strokeStyle = isMacOS ? MacColors.opacity([MacColors.accent, MacColors.orange, MacColors.purple][i], 0.9) : "rgba(" + b.col + ",0.95)"
+                                ctx.beginPath()
+                                ctx.moveTo(x0 + 0.5, base)
+                                for (var k = 0; k <= 16; k++)
+                                    ctx.lineTo(x0 + 0.5 + k / 16 * (x1 - x0 - 1), yOf(own + bell(b.sub[0] * Math.pow(b.sub[1] / b.sub[0], k / 16))))
+                                ctx.lineTo(x1 - 0.5, base)
+                                ctx.closePath()
+                                ctx.fill()
+                                ctx.stroke()
+                                // Its range: inside when there is room, else just above
+                                var mid = yOf(own + bell(Math.sqrt(b.sub[0] * b.sub[1]))), inside = base - mid > 18
+                                ctx.fillStyle = isMacOS ? (inside ? "white" : MacColors.opacity(MacColors.label, 0.7)) : "rgba(255,255,255," + (inside ? 0.9 : 0.7) + ")"
+                                ctx.fillText(b.sub[0] + "-" + b.sub[1], (x0 + x1) / 2, inside ? mid + 12 : mid - 4)
+                                // ÷2 arrow from source to sub
+                                var ya = 19 + i * 10, xt = xOf(b.to)
+                                ctx.setLineDash([2, 2])
+                                ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.label, 0.3) : "rgba(255,255,255,0.4)"
+                                ctx.beginPath(); ctx.moveTo(xOf(b.from), ya); ctx.lineTo(xt + 3, ya); ctx.stroke()
+                                ctx.setLineDash([])
+                                ctx.beginPath(); ctx.moveTo(xt + 4, ya - 3); ctx.lineTo(xt, ya); ctx.lineTo(xt + 4, ya + 3); ctx.stroke()
+                                label("÷2", (xOf(b.from) + xt) / 2, ya + 3, isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.8) : "rgba(255,255,255,0.6)")
+                            }
+
+                            // Where the sub's own limiter starts (0 dBFS = off)
+                            if (ceiling < 0 && anyOn) {
                                 var yc = yOf(ceiling)
                                 ctx.setLineDash([4, 3])
                                 ctx.strokeStyle = isMacOS ? MacColors.opacity(MacColors.red, 0.65) : "#ff453a"
                                 ctx.beginPath(); ctx.moveTo(left, yc); ctx.lineTo(xOf(80), yc); ctx.stroke()
                                 ctx.setLineDash([])
-                                ctx.textAlign = "left"
-                                ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.red, 0.8) : "#ff6961"
-                                ctx.fillText("ceiling", xOf(80) + 4, yc + 3)
+                                label("ceiling", xOf(80) + 20, yc + 3, isMacOS ? MacColors.opacity(MacColors.red, 0.8) : "#ff6961")
                             }
 
                             if (!anyOn) {
-                                ctx.textAlign = "center"
                                 ctx.fillStyle = isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.6) : "rgba(255,255,255,0.35)"
                                 ctx.font = "12px sans-serif"
-                                ctx.fillText("All bands off", left + w / 2, h / 2)
+                                ctx.fillText("All bands off", left + w / 2, (top + base) / 2)
                             }
                         }
                     }

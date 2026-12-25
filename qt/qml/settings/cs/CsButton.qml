@@ -3,7 +3,9 @@ import QtQuick.Controls 2.15
 import "../../components"
 
 // A compact button: outlined (secondary), filled accent (primary), or a
-// bare glyph (icon only, for trash / reorder / run).
+// bare glyph (icon only, for trash / reorder / run). `usable` false greys it
+// but leaves its tooltip, which says why (`enabled` false would switch the
+// hover off too).
 Rectangle {
     id: btn
     property string text: ""
@@ -12,6 +14,8 @@ Rectangle {
     property bool bare: false
     property color glyphColor: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.6)
     property string tip: ""
+    property bool usable: true
+    readonly property bool live: enabled && usable
     signal clicked()
 
     implicitWidth: bare ? 24 : Math.max(64, row.implicitWidth + 24)
@@ -19,10 +23,10 @@ Rectangle {
     width: implicitWidth
     height: implicitHeight
     radius: bare ? 6 : 8
-    opacity: enabled ? 1 : 0.4
-    color: isMacOS ? (primary ? (mouse.pressed ? MacColors.defaultButtonPressed : MacColors.prominentButton) : bare ? "transparent" : mouse.pressed ? Qt.rgba(1, 1, 1, 0.36) : MacColors.control)
-         : primary ? (mouse.pressed ? "#0060cc" : "#0a7cff")
-         : mouse.pressed ? Qt.rgba(1, 1, 1, 0.13) : mouse.containsMouse ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
+    opacity: live ? 1 : 0.4
+    color: isMacOS ? (primary ? (mouse.pressed && live ? MacColors.defaultButtonPressed : MacColors.prominentButton) : bare ? "transparent" : mouse.pressed && live ? Qt.rgba(1, 1, 1, 0.36) : MacColors.control)
+         : primary ? (mouse.pressed && live ? "#0060cc" : "#0a7cff")
+         : mouse.pressed && live ? Qt.rgba(1, 1, 1, 0.13) : mouse.containsMouse && live ? Qt.rgba(1, 1, 1, 0.07) : "transparent"
     border.color: isMacOS ? "transparent" : primary || bare ? "transparent" : Qt.rgba(1, 1, 1, 0.18)
 
     Row {
@@ -33,7 +37,7 @@ Rectangle {
             visible: btn.icon !== ""
             name: btn.icon
             size: btn.bare ? 14 : 13
-            color: isMacOS ? (btn.bare ? btn.glyphColor : MacColors.label) : btn.bare ? (mouse.containsMouse && btn.enabled ? "white" : btn.glyphColor) : "white"
+            color: isMacOS ? (btn.bare ? btn.glyphColor : MacColors.label) : btn.bare ? (mouse.containsMouse && btn.live ? "white" : btn.glyphColor) : "white"
             anchors.verticalCenter: parent.verticalCenter
         }
         Text {
@@ -50,8 +54,8 @@ Rectangle {
         id: mouse
         anchors.fill: parent
         hoverEnabled: true
-        cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-        onClicked: btn.clicked()
+        cursorShape: btn.live ? Qt.PointingHandCursor : Qt.ArrowCursor
+        onClicked: if (btn.live) btn.clicked()
     }
     ToolTip.text: btn.tip
     ToolTip.visible: btn.tip !== "" && mouse.containsMouse

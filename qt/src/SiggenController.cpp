@@ -1,6 +1,8 @@
 #include "SiggenController.h"
 #include "DSPiBridge.h"
 
+#include <QThreadPool>
+
 #include <cstring>
 #include <cmath>
 
@@ -50,45 +52,98 @@ SiggenController::SiggenController(DSPiBridge *bridge, QObject *parent)
     onDeviceChanged();
 }
 
+// Device work runs on a worker, one piece at a time in order; what it returns
+// then runs here, unless the board changed meanwhile
+void SiggenController::post(Work work) {
+    m_queue.append(work);
+    pump();
+}
+
+void SiggenController::pump() {
+    if (m_inFlight || m_queue.isEmpty()) return;
+    const Work work = m_queue.takeFirst();
+    m_inFlight = true;
+    FfiCore *core = m_core;
+    const quint64 generation = m_generation;
+    QThreadPool::globalInstance()->start([this, core, work, generation]() {
+        dspi_set_thread_reads_capped(true);
+        const std::function<void()> then = work(core);
+        dspi_set_thread_reads_capped(false);
+        QMetaObject::invokeMethod(this, [this, then, generation]() {
+            m_inFlight = false;
+            if (generation == m_generation && then) then();
+            pump();
+        }, Qt::QueuedConnection);
+    });
+}
+
 // A new device (or none): read its generator once, adopt its applied signal
 void SiggenController::onDeviceChanged() {
     const bool usable = m_bridge->connected() && m_bridge->compat() == COMPAT_OK;
     const QString serial = usable ? m_bridge->selectedSerial() : QString();
     if (serial == m_serial) return;
     m_serial = serial;
+    m_generation++;
+    m_queue.clear();
+    m_statusQueued = false;
     m_apply.stop();
     std::memset(&m_status, 0, sizeof(m_status));
     std::memset(&m_sent, 0, sizeof(m_sent));
     std::memset(&m_caps, 0, sizeof(m_caps));
-    if (usable && !dspi_siggen_fetch_caps(m_core, &m_caps)) {
-        // USB trouble, not a missing generator: try again on the next change
-        std::memset(&m_caps, 0, sizeof(m_caps));
-        m_serial.clear();
-    } else if (usable && m_caps.supported) {
-        SiggenConfig applied;
-        // The device's applied signal becomes the draft, unless it is an
-        // Identify left behind (Channel ID on one output)
-        if (dspi_siggen_get_config(m_core, &applied) && applied.channel_mask != 0
-            && applied.signal_type != TypeChannelId) {
-            m_draft = applied;
-        } else {
-            m_draft.channel_mask &= uint16_t(usableMask());
-            if (!m_draft.channel_mask) m_draft.channel_mask = 1;
-        }
-        dspi_siggen_get_status(m_core, &m_status);
-        if (running()) m_sent = m_draft;
-    }
     emit capsChanged();
     emit draftChanged();
     emit statusChanged();
     updatePolling();
+    if (!usable) return;
+    post([this](FfiCore *core) -> std::function<void()> {
+        SiggenCaps caps {};
+        SiggenConfig applied {};
+        SiggenStatus status {};
+        const bool read = dspi_siggen_fetch_caps(core, &caps);
+        const bool on = read && caps.supported;
+        const bool haveConfig = on && dspi_siggen_get_config(core, &applied);
+        if (on) dspi_siggen_get_status(core, &status);
+        return [this, read, caps, haveConfig, applied, status]() {
+            if (!read) {
+                // USB trouble, not a missing generator: try again on the next change
+                m_serial.clear();
+                return;
+            }
+            if (!caps.supported) return;
+            m_caps = caps;
+            // The device's applied signal becomes the draft, unless it is an
+            // Identify left behind (Channel ID on one output)
+            if (haveConfig && applied.channel_mask != 0 && applied.signal_type != TypeChannelId) {
+                m_draft = applied;
+            } else {
+                m_draft.channel_mask &= uint16_t(usableMask());
+                if (!m_draft.channel_mask) m_draft.channel_mask = 1;
+            }
+            m_status = status;
+            if (running()) m_sent = m_draft;
+            emit capsChanged();
+            emit draftChanged();
+            emit statusChanged();
+            updatePolling();
+        };
+    });
 }
 
 void SiggenController::refreshStatus() {
-    if (!m_caps.supported || m_bridge->deviceFlowRunning()) return;
-    SiggenStatus s;
-    if (!dspi_siggen_get_status(m_core, &s)) return;
-    if (std::memcmp(&s, &m_status, sizeof(s)) != 0) {
+    if (!m_caps.supported || m_bridge->deviceFlowRunning() || m_statusQueued) return;
+    m_statusQueued = true;
+    post([this](FfiCore *core) -> std::function<void()> {
+        SiggenStatus s {};
+        const bool ok = dspi_siggen_get_status(core, &s);
+        return [this, ok, s]() {
+            m_statusQueued = false;
+            takeStatus(ok, s);
+        };
+    });
+}
+
+void SiggenController::takeStatus(bool ok, const SiggenStatus &s) {
+    if (ok && std::memcmp(&s, &m_status, sizeof(s)) != 0) {
         m_status = s;
         emit statusChanged();
     }
@@ -243,40 +298,58 @@ void SiggenController::applyLive() {
         stop();
         return;
     }
-    if (dspi_siggen_set_config(m_core, &c)) m_sent = c;
-    refreshStatus();
+    m_sent = c;
+    post([this, c](FfiCore *core) -> std::function<void()> {
+        const bool sent = dspi_siggen_set_config(core, &c);
+        SiggenStatus s {};
+        const bool ok = dspi_siggen_get_status(core, &s);
+        return [this, sent, ok, s]() {
+            if (!sent) std::memset(&m_sent, 0, sizeof(m_sent));
+            takeStatus(ok, s);
+        };
+    });
 }
 
-bool SiggenController::start() {
-    if (!m_caps.supported) return false;
+void SiggenController::start() {
+    if (!m_caps.supported) return;
     m_apply.stop();
-    SiggenConfig c = normalised(m_draft);
-    if (!c.channel_mask) return false;
-    if (!dspi_siggen_set_config(m_core, &c)) return false;
-    // The device ACKs a config it refuses; idle, it applies one at once
-    SiggenConfig back;
-    if (!running() && dspi_siggen_get_config(m_core, &back)
-        && (back.signal_type != c.signal_type || back.channel_mask != c.channel_mask)) {
-        refreshStatus();
-        return false;
-    }
-    bool ok = dspi_siggen_control(m_core, SIGGEN_CTL_START);
-    if (ok) m_sent = c;
-    refreshStatus();
-    return ok;
+    const SiggenConfig c = normalised(m_draft);
+    if (!c.channel_mask) return;
+    startSignal(c, !running());
 }
 
-void SiggenController::stop() {
-    m_apply.stop();
-    dspi_siggen_control(m_core, SIGGEN_CTL_STOP);
-    refreshStatus();
+// The device ACKs a config it refuses; idle, it applies one at once, so
+// `check` reads it back before starting it
+void SiggenController::startSignal(const SiggenConfig &c, bool check) {
+    post([this, c, check](FfiCore *core) -> std::function<void()> {
+        bool started = dspi_siggen_set_config(core, &c);
+        SiggenConfig back {};
+        if (started && check && dspi_siggen_get_config(core, &back)
+            && (back.signal_type != c.signal_type || back.channel_mask != c.channel_mask))
+            started = false;
+        started = started && dspi_siggen_control(core, SIGGEN_CTL_START);
+        SiggenStatus s {};
+        const bool ok = dspi_siggen_get_status(core, &s);
+        return [this, c, check, started, ok, s]() {
+            if (started) m_sent = c;
+            takeStatus(ok, s);
+            if (!started && check) emit refused();
+        };
+    });
 }
 
-void SiggenController::stopNow() {
+void SiggenController::control(uint16_t action) {
     m_apply.stop();
-    dspi_siggen_control(m_core, SIGGEN_CTL_STOP_NOW);
-    refreshStatus();
+    post([this, action](FfiCore *core) -> std::function<void()> {
+        dspi_siggen_control(core, action);
+        SiggenStatus s {};
+        const bool ok = dspi_siggen_get_status(core, &s);
+        return [this, ok, s]() { takeStatus(ok, s); };
+    });
 }
+
+void SiggenController::stop() { control(SIGGEN_CTL_STOP); }
+void SiggenController::stopNow() { control(SIGGEN_CTL_STOP_NOW); }
 
 void SiggenController::identify(int output) {
     if (!m_caps.supported || output < 0 || output > 15) return;
@@ -288,6 +361,5 @@ void SiggenController::identify(int output) {
     c.repeat = 2;
     c.p[0] = 120.0f;
     m_apply.stop();
-    if (dspi_siggen_set_config(m_core, &c) && dspi_siggen_control(m_core, SIGGEN_CTL_START)) m_sent = c;
-    refreshStatus();
+    startSignal(c, false);
 }

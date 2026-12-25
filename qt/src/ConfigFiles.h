@@ -1,6 +1,7 @@
 #ifndef CONFIGFILES_H
 #define CONFIGFILES_H
 
+#include <QJSValue>
 #include <QObject>
 #include <QUrl>
 #include <QVariantMap>
@@ -21,14 +22,15 @@ public:
     Q_INVOKABLE QVariantMap exportConfiguration(const QUrl &file);
     // {ok, error, name, platform, firmware, saved, crossPlatform}
     Q_INVOKABLE QVariantMap inspectConfiguration(const QUrl &file);
-    // {ok, error, lines, clean}
-    Q_INVOKABLE QVariantMap importConfiguration(const QUrl &file, bool volumes, bool hardware);
+    // Runs on a worker (`bridge.operation`); done({ok, error, lines, clean})
+    Q_INVOKABLE void importConfiguration(const QUrl &file, bool volumes, bool hardware, const QJSValue &done = QJSValue());
 
     Q_INVOKABLE QVariantMap exportFilters(const QUrl &file);
     // {ok, error, kind ("native" / "rew"), channels: [{wire, label, bands, checked}], filters, preamp}
     Q_INVOKABLE QVariantMap inspectFilters(const QUrl &file);
-    // The file last inspected, to the chosen channels (wire indices): {ok, error, lines}
-    Q_INVOKABLE QVariantMap importFilters(const QVariantList &wires);
+    // The file last inspected, to the chosen channels (wire indices):
+    // done({ok, error, lines})
+    Q_INVOKABLE void importFilters(const QVariantList &wires, const QJSValue &done = QJSValue());
 
 private:
     bool readFile(const QUrl &file, QByteArray &out, QString &error);

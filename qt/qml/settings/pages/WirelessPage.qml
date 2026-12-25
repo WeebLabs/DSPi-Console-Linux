@@ -4,10 +4,10 @@ import "../"
 import "../../components"
 
 // Settings > Wireless, as on macOS (WirelessSettingsView): the Wi-Fi network
-// the device joins, Wi-Fi control (this computer's access token, open mode,
-// the port), and Reset Wireless Settings. Every change goes over USB; over
-// Wi-Fi the page is read-only (a change could cut off the link it travels
-// on). Shown only for a board with a radio (RADIO.PRESENCE).
+// the device joins, Wi-Fi and Bluetooth control (this computer's access
+// token, open mode, the port), and Reset Wireless Settings. Every change goes
+// over USB; otherwise the page is read-only (a change could cut off the link
+// it travels on). Shown only for a board with a radio (RADIO.PRESENCE).
 SettingsPage {
     id: page
     title: "Wireless"
@@ -18,8 +18,9 @@ SettingsPage {
     readonly property var op: wifi.op
     readonly property bool working: op.running === true
     readonly property var result: op.result || ({})
-    // Over Wi-Fi nothing changes here (macOS readOnlyReason)
-    readonly property bool readOnly: bridge.onWifi || bridge.isRemote
+    // Off USB nothing changes here (macOS readOnlyReason)
+    readonly property bool readOnly: bridge.onWireless || bridge.isRemote
+    readonly property bool bleSupported: bridge.onBluetooth || (!!snap && snap.ble_supported === true)
     readonly property bool locked: readOnly || working
     // Over Wi-Fi the link itself proves control is on with this computer's token
     readonly property string wifiHost: (wifi.status.wifi_host || "").split(":")[0]
@@ -28,6 +29,10 @@ SettingsPage {
     // The network a join was started for, and which section the last
     // failure belongs under (macOS lastAction)
     property string joinSsid: ""
+    readonly property string opSsid: op.op === "join" ? (op.ssid || joinSsid) : joinSsid
+    // Asked to replace another computer's token, and told no
+    property bool keptToken: false
+    onWorkingChanged: if (working) keptToken = false
     property string resetDone: ""
 
     readonly property color secondary: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
@@ -48,14 +53,20 @@ SettingsPage {
         function onOpFinished(name, result) {
             if (name === "reset_wireless" && result.ok === true) page.resetDone = page.copy.reset_done || "Wireless settings reset"
             // Provisioning a device another computer set up asks first
-            if (name === "provision" && result.ok === false && result.error && result.error.code === "needs_confirmation")
-                replaceDialog.open()
+            if ((name === "provision" || name === "enable_ble") && result.ok === false && result.error && result.error.code === "needs_confirmation") {
+                replaceDialog.ask(name, true)
+            }
         }
     }
 
     // The failure line under `area` (macOS failureLine)
     function failure(area) {
-        if (working || result.ok !== false || !result.error) return null
+        if (working) return null
+        if (area === "control" && keptToken && snap && snap.token_state === "another_computer") return { line: copy.token_unknown_here || "" }
+        // The page could not be read (macOS shows its failed read the same)
+        if (area === "network" && reply.error && !radioAbsent && result.ok !== false
+            && !(readOnly && reply.error.code === "not_over_usb")) return reply.error
+        if (result.ok !== false || !result.error) return null
         if (op.op === "scan" || op.op === "set_bt_config" || op.op === "forget_pairings") return null
         if (result.error.code === "needs_confirmation") return null
         return result.error.area === area ? result.error : null
@@ -112,10 +123,26 @@ SettingsPage {
         SettingsStatusLine { x: 14; width: parent.width - 28; anchors.verticalCenter: parent.verticalCenter; text: parent.text }
     }
 
-    // ── Read-only banner (over Wi-Fi) ──
+    // ── Read-only banner (off USB) ──
     SettingsSection {
         visible: page.readOnly
-        WiredOnlyCaption { text: page.copy.over_wifi_banner || "" }
+        WiredOnlyCaption {
+            text: (bridge.onWifi ? page.copy.over_wifi_banner : bridge.onBluetooth ? page.copy.over_bluetooth_banner
+                   : page.bleSupported ? page.copy.not_over_usb_banner : page.copy.not_over_usb_wifi_banner) || ""
+        }
+    }
+
+    // ── The keyring with the access tokens is locked ──
+    SettingsSection {
+        visible: wifi.status.token_store_locked === true
+        SettingsRow {
+            title: "Keyring Locked"
+            detail: wifi.status.token_store_message || ""
+            detailColor: page.orange
+            icon: "lock"
+            iconAlways: true
+            AppButton { text: "Unlock..."; onClicked: wifi.unlockTokens() }
+        }
     }
 
     // ── The radio did not start ──
@@ -131,6 +158,7 @@ SettingsPage {
         visible: !page.radioAbsent
         title: page.copy.network_section || "Wi-Fi Network"
         icon: "wifi"
+        busy: wifi.reading
 
         SettingsRow {
             id: networkRow
@@ -139,7 +167,7 @@ SettingsPage {
             iconAlways: true
             detail: {
                 if (page.working && page.op.op === "join")
-                    return joinSheet.stageText(page.op.stage, page.joinSsid || (page.snap ? page.snap.ssid : ""))
+                    return joinSheet.stageText(page.op.stage, page.opSsid || (page.snap ? page.snap.ssid : ""))
                 if (page.reachedOverWiFi) return page.copy.connected_over_wifi || "Connected over Wi-Fi"
                 if (page.snap) return page.snap.network_status || ""
                 return page.copy.not_set || "Not set"
@@ -186,6 +214,21 @@ SettingsPage {
                 selectionColor: isMacOS ? MacColors.selectedControl : "#0a7cff"
             }
         }
+        SettingsRow {
+            readonly property var country: page.snap ? page.snap.country : null
+            visible: !!country
+            title: "Country"
+            icon: "flag"
+            iconAlways: true
+            detail: country ? country.caption : ""
+            detailColor: country && country.refused ? page.orange : (isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5))
+            Text {
+                textFormat: Text.PlainText
+                text: parent.parent.country ? parent.parent.country.name : ""
+                font.pixelSize: 13
+                color: page.secondary
+            }
+        }
         SwitchRow {
             title: page.copy.join_switch_title || "Join This Network"
             detail: page.copy.join_switch_detail || ""
@@ -198,13 +241,17 @@ SettingsPage {
         ErrorLine { error: page.failure("network") }
     }
 
-    // ── Wi-Fi Control ──
+    // ── Wi-Fi and Bluetooth control ──
     SettingsSection {
         id: controlSection
         visible: !page.radioAbsent
-        title: page.copy.control_section || "Wi-Fi Control"
+        title: (page.bleSupported ? page.copy.wireless_control_section : page.copy.control_section) || "Wi-Fi Control"
         icon: "radiowaves"
+        busy: page.working && ["provision", "disable_control", "enable_ble", "disable_ble", "new_token", "set_open_mode"].indexOf(page.op.op) >= 0
         readonly property bool enabledInFlash: page.snap ? page.snap.control_enabled === true : page.reachedOverWiFi
+        readonly property bool bleEnabled: !!page.snap && page.snap.ble_enabled === true
+        // Open mode and the token are for every control link
+        readonly property bool anyEnabled: enabledInFlash || bleEnabled
 
         SettingsRow {
             title: page.copy.control_title || "Enable Wi-Fi Control"
@@ -231,10 +278,71 @@ SettingsPage {
                 }
             }
         }
+        SettingsRow {
+            visible: page.bleSupported
+            title: page.copy.ble_title || ""
+            detail: page.copy.ble_detail || ""
+            enabled: !page.locked
+            Row {
+                spacing: 10
+                RadioPill {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: page.snap ? page.snap.ble_pill : ""
+                    tint: page.snap ? page.snap.ble_pill_tint : "secondary"
+                }
+                RadioSwitch {
+                    anchors.verticalCenter: parent.verticalCenter
+                    value: controlSection.bleEnabled
+                    onFlipped: {
+                        if (on) wifi.enableBluetoothControl(false)
+                        else wifi.disableBluetoothControl()
+                    }
+                }
+            }
+        }
+        // Why this computer cannot use the Bluetooth control just shown on
+        // (macOS MacBluetoothRow)
+        Item {
+            id: hostRow
+            readonly property string state_: wifi.status.bluetooth || ""
+            readonly property string line: state_ === "off" ? (page.copy.host_bluetooth_off || "")
+                                         : state_ === "denied" ? (page.copy.host_bluetooth_denied || "")
+                                         : state_ === "none" ? (page.copy.host_bluetooth_none || "") : ""
+            visible: controlSection.bleEnabled && line !== ""
+            width: parent ? parent.width : 400
+            height: Math.max(hostButton.visible ? 44 : 36, hostText.implicitHeight + 16)
+            Icon {
+                x: 14
+                anchors.verticalCenter: parent.verticalCenter
+                name: "bluetooth-slash"
+                size: 14
+                color: page.secondary
+            }
+            Text {
+                id: hostText
+                textFormat: Text.PlainText
+                x: 36
+                width: parent.width - 50 - (hostButton.visible ? hostButton.width + 8 : 0)
+                anchors.verticalCenter: parent.verticalCenter
+                wrapMode: Text.WordWrap
+                text: hostRow.line
+                font.pixelSize: 12
+                color: page.secondary
+            }
+            AppButton {
+                id: hostButton
+                visible: hostRow.state_ === "off" && wifi.canOpenBluetoothSettings
+                anchors.right: parent.right
+                anchors.rightMargin: 14
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Open Settings"
+                onClicked: wifi.openBluetoothSettings()
+            }
+        }
         SwitchRow {
-            visible: controlSection.enabledInFlash && !!page.snap
-            title: page.copy.open_mode_title || ""
-            detail: page.copy.open_mode_caption || ""
+            visible: controlSection.anyEnabled && !!page.snap
+            title: page.snap ? page.snap.open_mode_title : ""
+            detail: page.snap ? page.snap.open_mode_caption : ""
             detailColor: page.snap && page.snap.open_mode ? page.orange : page.secondary
             icon: "people"
             iconAlways: true
@@ -247,7 +355,7 @@ SettingsPage {
             }
         }
         SettingsRow {
-            visible: controlSection.enabledInFlash
+            visible: controlSection.anyEnabled
             title: page.copy.token_title || "Access Token"
             icon: "lock"
             iconAlways: true
@@ -258,8 +366,10 @@ SettingsPage {
                 usable: !page.locked && !!page.snap
                 help: page.readOnly ? (page.copy.wired_only_help || "") : ""
                 onClicked: {
-                    if (page.snap.token_state === "not_set") wifi.provision(0, false)
-                    else replaceDialog.open()
+                    // With only Bluetooth control on, Wi-Fi control stays off
+                    if (page.snap.token_state !== "not_set") replaceDialog.ask(controlSection.enabledInFlash ? "provision" : "new_token")
+                    else if (controlSection.enabledInFlash) wifi.provision(0, false)
+                    else wifi.newToken()
                 }
             }
         }
@@ -279,7 +389,7 @@ SettingsPage {
         ErrorLine { error: page.failure("control") }
         DoneLine {
             text: !page.working && page.result.ok === true
-                  && ["provision", "disable_control", "set_open_mode"].indexOf(page.op.op) >= 0
+                  && ["provision", "disable_control", "enable_ble", "disable_ble", "new_token", "set_open_mode"].indexOf(page.op.op) >= 0
                   ? (page.copy.saved || "Saved to the device") : ""
         }
     }
@@ -290,7 +400,7 @@ SettingsPage {
         footnote: page.copy.footer || ""
         SettingsRow {
             title: page.copy.reset_title || ""
-            detail: page.copy.reset_detail || ""
+            detail: (page.bleSupported ? page.copy.reset_detail_ble : page.copy.reset_detail) || ""
             icon: "revert"
             iconAlways: true
             Row {
@@ -317,23 +427,33 @@ SettingsPage {
         id: joinSheet
         initialSsid: page.snap && page.snap.ssid ? page.snap.ssid : page.joinSsid
         canForget: !!page.snap && !!page.snap.ssid
+        keyStored: !!page.snap && page.snap.key_stored === true
         onJoinStarted: page.joinSsid = ssid
         onForgetRequested: wifi.forgetNetwork()
     }
 
     AppDialog {
         id: replaceDialog
+        property string action: ""
+        // The device asked, not the Regenerate button
+        property bool confirming: false
+        function ask(what, asked) { action = what; confirming = asked === true; open() }
         title: page.copy.regenerate_title || ""
         message: page.copy.regenerate_message || ""
         icon: "lock"
         iconTint: page.orange
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "replace", text: page.copy.regenerate_action || "Replace", role: "destructive" }]
-        onChosen: if (key === "replace") wifi.provision(0, true)
+        onChosen: {
+            if (key !== "replace") { page.keptToken = confirming; return }
+            if (action === "enable_ble") wifi.enableBluetoothControl(true)
+            else if (action === "new_token") wifi.newToken()
+            else wifi.provision(0, true)
+        }
     }
     AppDialog {
         id: openModeDialog
-        title: page.copy.open_mode_alert_title || ""
-        message: page.copy.open_mode_alert_message || ""
+        title: page.snap ? page.snap.open_mode_alert_title : ""
+        message: page.snap ? page.snap.open_mode_alert_message : ""
         icon: "people"
         iconTint: page.orange
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "allow", text: page.copy.open_mode_alert_action || "Allow", role: "destructive" }]
@@ -342,7 +462,7 @@ SettingsPage {
     AppDialog {
         id: resetDialog
         title: page.copy.reset_alert_title || ""
-        message: page.copy.reset_alert_message || ""
+        message: (page.bleSupported ? page.copy.reset_alert_message_ble : page.copy.reset_alert_message) || ""
         icon: "warning"
         iconTint: isMacOS ? MacColors.red : "#ff453a"
         buttons: [{ key: "cancel", text: "Cancel" }, { key: "reset", text: page.copy.reset_alert_action || "Reset", role: "destructive" }]

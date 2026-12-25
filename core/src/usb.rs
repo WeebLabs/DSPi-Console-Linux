@@ -220,7 +220,9 @@ impl UsbTransport {
     /// speaks (retrying while it boots), read its command set if paged and
     /// start the notification reader. Blocks for up to about 1.5 s.
     /// `local`: the UI is on this board (see [`UsbTransport::set_local_delivery`]).
-    pub fn open(handle: DeviceHandle<GlobalContext>, legacy_vid: bool, sink: Arc<dyn NotificationSink>, local: bool) -> Arc<Self> {
+    /// `started` gets the transport before the first request, for `abandon`.
+    pub fn open(handle: DeviceHandle<GlobalContext>, legacy_vid: bool, sink: Arc<dyn NotificationSink>, local: bool,
+                started: impl FnOnce(&Arc<Self>)) -> Arc<Self> {
         let t = Arc::new(Self {
             handle: Arc::new(handle),
             bus: FairLock::default(),
@@ -237,11 +239,9 @@ impl UsbTransport {
                 refused: AtomicBool::new(false),
             }),
         });
+        started(&t);
         for delay in OPEN_PROBE_DELAYS_MS {
-            if delay > 0 {
-                thread::sleep(Duration::from_millis(delay));
-            }
-            if t.probe() != ProbeOutcome::NotReady {
+            if !pause_while_open(&*t, delay) || t.probe() != ProbeOutcome::NotReady {
                 break;
             }
         }
@@ -249,11 +249,18 @@ impl UsbTransport {
         t
     }
 
-    /// The connection is gone: refuse everything from now on.
-    pub fn close(&self) {
+    /// Refuse everything from now on, and tell nobody anything more. Returns
+    /// at once; `close` also waits for the notification reader.
+    pub fn abandon(&self) {
         self.connected.store(false, Ordering::SeqCst);
-        self.reader.lock().unwrap().take();
+        self.delivery.local.store(false, Ordering::SeqCst);
         self.delivery.tap.lock().unwrap().take();
+    }
+
+    /// The connection is gone.
+    pub fn close(&self) {
+        self.abandon();
+        self.reader.lock().unwrap().take();
     }
 
     /// Whether the local UI gets this board's notifications (and logs them in
@@ -289,10 +296,13 @@ impl UsbTransport {
         while out.len() < len {
             let off = out.len();
             let n = BULK_CHUNK_SIZE.min(len - off);
-            let chunk = self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16))?;
-            if chunk.is_empty() {
-                return Err(VcStatus::Error);
-            }
+            let chunk = match self.chunk(&CmdRequest::get(&cmd, off as u16, n as u16)) {
+                Ok(c) if !c.is_empty() => c,
+                // The end of another format's shorter image: its version says so
+                _ if out.first().is_some_and(|&v| v != crate::protocol::WIRE_FORMAT_VERSION) => return Ok(out),
+                Ok(_) => return Err(VcStatus::Error),
+                Err(s) => return Err(s),
+            };
             out.extend_from_slice(&chunk);
         }
         out.truncate(len);
@@ -576,6 +586,9 @@ impl Drop for NotifyReader {
 
 fn notify_loop(handle: &DeviceHandle<GlobalContext>, delivery: &Delivery, stop: &AtomicBool) {
     let mut buf = [0u8; NOTIFY_PACKET_MAX];
+    // Failures in a row: reported to the monitor once they last a second
+    let mut failures = 0u32;
+    delivery.sink.reader_error(None);
     while !stop.load(Ordering::SeqCst) {
         match handle.read_bulk(NOTIFY_ENDPOINT, &mut buf, NOTIFY_READ_TIMEOUT) {
             // Everything but the 1-byte keep-alive goes to the monitor log;
@@ -584,19 +597,31 @@ fn notify_loop(handle: &DeviceHandle<GlobalContext>, delivery: &Delivery, stop: 
                 let p = &buf[..n];
                 debug!("Notification {p:02x?}");
                 delivery.packet(p);
+                reader_works(delivery, &mut failures);
             }
-            Ok(_) | Err(rusb::Error::Timeout) | Err(rusb::Error::Interrupted) => {}
+            Ok(_) | Err(rusb::Error::Timeout) | Err(rusb::Error::Interrupted) => reader_works(delivery, &mut failures),
             Err(rusb::Error::Pipe) => {
                 let _ = handle.clear_halt(NOTIFY_ENDPOINT);
             }
             Err(rusb::Error::NoDevice) | Err(rusb::Error::NotFound) => break,
             Err(e) => {
+                failures += 1;
+                if failures == 10 {
+                    delivery.sink.reader_error(Some(&format!("The device's notifications can't be read: {e}")));
+                }
                 warn!("Notification endpoint read failed: {e}");
                 thread::sleep(Duration::from_millis(100));
             }
         }
     }
     debug!("Notification reader stopped");
+}
+
+fn reader_works(delivery: &Delivery, failures: &mut u32) {
+    if *failures >= 10 {
+        delivery.sink.reader_error(None);
+    }
+    *failures = 0;
 }
 
 #[cfg(test)]

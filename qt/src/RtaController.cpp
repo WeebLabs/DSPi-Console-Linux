@@ -121,8 +121,8 @@ void RtaController::schedulePush() {
 }
 
 // The newest subscription picks the tap; every subscription at that tap adds
-// its channels, except that one drawing bins gets its own channel alone (the
-// device keeps bins for the last channel it transformed).
+// its channels, except that one drawing the bins of a single channel gets it
+// alone (the device keeps bins for the last channel it transformed).
 void RtaController::pushRequest() {
     RtaRequest r {};
     const Sub *primary = nullptr;
@@ -130,17 +130,17 @@ void RtaController::pushRequest() {
         if (s.mask && (!primary || s.seq > primary->seq)) primary = &s;
     if (primary && m_caps.supported) {
         r.tap = uint8_t(primary->tap);
-        if (primary->bins) {
+        if (primary->bins && qPopulationCount(uint(primary->mask)) == 1) {
             r.mask = uint16_t(primary->mask);
         } else {
             for (const Sub &s : m_subs)
                 if (s.tap == primary->tap) r.mask |= uint16_t(s.mask);
         }
-        // Bins for one channel, if any view there draws them (whichever
-        // view subscribed last)
-        if (qPopulationCount(r.mask) == 1)
-            for (const Sub &s : m_subs)
-                if (s.tap == primary->tap && s.bins && s.mask == r.mask) r.wants_bins = true;
+        // Any curve draws the bins; the worker reads them only while the
+        // device analyses one channel, whoever chose it, so a follower draws
+        // the same fine curve as the console it follows (macOS drawsBins)
+        for (const Sub &s : m_subs)
+            if (s.mask && s.bins) r.wants_bins = true;
         r.fft_order = uint8_t(qBound<int>(m_caps.order_min, m_fftOrder, m_caps.order_max));
         r.avg_ms = uint16_t(qBound(0, m_avgMs, 10000));
         r.peak_decay_db_s = uint8_t(qBound(0, m_peakDecay, 100));
@@ -153,11 +153,6 @@ void RtaController::pushRequest() {
 int RtaController::appChannel(int tap, int index) const {
     if (index < 0) return -1;
     return tap == RTA_TAP_INPUT ? m_bridge->inputAppId(index) : index + 2;
-}
-
-int RtaController::tapOf(int appChannel) const {
-    if (appChannel < 0) return -1;
-    return m_bridge->isInputChannel(appChannel) ? RTA_TAP_INPUT : RTA_TAP_OUTPUT;
 }
 
 int RtaController::tapIndex(int appChannel) const {

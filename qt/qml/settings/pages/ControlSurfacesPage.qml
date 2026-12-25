@@ -20,7 +20,7 @@ SettingsPage {
         wrapMode: Text.WordWrap
         leftPadding: 4
         rightPadding: 4
-        text: "Buttons and switches wire between the GPIO and GND (internal pull-up); pots use an ADC-capable pin between 3V3 and GND; encoders use two GPIOs with the common wired to GND. LEDs drive active-high by default. An IR receiver module's OUT pin connects to any GPIO, and its remote buttons are learned by pressing them at the device.\n\nThis wiring is a board-level setting: it is stored on the device, survives preset changes, and survives a factory reset. Applied changes work at once; Save keeps them across a restart."
+        text: "Buttons and switches wire between the GPIO and GND (internal pull-up); pots use an ADC-capable pin between 3V3 and GND; encoders use two GPIOs with the common wired to GND. LEDs drive active-high by default. An IR receiver module's OUT pin connects to any GPIO, and its remote buttons are learned by pressing them at the device.\n\nThis wiring is a board-level setting: it is stored on the device by itself, and neither a preset change nor Reset Sound touches it."
               + (cs.supported && cs.m.capsVersion ? "\n\nControl-surface capability version " + cs.m.capsVersion + "." : "")
         font.pixelSize: 11
         color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.45)

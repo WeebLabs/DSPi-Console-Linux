@@ -8,6 +8,7 @@ Rectangle {
     id: pill
     property string text: ""
     property string tint: "secondary"
+    property bool dot: false           // a status dot before the word
     readonly property color c: tintColor(tint)
     function tintColor(t) {
         switch (t) {
@@ -19,14 +20,16 @@ Rectangle {
         }
     }
     visible: text !== ""
-    width: word.implicitWidth + 14
+    width: word.implicitWidth + (dot ? 26 : 14)
     height: 18
     radius: 9
     color: Qt.rgba(c.r, c.g, c.b, 0.15)
+    Rectangle { visible: pill.dot; x: 8; anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: pill.c }
     Text {
         id: word
         textFormat: Text.PlainText
-        anchors.centerIn: parent
+        x: pill.dot ? 18 : 7
+        anchors.verticalCenter: parent.verticalCenter
         text: pill.text
         font.pixelSize: 11
         font.weight: Font.Medium

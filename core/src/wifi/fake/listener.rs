@@ -20,6 +20,11 @@
 //!   resume answering: link loss and recovery), `notify <hex>` (push a v2
 //!   notification), `bt <link> <play>` (a BT_STATE notification),
 //!   `holder` (print who holds control), `quit`.
+//! - `DSPI_WIFI_FAKE_BLE`: a file to write a D-Bus address to. The same
+//!   device is then also in Bluetooth range of a stand-in for BlueZ on that
+//!   private bus: run the app with `DSPI_BLUEZ_BUS` set to it. More commands:
+//!   `wifi off|on` (the network path alone), `ble off|on` (out of range and
+//!   back), `radio off|on` (the computer's Bluetooth).
 //! - `DSPI_WIFI_FAKE_SECONDS`: stop after this long (default: run until
 //!   `quit` or the process is killed).
 //!
@@ -37,7 +42,7 @@ use crate::registry::vc;
 use crate::wifi::clock::SystemClock;
 
 pub const ENV: &str = "DSPI_WIFI_FAKE_DEVICE";
-const IMAGE: &[u8] = include_bytes!("../../testdata/v38_rp2350.bin");
+const IMAGE: &[u8] = include_bytes!("../../testdata/v42_rp2350.bin");
 /// The RP2350 image's channel count (MEAS.LEVELS answers 16 × 2 + 7 bytes)
 const CHANNELS: usize = 16;
 
@@ -75,7 +80,7 @@ fn load_capture(path: &str) -> HashMap<(u16, u16), Vec<u8>> {
     out
 }
 
-/// A Console-sized board: the V38 image, a radio with Bluetooth on, and
+/// A Console-sized board: the V42 image, a radio with Bluetooth on, and
 /// every other GET answered.
 fn model(serial: &str, name: &str, capture: Option<&str>) -> Model {
     let mut m = Model::new(serial);
@@ -95,8 +100,8 @@ fn model(serial: &str, name: &str, capture: Option<&str>) -> Model {
     // connectable on, two pairings.
     m.regs.insert((vc::RADIO::PRESENCE.id, ANY), vec![0, 3, 0, 0, 0, 0, 0, 0]);
     m.regs.remove(&(vc::RADIO::PRESENCE.id, 0));
-    m.regs.insert((vc::RADIO::BT_CONFIG.id, ANY), vec![0x07, 0, 0x07, 0]);
-    m.regs.remove(&(vc::RADIO::BT_CONFIG.id, 0));
+    m.regs.insert((vc::RADIO::WL_SOURCES.id, ANY), vec![3, 4, 0, 0, 0x07, 0x07, 0x0F, 0, 0, 0, 0x0B, 0, 0, 0, 0x09, 0]);
+    m.regs.remove(&(vc::RADIO::WL_SOURCES.id, 0));
     let mut bt = vec![0u8; 256];
     bt[0] = 0x01;
     bt[25] = 2;
@@ -166,6 +171,13 @@ fn wifi_fake_device_listener() {
         Faults::default(),
         Arc::new(SystemClock::new()),
     );
+    let bluez = std::env::var("DSPI_WIFI_FAKE_BLE").ok().map(|path| {
+        use crate::ble::mock_bluez::{bus_or_skip, MockBluez};
+        let m = MockBluez::with_device(bus_or_skip("wifi_fake_device_listener", "").expect("dbus-daemon"), &dev);
+        std::fs::write(&path, m.address()).expect("the bus address file");
+        eprintln!("fake device: also over Bluetooth, on {}", m.address());
+        m
+    });
     eprintln!(
         "fake Wi-Fi DSPi {serial} \"{name}\" listening on {} ({}){}",
         dev.addr(),
@@ -221,6 +233,22 @@ fn wifi_fake_device_listener() {
                         Some("loud") => {
                             dev.faults().silent = false;
                             eprintln!("fake device: answering again");
+                        }
+                        Some("wifi") => dev.faults().deaf_to = (w.next() == Some("off")).then_some(Ipv4Addr::LOCALHOST),
+                        Some("ble") => {
+                            let off = w.next() == Some("off");
+                            if let Some(m) = &bluez {
+                                m.set_away(crate::ble::mock_bluez::DSPI_ADDRESS, off);
+                                if off {
+                                    dev.ble_air().drop_link();
+                                }
+                            }
+                        }
+                        Some("radio") => {
+                            let on = w.next() != Some("off");
+                            if let Some(m) = &bluez {
+                                m.power(on);
+                            }
                         }
                         Some("notify") => match w.next().and_then(hex) {
                             Some(p) => dev.push_notification(p),

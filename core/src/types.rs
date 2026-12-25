@@ -199,6 +199,18 @@ impl Default for UartConfig {
     }
 }
 
+impl UartConfig {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        (d.len() >= 8).then(|| Self {
+            enabled: d[0] != 0, tx_pin: d[1], rx_pin: d[2], notify: d[3] != 0, baud: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
+        })
+    }
+    pub fn encode(&self) -> [u8; 8] {
+        let b = self.baud.to_le_bytes();
+        [self.enabled as u8, self.tx_pin, self.rx_pin, self.notify as u8, b[0], b[1], b[2], b[3]]
+    }
+}
+
 /// I2C target control interface config (XPORT.I2C_CONFIG).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,6 +225,15 @@ pub struct I2cConfig {
 impl Default for I2cConfig {
     fn default() -> Self {
         Self { enabled: false, sda_pin: 18, scl_pin: 19, address: 0x42 }
+    }
+}
+
+impl I2cConfig {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        (d.len() >= 4).then(|| Self { enabled: d[0] != 0, sda_pin: d[1], scl_pin: d[2], address: d[3] })
+    }
+    pub fn encode(&self) -> [u8; 8] {
+        [self.enabled as u8, self.sda_pin, self.scl_pin, self.address, 0, 0, 0, 0]
     }
 }
 
@@ -398,7 +419,7 @@ pub struct PlatformInfo {
     pub fw_beta: u8,
 }
 
-/// Preset directory (STORE.DIRECTORY, 7-byte reply).
+/// Preset directory (STORE.DIRECTORY, 5-byte reply).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PresetDirectory {
@@ -408,10 +429,67 @@ pub struct PresetDirectory {
     pub startup_mode: u8,
     pub default_slot: u8,
     pub last_active: u8,
-    /// 0 = output config is stored independently, 1 = it travels with presets.
-    pub output_config_mode: u8,
-    /// 0 = master volume is stored independently, 1 = it travels with presets.
-    pub master_volume_mode: u8,
+}
+
+/// Rows of RADIO.WL_SOURCES.
+pub const WIRELESS_SOURCE_BLUETOOTH: u8 = 0;
+pub const WIRELESS_SOURCE_AIRPLAY: u8 = 1;
+pub const WIRELESS_SOURCE_VBAN: u8 = 2;
+pub const WIRELESS_SOURCE_COUNT: usize = 3;
+
+// `WirelessSource.settings` and `.stored`
+pub const WIRELESS_ENABLED: u8 = 1;
+/// Discoverable and connectable: Bluetooth only.
+pub const WIRELESS_DISCOVERABLE: u8 = 2;
+pub const WIRELESS_CONNECTABLE: u8 = 4;
+/// Reachable whatever the input; a sender starting a stream takes the input.
+pub const WIRELESS_AUTO_SWITCH: u8 = 8;
+
+// `WirelessSource.caps`
+pub const WIRELESS_CAP_BUILT: u8 = 1;
+pub const WIRELESS_CAP_AUTO_SWITCH: u8 = 2;
+pub const WIRELESS_CAP_DISCOVERABLE: u8 = 4;
+/// An input on this platform.
+pub const WIRELESS_CAP_INPUT: u8 = 8;
+
+/// One input the radio provides (RADIO.WL_SOURCES).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WirelessSource {
+    /// `WIRELESS_*` in effect, a queued change included.
+    pub settings: u8,
+    /// `WIRELESS_*` in flash.
+    pub stored: u8,
+    /// `WIRELESS_CAP_*`.
+    pub caps: u8,
+    /// 1 the input, 2 reachable or advertised, 4 a stream plays, 8 a return is
+    /// armed, 16 a sender waits for the input switch.
+    pub live: u8,
+    /// A write of this row is still queued.
+    pub queued: bool,
+}
+
+impl WirelessSource {
+    pub(crate) const OFF: WirelessSource = WirelessSource { settings: 0, stored: 0, caps: 0, live: 0, queued: false };
+
+    /// The rows of a WL_SOURCES reply (count, row size, flags, queued bits,
+    /// then the rows); None for a reply this app cannot read.
+    pub fn table(d: &[u8]) -> Option<[WirelessSource; WIRELESS_SOURCE_COUNT]> {
+        let (rows, size) = (*d.first()? as usize, *d.get(1)? as usize);
+        if size < 4 || d.len() < 4 + rows * size {
+            return None;
+        }
+        let mut out = [Self::OFF; WIRELESS_SOURCE_COUNT];
+        for (k, w) in out.iter_mut().enumerate().take(rows) {
+            let r = &d[4 + k * size..];
+            *w = WirelessSource { settings: r[0], stored: r[1], caps: r[2], live: r[3], queued: d[3] & (1 << k) != 0 };
+        }
+        Some(out)
+    }
+
+    pub fn is_input(&self) -> bool {
+        self.caps & (WIRELESS_CAP_BUILT | WIRELESS_CAP_INPUT) == WIRELESS_CAP_BUILT | WIRELESS_CAP_INPUT
+    }
 }
 
 /// OUTPUT.LATENCY_STATUS (12 bytes): the requested and effective output
@@ -570,5 +648,62 @@ mod tests {
         assert_eq!(crossover_meta(63), Some((XoverFamily::Bessel, 8, true)));
         assert_eq!(crossover_meta(13), None);
         assert_eq!(crossover_meta(64), None);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Channel links (firmware channel_links.h)
+// ═══════════════════════════════════════════════════════════════════
+
+pub const MAX_CHANNEL_LINKS: usize = 12;
+pub const LINK_NAME_LEN: usize = 16;
+
+/// Settings a link shares.
+pub const LINK_S_EQ: u8 = 0x01;
+pub const LINK_S_XOVER: u8 = 0x02;
+pub const LINK_S_GAIN: u8 = 0x04;
+pub const LINK_S_MUTE: u8 = 0x08;
+pub const LINK_S_DELAY: u8 = 0x10;
+/// What input channels can share.
+pub const LINK_S_INPUTS: u8 = LINK_S_EQ | LINK_S_GAIN;
+pub const LINK_S_OUTPUTS: u8 = LINK_S_INPUTS | LINK_S_XOVER | LINK_S_MUTE | LINK_S_DELAY;
+/// Settings that may keep their differences and move together.
+pub const LINK_S_KEEPABLE: u8 = LINK_S_GAIN | LINK_S_DELAY;
+
+/// One link; `channels == 0` is an empty entry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelLink {
+    /// Bit c = wire channel c (inputs first).
+    pub channels: u16,
+    /// `LINK_S_*`.
+    pub settings: u8,
+    /// `LINK_S_KEEPABLE` bits that move together instead of matching.
+    pub keep: u8,
+    /// Bit b = PEQ band b; 0 without `LINK_S_EQ`.
+    pub eq_bands: u16,
+    pub reserved: u16,
+    /// NUL padded; empty lets the app name the link from its channels.
+    pub name: [u8; LINK_NAME_LEN],
+}
+
+impl ChannelLink {
+    /// Decode a 24-byte record (`r` must hold at least that).
+    pub fn parse(r: &[u8]) -> Self {
+        let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+        let mut name = [0u8; LINK_NAME_LEN];
+        name.copy_from_slice(&r[8..8 + LINK_NAME_LEN]);
+        Self { channels: u16_at(0), settings: r[2], keep: r[3], eq_bands: u16_at(4), reserved: u16_at(6), name }
+    }
+
+    pub fn record(&self) -> [u8; 24] {
+        let mut r = [0u8; 24];
+        r[0..2].copy_from_slice(&self.channels.to_le_bytes());
+        r[2] = self.settings;
+        r[3] = self.keep;
+        r[4..6].copy_from_slice(&self.eq_bands.to_le_bytes());
+        r[6..8].copy_from_slice(&self.reserved.to_le_bytes());
+        r[8..].copy_from_slice(&self.name);
+        r
     }
 }

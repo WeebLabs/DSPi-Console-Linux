@@ -25,7 +25,6 @@ class RtaController : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool supported READ supported NOTIFY capsChanged)
-    Q_PROPERTY(int inputChannels READ inputChannels NOTIFY capsChanged)
     Q_PROPERTY(int outputChannels READ outputChannels NOTIFY capsChanged)
     Q_PROPERTY(int orderMin READ orderMin NOTIFY capsChanged)
     Q_PROPERTY(int orderMax READ orderMax NOTIFY capsChanged)
@@ -48,7 +47,6 @@ class RtaController : public QObject
     Q_PROPERTY(bool bassSaturated READ bassSaturated NOTIFY telemetryChanged)
     Q_PROPERTY(bool configRejected READ configRejected NOTIFY telemetryChanged)
     Q_PROPERTY(int appliedOrder READ appliedOrder NOTIFY telemetryChanged)
-    Q_PROPERTY(int sampleRate READ sampleRate NOTIFY telemetryChanged)
     // Lowest band with a level, in Hz (0 = none missing)
     Q_PROPERTY(int lowestShadedHz READ lowestShadedHz NOTIFY telemetryChanged)
 
@@ -57,7 +55,6 @@ public:
     ~RtaController() override;
 
     bool supported() const { return m_caps.supported; }
-    int inputChannels() const { return m_caps.input_channels; }
     int outputChannels() const { return m_caps.output_channels; }
     int orderMin() const { return m_caps.order_min; }
     int orderMax() const { return m_caps.order_max; }
@@ -83,7 +80,6 @@ public:
     bool bassSaturated() const { return m_snap.bass_busy_us_per_s == 0xFFFF; }
     bool configRejected() const { return m_snap.config_rejected; }
     int appliedOrder() const { return m_snap.fft_order; }
-    int sampleRate() const { return m_snap.sample_rate; }
     int lowestShadedHz() const;
 
     // A view's interest: tap, channel mask, and whether it draws FFT bins.
@@ -97,7 +93,6 @@ public:
 
     // App channel id of a tap channel, and back
     Q_INVOKABLE int appChannel(int tap, int index) const;
-    Q_INVOKABLE int tapOf(int appChannel) const;          // 0 input, 1 output, -1 none
     Q_INVOKABLE int tapIndex(int appChannel) const;
     // Channels that can be analysed at a tap now (live inputs, enabled outputs)
     Q_INVOKABLE QVariantList availableChannels(int tap) const;

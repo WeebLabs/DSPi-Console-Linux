@@ -21,14 +21,17 @@ Popup {
     }
 
     // Actions are supplied by the window that hosts the menu
-    signal commitRequested()
-    signal revertRequested()
-    signal factoryResetRequested()
+    property PresetActions actions
     signal openWindow(string name)
     // importFilters / exportFilters / importConfig / exportConfig /
     // importBackup / exportBackup
     signal fileAction(string name)
     signal autoeqUpdateRequested()
+
+    // STORE.RESET_SOUND and STORE.ERASE, where the connection lets them through
+    readonly property bool canReset: !(bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0230, true))
+    readonly property string wiredHelp: wifi.strings.wired_only_help || ""
+    readonly property bool canErase: !(bridge.deviceLink !== "usb" && wifi.refusedOverWifi(0x0231, true))
 
     // While the Getting Started wizard has the window: only Settings and Help
     property bool restricted: false
@@ -59,15 +62,15 @@ Popup {
     //          enabled: false } or { sep: true }
     readonly property var groups: [
         { text: "Device", icon: "chip", items: [
-            { icon: "save", text: "Commit Parameters", shortcut: "Ctrl+S", action: "commit" },
-            { icon: "revert", text: "Revert to Saved", action: "revert" },
-            { sep: true },
-            { icon: "speaker", text: "Save Master Volume", action: "saveMasterVolume" },
-            { icon: "chip", text: "Save Output Config", action: "saveOutputConfig" },
+            { icon: "save", text: "Save Preset", shortcut: "Ctrl+S", action: "savePreset" }
+        ].concat(actions.undoTitle !== "" ? [{ icon: "revert", text: actions.undoTitle, action: "undoPreset" }] : []).concat([
+            { icon: "revert", text: "Revert to Saved…", action: "revert" },
             { sep: true },
             { icon: "chip", text: "Firmware Update…", window: "firmware" },
-            { icon: "warning", text: "Factory Reset…", action: "factoryReset", danger: true }
-        ]},
+            { sep: true },
+            { icon: "warning", text: "Reset Sound…", action: "resetSound", danger: true, enabled: canReset, tip: canReset ? "" : wiredHelp },
+            { icon: "trash", text: "Erase Device…", action: "erase", danger: true, enabled: canErase, tip: canErase ? "" : wiredHelp }
+        ])},
         { text: "File", icon: "input", items: [
             { icon: "input", text: "Import Filters…", shortcut: "Ctrl+I", action: "importFilters" },
             { icon: "output", text: "Export Filters…", shortcut: "Ctrl+E", action: "exportFilters" },
@@ -75,14 +78,14 @@ Popup {
             { icon: "input", text: "Import Device Configuration…", action: "importConfig" },
             { icon: "output", text: "Export Device Configuration…", action: "exportConfig" },
             { sep: true },
-            // Everything the device stores (Windows File > Import / Export >
-            // Device Backup): off while a backup or restore is under way
-            { icon: "input", text: "Import Device Backup…", action: "importBackup", backup: true },
-            { icon: "output", text: "Export Device Backup…", action: "exportBackup", backup: true }
+            // Everything the device stores: off while a backup or restore is under way
+            { icon: "input", text: "Restore Device from Backup…", action: "importBackup", backup: true },
+            { icon: "output", text: "Back Up Device…", action: "exportBackup", backup: true }
         ]},
         { text: "AutoEQ", icon: "headphones", items: autoeqItems },
         { text: "Effects", icon: "sliders", items: [
             { icon: "loudness", text: "Loudness Compensation", shortcut: "Ctrl+Shift+L", window: "loudness" },
+            { icon: "dial", text: "Tone Controls", shortcut: "Ctrl+Shift+E", window: "tone" },
             { icon: "headphones", text: "Headphone Crossfeed", shortcut: "Ctrl+Shift+X", window: "crossfeed" },
             { icon: "waveform", text: "Volume Leveller", shortcut: "Ctrl+Shift+V", window: "leveller" },
             { icon: "bassclef", text: "Psychoacoustic Bass", shortcut: "Ctrl+Shift+P", window: "psybass" },
@@ -104,6 +107,8 @@ Popup {
               always: true, enabled: backgroundMode.trayAvailable }
         ]},
         { text: "Help", icon: "question-circle", help: true, items: [
+            { icon: "info", text: "About DSPi Console", window: "about", help: true },
+            { sep: true },
             { icon: "cap", text: "Getting Started…", window: "gettingStarted", help: true },
             { icon: "sparkles", text: "What's New in DSPi Console", window: "whatsNew", help: true },
             { icon: "arrow-down-circle", text: "Check for Updates…", action: "checkForUpdates", always: true, help: true },
@@ -141,13 +146,17 @@ Popup {
         if (!r || !rowEnabled(r)) return
         close()
         if (r.window) { openWindow(r.window); return }
-        if (r.autoeq) { autoeq.apply(r.autoeq); return }
+        if (r.autoeq) {
+            if (!autoeq.apply(r.autoeq))
+                bridge.showNotice("AutoEQ profile not applied", "\"" + r.text + "\" is not in the current AutoEQ database.")
+            return
+        }
         switch (r.action) {
-        case "commit": commitRequested(); break
-        case "revert": revertRequested(); break
-        case "saveMasterVolume": bridge.saveMasterVolume(); break
-        case "saveOutputConfig": bridge.saveOutputConfig(); break
-        case "factoryReset": factoryResetRequested(); break
+        case "savePreset": actions.save(); break
+        case "undoPreset": actions.undo(); break
+        case "revert": actions.revert(); break
+        case "resetSound": actions.resetSound(); break
+        case "erase": actions.erase(); break
         case "clearFavorites": autoeq.clearFavorites(); break
         case "autoeqUpdate": autoeqUpdateRequested(); break
         case "checkForUpdates": updater.checkInteractively(); break
@@ -169,7 +178,7 @@ Popup {
         sub.items = groups[i].items.map(function (r, k) {
             return r.sep ? { separator: true }
                          : { key: "" + k, text: r.text, icon: r.icon, shortcut: r.shortcut || "",
-                             enabled: rowEnabled(r), danger: r.danger === true }
+                             enabled: rowEnabled(r), danger: r.danger === true, help: r.tip || "" }
         })
         sub.openAt(row, row.width + MenuStyle.padding + 2, -MenuStyle.padding)
         if (focusIt) { sub.contentItem.forceActiveFocus(); sub.step(1) }

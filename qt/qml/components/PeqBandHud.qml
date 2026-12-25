@@ -258,13 +258,14 @@ Rectangle {
                 suffix: parent.khz ? "kHz" : "Hz"
                 decimals: parent.khz ? 2 : 1
                 value: parent.khz ? hud.v.freq / 1000 : (hud.v.freq || 0)
-                // Hz, "2k", "2.5 kHz", or a note ("A4", "C#2+13"); a bare
-                // number under 1000 in a kHz field means kHz
-                onTextEntered: {
-                    var t = text
-                    if (parent.khz && /^\s*\+?(\d+\.?\d*|\.\d+)\s*$/.test(t) && parseFloat(t) < 1000) t = t.trim() + "k"
-                    hud.editor.setBandText(hud.band, "freq", t)
+                // Editing starts from "2.50k", so a bare number is always Hz;
+                // "2k", "2.5 kHz" and notes ("A4", "C#2+13") work too
+                editText: {
+                    var hz = hud.v.freq || 0
+                    return hz >= 10000 ? (hz / 1000).toFixed(1) + "k" : hz >= 1000 ? (hz / 1000).toFixed(2) + "k"
+                         : hz.toFixed(hz >= 100 ? 0 : 1)
                 }
+                onTextEntered: hud.editor.setBandText(hud.band, "freq", text)
                 onTabbed: hud.tabFrom(freqField, backwards)
             }
             ValueGrip { field: freqField; key: "freq" }
@@ -285,7 +286,7 @@ Rectangle {
                 rawText: true
                 tabSignals: true
                 suffix: "dB"
-                decimals: 1
+                decimals: 2
                 value: hud.v.gain || 0
                 onTextEntered: hud.editor.setBandText(hud.band, "gain", text)
                 onTabbed: hud.tabFrom(gainField, backwards)

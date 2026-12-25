@@ -64,7 +64,7 @@ AppWindow {
     Timer {
         interval: 60
         repeat: true
-        running: win.visible && win.supported && win.connected
+        running: win.visible && win.visibility !== Window.Minimized && win.supported && win.connected
         triggeredOnStart: true
         onTriggered: win.status = bridge.fetchUpmixStatus()
         onRunningChanged: if (!running) win.status = ({})
@@ -1198,14 +1198,16 @@ AppWindow {
                         Rectangle {
                             width: 15; height: 15; radius: 4
                             anchors.verticalCenter: parent.verticalCenter
-                            color: routePopover.r.invert ? win.accent : Qt.rgba(1, 1, 1, 0.08)
+                            color: routePopover.r.invert ? win.accent : Qt.rgba(1, 1, 1, invertMouse.containsMouse ? 0.14 : 0.08)
                             border.color: routePopover.r.invert ? "transparent" : Qt.rgba(1, 1, 1, 0.25)
                             Icon { visible: routePopover.r.invert === true; anchors.centerIn: parent; name: "check"; size: 12; color: "white" }
                         }
                         Text { textFormat: Text.PlainText; text: "Invert polarity"; font.pixelSize: 12; color: win.primaryText; anchors.verticalCenter: parent.verticalCenter }
                     }
                     MouseArea {
+                        id: invertMouse
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: win.setRoute(routePopover.gen, routePopover.r.mask, routePopover.r.trimDb, !routePopover.r.invert)
                     }

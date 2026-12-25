@@ -37,7 +37,7 @@ Column {
         id: plotContainer
         width: parent.width
         height: filterResponseRoot.popOut ? filterResponseRoot.height - 6 - legend.height
-                                          : Math.max(250, Math.min(350, root.graphHeight))
+                                          : Math.max(200, Math.min(350, root.graphHeight))
 
         Rectangle {
             anchors.fill: parent
@@ -75,7 +75,7 @@ Column {
                 anchors.fill: parent
                 controller: rta
                 // Not while its window is minimised: nobody sees it
-                active: root.rtaShowGraph && bridge.connected && Window.visibility !== Window.Minimized
+                active: root.rtaShowGraph && filterResponseRoot.visible && bridge.connected && Window.visibility !== Window.Minimized
                 readonly property bool wanted: active && rta.supported && channels.length > 0
                 opacity: wanted ? 1 : 0
                 visible: opacity > 0
@@ -105,7 +105,7 @@ Column {
                 active: spectrum.active && root.rtaFollowed !== null
                 tap: root.rtaSelection.tap
                 channels: root.rtaSelection.channels
-                bins: root.rtaSelection.channels.length === 1
+                bins: true
             }
 
             // The response curves and phase, over the spectrum
@@ -142,16 +142,11 @@ Column {
                 width: 48
                 height: parent.height
                 acceptedButtons: Qt.NoButton
+                // Up zooms in: 0.3 dB per pixel on a touchpad, 3 dB per wheel
+                // notch (a finer wheel sends parts of one)
                 onWheel: {
-                    var delta = wheel.angleDelta.y
-                    var step = root.graphDbRange * 0.1
-                    if (delta > 0) {
-                        // Scroll up — zoom in (reduce range)
-                        root.graphDbRange = Math.max(10, root.graphDbRange - step)
-                    } else {
-                        // Scroll down — zoom out (increase range)
-                        root.graphDbRange = Math.min(100, root.graphDbRange + step)
-                    }
+                    var db = wheel.pixelDelta.y !== 0 ? wheel.pixelDelta.y * 0.3 : wheel.angleDelta.y / 120 * 3
+                    if (db !== 0) root.graphDbRange = Math.max(10, Math.min(100, root.graphDbRange - db))
                 }
             }
 
@@ -188,8 +183,8 @@ Column {
                         items.push({ separator: true })
                         items.push({ key: "delete", text: selectionCount > 1 ? "Delete " + selectionCount + " Bands" : "Delete Band", danger: true })
                     } else {
-                        items.push({ key: "all", text: "Select All Bands", shortcut: "Ctrl+A" })
-                        items.push({ key: "none", text: "Deselect All", shortcut: "Esc" })
+                        items.push({ key: "all", text: "Select All Bands", shortcut: "Ctrl+A", enabled: editor.hasBands() })
+                        items.push({ key: "none", text: "Deselect All", shortcut: "Esc", enabled: selectionCount > 0 })
                         if (selectionCount > 0) {
                             items.push({ separator: true })
                             items.push({ key: "delete", text: selectionCount > 1 ? "Delete " + selectionCount + " Selected Bands" : "Delete Selected Band", danger: true })
@@ -258,7 +253,7 @@ Column {
     GraphLegend {
         id: legend
         visible: filterResponseRoot.popOut
-        height: visible ? 36 : 0
+        height: visible ? implicitHeight : 0
         width: parent.width
         leftPadding: 16
         follow: filterResponseRoot.follows
@@ -296,7 +291,7 @@ Column {
                 if (pressed) {
                     var currentY = mouseY + parent.mapToItem(filterResponseRoot, 0, 0).y
                     var newHeight = startHeight + (currentY - startY)
-                    root.graphHeight = Math.max(250, Math.min(350, newHeight))
+                    root.graphHeight = Math.max(200, Math.min(350, newHeight))
                 }
             }
         }

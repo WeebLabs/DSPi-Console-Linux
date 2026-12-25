@@ -1,9 +1,11 @@
 #ifndef SIGGENCONTROLLER_H
 #define SIGGENCONTROLLER_H
 
+#include <QList>
 #include <QObject>
 #include <QTimer>
 #include <QVariantMap>
+#include <functional>
 
 extern "C" {
 #include "dspi_core.h"
@@ -22,7 +24,6 @@ class SiggenController : public QObject
     Q_OBJECT
     Q_PROPERTY(bool supported READ supported NOTIFY capsChanged)
     Q_PROPERTY(int outputChannels READ outputChannels NOTIFY capsChanged)
-    Q_PROPERTY(int validMask READ validMask NOTIFY capsChanged)
     Q_PROPERTY(int multitoneMax READ multitoneMax NOTIFY capsChanged)
 
     // Draft: type, channelMask, invertMask, flags, levelDb, durationMs,
@@ -46,7 +47,6 @@ public:
 
     bool supported() const { return m_caps.supported; }
     int outputChannels() const { return m_caps.output_channels; }
-    int validMask() const { return m_caps.valid_mask; }
     int multitoneMax() const { return m_caps.multitone_max; }
     QVariantMap draft() const;
 
@@ -75,8 +75,8 @@ public:
     Q_INVOKABLE void selectAllOutputs();
     Q_INVOKABLE void clearOutputs();
 
-    // Transport. start() returns false if the device refused the signal.
-    Q_INVOKABLE bool start();
+    // Transport; refused() if the device won't play the signal
+    Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void stopNow();
     // Channel ID on one output, leaving the draft alone
@@ -87,8 +87,17 @@ signals:
     void draftChanged();
     void statusChanged();
     void watchingChanged();
+    void refused();
 
 private:
+    // Device work off the UI thread, in order: `work` talks to the core on a
+    // pool thread and returns what to do with the answer here
+    using Work = std::function<std::function<void()>(FfiCore *)>;
+    void post(Work work);
+    void pump();
+    void takeStatus(bool ok, const SiggenStatus &s);
+    void startSignal(const SiggenConfig &c, bool check);
+    void control(uint16_t action);
     void onDeviceChanged();
     void refreshStatus();
     void scheduleApply();
@@ -105,6 +114,10 @@ private:
     SiggenConfig m_sent {};          // last config sent while running
     SiggenStatus m_status {};
     QString m_serial;                // device the caps and status belong to
+    QList<Work> m_queue;
+    bool m_inFlight = false;
+    bool m_statusQueued = false;
+    quint64 m_generation = 0;        // moves on with the board
     bool m_watching = false;
     QTimer m_poll;
     QTimer m_apply;
