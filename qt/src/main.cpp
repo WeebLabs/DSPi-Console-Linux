@@ -330,7 +330,7 @@ int main(int argc, char *argv[])
             }
         }
     }
-    app.setApplicationVersion("1.1.7-beta4");   // firmware release this Console targets
+    app.setApplicationVersion("1.1.7");   // firmware release this Console targets
 
     const QString instanceName = instanceServerName();
     // Two launches at once (a double click, autostart and a click): the

@@ -1,9 +1,9 @@
 [
   {
-    "version": "1.1.7-beta4",
+    "version": "1.1.7",
     "headline": "Settings that save themselves, tone controls and channel links",
     "items": [
-      "Update Console on every computer that controls the board, then install the firmware. Beta 4 changes how they talk to each other.",
+      "Update Console on every computer that controls the board, then install the firmware. Firmware 1.1.7 talks to Console differently from beta 3.",
       "Changes in Settings now work at once, and the board stores them by itself. Undo in Settings takes them back. The sound itself is still stored with Save Preset.",
       "Choose whether the board stores after a delay or when the audio stops, under Settings > Global Parameters > Saving.",
       "Presets now hold only the sound. Pins, output types and inputs belong to the board, unless a preset keeps its own under Preset Options.",
@@ -19,7 +19,13 @@
       "Unplugging the USB cable now counts as a disconnect, because the board loses power. Console connects again when it finds the board.",
       "Choose how many outputs run under Settings > Outputs. RP2350 boards can also switch all the main outputs off.",
       "Device backups use the same file format as Console for macOS, and include automations and wireless inputs.",
-      "Importing, saving and moving pins no longer freeze the window while the board works."
+      "Importing, saving and moving pins no longer freeze the window while the board works.",
+      "Band gains go down to 0.001 dB, and changing a band's type keeps its Q and gain.",
+      "Bypass Master EQ now flattens the input curves on the graph. Curves that overlap can be told apart.",
+      "Applying an AutoEQ profile switches its bands on, even where a band was bypassed.",
+      "Importing a filter file without crossover lines leaves an output's crossover alone.",
+      "Custom crossfeed values are kept when you try a preset.",
+      "I2S clock controls are locked only while I2S is the source, and the I2C address is shown and typed in hexadecimal."
     ]
   },
   {

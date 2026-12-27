@@ -25,6 +25,9 @@ beta 3 build cannot complete its first read of a beta 4 board.
 | 8 | **Older gaps and look.** Everything in `E-residual-ui.md` | 2-6 | Done; tried on the board |
 | 9 | **Finish.** Independent review against macOS, renders of every changed screen, board sweep, What's New, README, packaging metadata | all | Done; the list below still needs hands or hardware |
 
+Released as v1.1.7 on 2026-12-27 with the final firmware (`DSPi` b532a33). It
+keeps wire format V42 and the command registry of beta 4.
+
 ### Decisions
 
 - **Bluetooth LE** gets a real Linux transport (BlueZ over D-Bus, using the

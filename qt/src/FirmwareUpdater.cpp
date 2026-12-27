@@ -73,7 +73,7 @@ bool FwVersion::operator<(const FwVersion &o) const {
     return betaRank() < o.betaRank();
 }
 
-// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.7-beta4.uf2
+// The bundled image for a chip, e.g. :/firmware/DSPi-RP2350-v1.1.7.uf2
 static QString imagePath(bool rp2350) {
     const QString token = rp2350 ? "-RP2350-" : "-RP2040-";
     for (const QString &name : QDir(":/firmware").entryList({ "*.uf2" }))

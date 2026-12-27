@@ -36,9 +36,9 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.1.7~beta4" date="2026-12-25" type="development">
+    <release version="1.1.7" date="2026-12-27" type="stable">
       <description>
-        <p>For DSPi firmware 1.1.7 beta 4. Update Console and the firmware together.</p>
+        <p>For DSPi firmware 1.1.7. Update Console and the firmware together.</p>
         <ul>
           <li>Changes in Settings work at once and the board stores them by itself, with undo.</li>
           <li>Tone controls, bass-only loudness and channel links.</li>
@@ -47,6 +47,8 @@
           <li>Choose how many outputs run. Presets hold only the sound unless told otherwise.</li>
           <li>Device backups use the macOS file format.</li>
           <li>Unplugging the USB cable counts as a disconnect.</li>
+          <li>Connecting, presets and imports no longer freeze the window.</li>
+          <li>Finer band gains, clearer graph curves, and fixes to AutoEQ, filter imports, crossfeed and the I2S and I2C settings.</li>
         </ul>
       </description>
     </release>

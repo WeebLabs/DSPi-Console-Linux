@@ -1,7 +1,7 @@
 # Maintainer: WeebLabs <https://github.com/WeebLabs>
 # Builds DSPi Console from source against the system Qt 5.
 pkgname=dspi-console
-pkgver=1.1.7beta3
+pkgver=1.1.7
 pkgrel=1
 _commit=1740bd918b5a170d3cfd7803e013017ba2d10708
 pkgdesc="Control application for the DSPi audio processor"

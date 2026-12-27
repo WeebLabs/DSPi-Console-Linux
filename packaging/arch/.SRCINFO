@@ -1,6 +1,6 @@
 pkgbase = dspi-console
 	pkgdesc = Control application for the DSPi audio processor
-	pkgver = 1.1.7beta3
+	pkgver = 1.1.7
 	pkgrel = 1
 	url = https://github.com/WeebLabs/DSPi-Console-Linux
 	install = dspi-console.install
