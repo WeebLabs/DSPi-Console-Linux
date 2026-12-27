@@ -15,6 +15,13 @@ ComboBox {
     // are listed but cannot be picked
     property string noteRole: ""
     property string enabledRole: ""
+    // The row to show, bound to the stored value (use this, not currentIndex).
+    // The box always goes back to it: Qt's own moves to the first row when a
+    // name in the list changes, and stays on a pick that was turned down.
+    property int selected: -2      // -2 = not bound; currentIndex is the box's own
+    function follow() { model; return selected }
+    Component.onCompleted: if (selected !== -2) currentIndex = Qt.binding(follow)
+    onActivated: if (selected !== -2) currentIndex = Qt.binding(follow)
     // Text on the closed box instead of the current row's
     property string faceText: ""
     // macOS borderless menu button (the PWM quality menu): no bezel, grey

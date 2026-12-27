@@ -33,11 +33,8 @@ SettingsRow {
             for (var i = 0; i < row.options.length; i++) t.push(row.textAt(i))
             return t
         }
-        currentIndex: row.currentIndex
         // The box follows `value`: a pick the page turns down springs back
-        onActivated: {
-            row.chosen(row.valueAt(index))
-            currentIndex = Qt.binding(function () { return row.currentIndex })
-        }
+        selected: row.currentIndex
+        onActivated: row.chosen(row.valueAt(index))
     }
 }

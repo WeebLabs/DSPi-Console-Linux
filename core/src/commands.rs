@@ -543,16 +543,11 @@ impl DspiCore {
         self.send(&vc::FX::CROSSFEED_ENABLE, 0, &[enabled as u8])
     }
 
+    /// A preset has its own cutoff and level on the device, which keeps the
+    /// custom ones (crossfeed_freq, crossfeed_feed) for when Custom is chosen.
     pub fn set_crossfeed_preset(&mut self, preset: u8) -> Result<()> {
         self.state.crossfeed_preset = preset;
-        self.send(&vc::FX::CROSSFEED_PRESET, 0, &[preset])?;
-        // Known preset values, applied locally (matches the macOS Console).
-        const PRESET_VALUES: [(f32, f32); 3] = [(700.0, 4.5), (700.0, 6.0), (650.0, 9.5)];
-        if let Some(&(freq, feed)) = PRESET_VALUES.get(preset as usize) {
-            self.state.crossfeed_freq = freq;
-            self.state.crossfeed_feed = feed;
-        }
-        Ok(())
+        self.send(&vc::FX::CROSSFEED_PRESET, 0, &[preset])
     }
 
     pub fn set_crossfeed_freq(&mut self, freq: f32) -> Result<()> {
@@ -1035,11 +1030,7 @@ impl DspiCore {
         let d = self.get_min(&vc::OUTPUT::DAC_MUTE_CONFIG, 0, 8)?;
         let s = &mut self.state;
         s.dac_mute_supported = true;
-        s.dac_mute_enabled = d[0] != 0;
-        s.dac_mute_active_low = d[1] != 0;
-        s.dac_mute_pin = d[2];
-        s.dac_mute_hold_ms = read_u16_le(&d, 4);
-        s.dac_mute_release_ms = read_u16_le(&d, 6);
+        s.read_dac_mute(&d);
         // Keep the raw image in step: a later bulk SET would re-apply it
         if s.bulk_valid {
             s.bulk_raw[OFF_DAC_HW_MUTE..OFF_DAC_HW_MUTE + 8].copy_from_slice(&d[..8]);
@@ -2092,6 +2083,26 @@ mod tests {
         assert_eq!(c.state.subharm[SUBHARM_PARAM_HOLD as usize], 50.0);
         let _ = c.set_tube_param(TUBE_PARAM_RECTIFIER, 2.6);
         assert_eq!(c.state.tube[TUBE_PARAM_RECTIFIER as usize], 3.0);
+    }
+
+    /// The board reports a mute that is off as all zeros; the pin and timings
+    /// chosen for it stay, or switching it on again would claim GPIO 0.
+    #[test]
+    fn a_dac_mute_switched_off_keeps_its_pin() {
+        let (mut c, _t) = mock_core(|_| Ok(vec![0; 16]));
+        c.set_dac_mute(false, true, 9, 20, 10).unwrap();
+        c.fetch_dac_mute().unwrap();
+        let s = &c.state;
+        assert_eq!((s.dac_mute_enabled, s.dac_mute_active_low, s.dac_mute_pin, s.dac_mute_hold_ms, s.dac_mute_release_ms), (false, true, 9, 20, 10));
+        let mut image = crate::protocol::encode_bulk(&c.state);
+        image[0] = WIRE_FORMAT_VERSION;
+        image[OFF_DAC_HW_MUTE..OFF_DAC_HW_MUTE + 8].fill(0);
+        crate::protocol::decode_bulk(&image, &mut c.state).unwrap();
+        assert_eq!((c.state.dac_mute_enabled, c.state.dac_mute_pin), (false, 9));
+        // One that is on is taken as reported
+        let (mut c, _t) = mock_core(|_| Ok([&[1u8, 0, 6, 0, 50, 0, 5, 0][..], &[0; 8]].concat()));
+        c.fetch_dac_mute().unwrap();
+        assert_eq!((c.state.dac_mute_enabled, c.state.dac_mute_active_low, c.state.dac_mute_pin, c.state.dac_mute_hold_ms), (true, false, 6, 50));
     }
 
     fn mock_core(answer: impl FnMut(&crate::transport::CmdRequest) -> std::result::Result<Vec<u8>, VcStatus> + Send + 'static)

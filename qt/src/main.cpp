@@ -28,6 +28,7 @@
 #include "RtaController.h"
 #include "RtaViews.h"
 #include "PointerTracker.h"
+#include "SaveFileDialog.h"
 #include "SiggenController.h"
 #include "CsController.h"
 #include "ToneController.h"
@@ -504,6 +505,7 @@ int main(int argc, char *argv[])
     qmlRegisterType<PointerTracker>("DSPi", 1, 0, "PointerTracker");
     qmlRegisterType<BufferTraceItem>("DSPi", 1, 0, "BufferTraceItem");
     qmlRegisterType<MeterItem>("DSPi", 1, 0, "MeterItem");
+    qmlRegisterType<SaveFileDialog>("DSPi", 1, 0, "SaveFileDialog");
 
     // Create bridge
     DSPiBridge bridge;

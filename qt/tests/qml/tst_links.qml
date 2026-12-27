@@ -165,6 +165,17 @@ Item {
             verify(!row.on && !sw.checked)
         }
 
+        // Gain's "Keep differences" opens its choice
+        function test_same_value() {
+            channelLinks.store(channelLinks.starting(256 | 512))
+            compare(channelLinks.table[3].keep, 4)
+            mouseClick(root.named(panel, "linkGain").detailItem)
+            wait(200)
+            keyClick(Qt.Key_Down)
+            keyClick(Qt.Key_Return)
+            compare(channelLinks.table[3].keep, 0)
+        }
+
         // Alt, read as the slider is grabbed, holds for the drag and its commit
         function test_alt_drag_moves_one_alone_data() { return [{ tag: "alone", alt: true }, { tag: "together", alt: false }] }
         function test_alt_drag_moves_one_alone(d) {

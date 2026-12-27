@@ -1,5 +1,6 @@
 import QtQuick 2.15
 import Qt.labs.platform 1.1 as Platform
+import DSPi 1.0
 import "components"
 
 // File > Back Up Device and File > Restore Device from Backup (macOS
@@ -139,11 +140,9 @@ Item {
         onChosen: if (key === "continue") next(); else flow.end()
     }
 
-    Platform.FileDialog {
+    SaveFileDialog {
         id: saveDialog
         title: flow.backupTitle
-        fileMode: Platform.FileDialog.SaveFile
-        folder: flow.folder
         nameFilters: ["DSPi Device Backup (*.dspibackup)"]
         defaultSuffix: "dspibackup"
         onRejected: flow.end()

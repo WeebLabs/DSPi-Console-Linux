@@ -17,11 +17,22 @@ AppWindow {
     minimumHeight: 360 + titlebarHeight
 
     readonly property var presets: [
-        { name: "Default",   detail: "700 Hz / 4.5 dB · Balanced, most popular" },
-        { name: "Chu Moy",   detail: "700 Hz / 6.0 dB · Stronger spatial effect" },
-        { name: "Jan Meier", detail: "650 Hz / 9.5 dB · Natural speaker-like" },
+        { name: "Default",   fc: 700, feed: 4.5, detail: "700 Hz / 4.5 dB · Balanced, most popular" },
+        { name: "Chu Moy",   fc: 700, feed: 6.0, detail: "700 Hz / 6.0 dB · Stronger spatial effect" },
+        { name: "Jan Meier", fc: 650, feed: 9.5, detail: "650 Hz / 9.5 dB · Natural speaker-like" },
         { name: "Custom",    detail: "User-defined parameters" }]
     readonly property bool isCustom: bridge.crossfeedPreset === 3
+    // What the device uses: the preset's own values, or the custom ones,
+    // which it keeps while a preset is chosen
+    readonly property real cutoff: shown(bridge.crossfeedPreset, "fc", bridge.crossfeedFreq)
+    readonly property real feedLevel: shown(bridge.crossfeedPreset, "feed", bridge.crossfeedFeed)
+    function shown(preset, key, custom) { return preset >= 0 && preset < 3 ? presets[preset][key] : custom }
+    // Editing one value of a preset makes it Custom, with the other as shown
+    function makeCustom(fc, feed) {
+        bridge.setCrossfeedFreq(fc, true)
+        bridge.setCrossfeedFeed(feed, true)
+        bridge.setCrossfeedPreset(3)
+    }
     // Stereo output pairs
     readonly property int pairCount: Math.max(1, Math.floor(bridge.numOutputChannels / 2))
 
@@ -284,25 +295,19 @@ AppWindow {
                     ParamRow {
                         id: freqRow
                         label: "Cutoff Frequency"; unit: "Hz"; from: 500; to: 2000; stepSize: 0.1; decimals: 1; wheelStep: 10; defaultValue: 700
-                        value: bridge.crossfeedFreq
+                        value: win.cutoff
                         caption: "Simulates head shadow lowpass cutoff. Lower = more bass crossfeed. Typical: 650–700 Hz."
                         onLiveChanged: bridge.setCrossfeedFreq(v, true)
-                        onCommitted: {
-                            bridge.setCrossfeedFreq(v)
-                            if (!win.isCustom) bridge.setCrossfeedPreset(3)
-                        }
+                        onCommitted: if (win.isCustom) bridge.setCrossfeedFreq(v); else win.makeCustom(v, win.feedLevel)
                     }
                     Divider {}
                     ParamRow {
                         id: feedRow
                         label: "Feed Level"; unit: "dB"; from: 0; to: 15; stepSize: 0.1; decimals: 1; defaultValue: 4.5
-                        value: bridge.crossfeedFeed
+                        value: win.feedLevel
                         caption: "Crossfeed attenuation below the direct signal. Higher = more crossfeed. Typical: 4.5–9.5 dB."
                         onLiveChanged: bridge.setCrossfeedFeed(v, true)
-                        onCommitted: {
-                            bridge.setCrossfeedFeed(v)
-                            if (!win.isCustom) bridge.setCrossfeedPreset(3)
-                        }
+                        onCommitted: if (win.isCustom) bridge.setCrossfeedFeed(v); else win.makeCustom(win.cutoff, v)
                     }
                 }
                 Divider {}

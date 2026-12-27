@@ -373,7 +373,7 @@ PopoverWindow {
                         rightPadding: 0
                         readonly property var values: [10, 15, 20, 50, 100]
                         model: ["10 Hz", "15 Hz", "20 Hz", "50 Hz", "100 Hz"]
-                        currentIndex: pop.app ? values.indexOf(pop.app.graphMinFreq) : 1
+                        selected: pop.app ? values.indexOf(pop.app.graphMinFreq) : 1
                         onActivated: pop.app.graphMinFreq = values[index]
                     }
                     Text { textFormat: Text.PlainText; text: "to"; font.pixelSize: 11; color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5); anchors.verticalCenter: parent.verticalCenter }
@@ -383,7 +383,7 @@ PopoverWindow {
                         rightPadding: 0
                         readonly property var values: [5000, 10000, 20000]
                         model: ["5 kHz", "10 kHz", "20 kHz"]
-                        currentIndex: pop.app ? values.indexOf(pop.app.graphMaxFreq) : 2
+                        selected: pop.app ? values.indexOf(pop.app.graphMaxFreq) : 2
                         onActivated: pop.app.graphMaxFreq = values[index]
                     }
                 }

@@ -4,6 +4,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickStyle>
+#include "../src/TextFocusReleaser.h"
 
 class Setup : public QObject {
     Q_OBJECT
@@ -13,6 +14,7 @@ public slots:
         QCoreApplication::setApplicationName(QStringLiteral("qml_tests"));
         QQuickStyle::setStyle(QStringLiteral(QML_DIR "/style"));
         QQuickStyle::setFallbackStyle(QStringLiteral("Fusion"));
+        qApp->installEventFilter(new TextFocusReleaser(qApp));     // as main.cpp does
     }
     void qmlEngineAvailable(QQmlEngine *engine) {
         engine->rootContext()->setContextProperty(QStringLiteral("isMacOS"), false);

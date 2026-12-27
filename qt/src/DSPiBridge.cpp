@@ -1602,7 +1602,10 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     // core's slot holds it
     const bool airRoute = !remote && !sel.value("link").toString().isEmpty();
     const QString hubLink = remote ? sel.value("link").toString() : QString();
-    const bool connected = airRoute ? dspi_is_connected(m_core) : sel.value("connected").toBool();
+    const bool stateReset = dspi_state_epoch(m_core) != m_stateEpoch;
+    // The list says "connected" of a hub's board only. A USB board kept open
+    // while the UI was on its Wi-Fi is back in the slot at once, its state empty
+    const bool connected = remote ? sel.value("connected").toBool() : (airRoute || stateReset) && dspi_is_connected(m_core);
     // A USB board picked in the list is opened here
     const QString wanted = QString::fromUtf8(coreText([this](char *b, uint32_t n) { return dspi_wanted_device(m_core, b, n); }, 128));
     if (!wanted.isEmpty()) { selectDevice(wanted); return; }
@@ -1638,7 +1641,6 @@ void DSPiBridge::adoptLinkSelection(const QVariantMap &sel, const QString &route
     // starts from an empty state, so it is read again too.
     // The core emptied its state (another board or route was picked, not a
     // move between links, which keeps it): read it again
-    const bool stateReset = dspi_state_epoch(m_core) != m_stateEpoch;
     if (key == m_linkKey && (!stateReset || !connected) && (m_loadOk || m_loading || !connected) && !(reattached && remote)) {
         emit statusChanged();
         return;

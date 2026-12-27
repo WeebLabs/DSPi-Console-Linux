@@ -77,6 +77,7 @@ WifiController::WifiController(DSPiBridge *bridge, const QString &dataDir, QObje
     // re-reads on the page)
     connect(m_bridge, &DSPiBridge::radioNotified, this, [this](int flags) {
         if (flags & NOTIFY_RADIO) {
+            m_addressReads = 0;
             if (!m_snapshot.isEmpty()) refreshSnapshot();
         }
         if (flags & (NOTIFY_RADIO | NOTIFY_BT_STATE | NOTIFY_BT_NOW_PLAYING | NOTIFY_INPUT_SOURCES)) {
@@ -93,6 +94,10 @@ WifiController::WifiController(DSPiBridge *bridge, const QString &dataDir, QObje
         readInputs();
         if (radio) refreshInputs();
     });
+
+    m_addressTimer.setSingleShot(true);
+    m_addressTimer.setInterval(2000);
+    connect(&m_addressTimer, &QTimer::timeout, this, &WifiController::refreshSnapshot);
 
     m_bluetoothSettings = findBluetoothSettings();
     readStatus();
@@ -185,6 +190,9 @@ void WifiController::readOp()
         if (result.contains("snapshot")) {
             m_snapshot = QVariantMap{ { "ok", true }, { "snapshot", result.value("snapshot") } };
             emit snapshotChanged();
+        } else if (name == QLatin1String("join") && !m_snapshot.isEmpty()) {
+            // A failed join has stored the network all the same
+            refreshSnapshot();
         }
         const bool reset = name == QLatin1String("reset_wireless") || name == QLatin1String("forget_pairings");
         if (reset || name == QLatin1String("set_bt_config")) {
@@ -271,6 +279,8 @@ void WifiController::deviceChanged()
     if (key == m_deviceKey) return;
     m_deviceKey = key;
     m_readGeneration++;
+    m_addressTimer.stop();
+    m_addressReads = 0;
     m_snapshotInFlight = m_inputsInFlight = m_snapshotAgain = m_inputsAgain = m_inputsSaving = false;
     emit readingChanged();
     setBluetoothEdits(-1);
@@ -306,6 +316,11 @@ void WifiController::refreshSnapshot()
                 next = self->m_snapshot;
                 next.insert("error", error);
             }
+            const QVariantMap now = next.value("snapshot").toMap();
+            const bool addressDue = now.value("wifi_state").toString() == QLatin1String("joined")
+                && now.value("ip").toString().isEmpty();
+            if (!addressDue) self->m_addressReads = 0;
+            else if (self->m_addressReads < 15) { self->m_addressReads++; self->m_addressTimer.start(); }
             if (next == self->m_snapshot) return;
             self->m_snapshot = next;
             emit self->snapshotChanged();

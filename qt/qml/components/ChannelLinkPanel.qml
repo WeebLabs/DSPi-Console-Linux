@@ -110,7 +110,7 @@ Column {
         property string detail: ""
         property bool opens: false
         property string tip: ""
-        property alias detailItem: detailArea
+        readonly property Item detailItem: detailArea    // an alias reads as undefined from KeepRow (Qt 5.15)
         signal toggled(bool on)
         signal detailClicked()
         width: parent ? parent.width : 0

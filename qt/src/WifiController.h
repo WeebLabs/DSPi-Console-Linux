@@ -2,6 +2,7 @@
 #define WIFICONTROLLER_H
 
 #include <QObject>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -143,6 +144,10 @@ private:
     quint64 m_readGeneration = 0;     // stale reads (another board) are dropped
     bool m_snapshotInFlight = false;
     bool m_snapshotAgain = false;     // asked for while one was in flight
+    // The device reports that it joined, not the address that follows:
+    // read again every 2 s until it has one
+    QTimer m_addressTimer;
+    int m_addressReads = 0;
     bool m_inputsInFlight = false;
     bool m_inputsAgain = false;
     bool m_inputsSaving = false;

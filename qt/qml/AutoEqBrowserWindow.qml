@@ -93,7 +93,7 @@ AppWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 name: "win-close"
                 size: 13
-                onClicked: search.text = ""
+                onClicked: { search.text = ""; search.forceActiveFocus() }
             }
         }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: isMacOS ? MacColors.separator : Qt.rgba(1, 1, 1, 0.07) }

@@ -39,6 +39,7 @@ Item {
     }
     QtObject { id: deviceSaving; property bool hasUndo: false; property bool canUndo: false; property bool undoing: false; property string undoSubject: "" }
     QtObject { id: deviceBackup; property bool running: false; signal finished() }
+    QtObject { id: wifi; property var inputs: ({}) }
     QtObject {
         id: controlSurfaces
         property bool supported: false

@@ -40,6 +40,7 @@ add_executable(DSPiConsole
     src/Ed25519.cpp
     src/BackupController.cpp
     src/BackgroundMode.cpp
+    src/SaveFileDialog.cpp
     resources.qrc
 )
 

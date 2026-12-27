@@ -33,6 +33,14 @@ Item {
     function delayText(ms) { return String(Math.round(ms * 10000) / 10000) }
     height: 32 + 1 + (bandCount * 24)
 
+    // A narrow card (2 or 3 per row in a small window) leaves out the units,
+    // then the Q, then the gain, so that the values never run into the type
+    TextMetrics { id: digit; font.pixelSize: 10; font.family: root.monoFont; text: "0" }
+    readonly property real valueRoom: (isStereo ? (width - 36) / 2 : width - 36) - 24
+    readonly property bool compact: valueRoom - 20 < 15 * digit.advanceWidth + 52   // "10000 Hz -12.5 dB 0.707 Q"
+    readonly property bool showsQ: !compact || valueRoom - 8 >= 15 * digit.advanceWidth + 16
+    readonly property bool showsGain: !compact || valueRoom - 8 >= 10 * digit.advanceWidth + 8
+
     component Num: Text {
         textFormat: Text.PlainText
         font.pixelSize: 10
@@ -51,18 +59,19 @@ Item {
         property real freq: 0
         property real gain: 0
         property real q: 0
-        readonly property bool hasGain: [1, 2, 3, 9, 10].indexOf(type) >= 0
+        readonly property bool hasGain: cardRoot.showsGain && [1, 2, 3, 9, 10].indexOf(type) >= 0
+        readonly property bool hasQ: cardRoot.showsQ && type === 1
         function trimmed(v, decimals) { return String(Number(v.toFixed(decimals))) }
         spacing: 2
         Num { visible: type <= 0; text: "—"; color: isMacOS ? MacColors.opacity(MacColors.secondaryLabel, 0.2) : Qt.rgba(1, 1, 1, 0.2) }
         Num { id: num; visible: type > 0; text: freq.toFixed(0) }
-        Unit { visible: type > 0; text: "Hz"; anchors.baseline: num.baseline }
+        Unit { visible: type > 0 && !cardRoot.compact; text: "Hz"; anchors.baseline: num.baseline }
         Item { visible: hasGain; width: 4; height: 1 }
         Num { visible: hasGain; text: (gain > 0 ? "+" : "") + trimmed(gain, 2) }
-        Unit { visible: hasGain; text: "dB"; anchors.baseline: num.baseline }
-        Item { visible: type === 1; width: 4; height: 1 }
-        Num { visible: type === 1; text: trimmed(q, 3) }
-        Unit { visible: type === 1; text: "Q"; anchors.baseline: num.baseline }
+        Unit { visible: hasGain && !cardRoot.compact; text: "dB"; anchors.baseline: num.baseline }
+        Item { visible: hasQ; width: 4; height: 1 }
+        Num { visible: hasQ; text: trimmed(q, 3) }
+        Unit { visible: hasQ && !cardRoot.compact; text: "Q"; anchors.baseline: num.baseline }
     }
 
     // An off band shows a dash, as on macOS
@@ -201,7 +210,7 @@ Item {
                 x: (isStereo ? parent.width / 2 : parent.width - cardRoot.gearSlot) - width - 10
                 Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.InOutQuad } }
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Delay: " + cardRoot.delayText(cardRoot.leftDelay) + "ms"
+                text: (cardRoot.compact ? "" : "Delay: ") + cardRoot.delayText(cardRoot.leftDelay) + "ms"
                 font.pixelSize: 9
                 font.family: root.monoFont
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -213,7 +222,7 @@ Item {
                 x: parent.width - cardRoot.gearSlot - width - 10
                 Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.InOutQuad } }
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Delay: " + cardRoot.delayText(cardRoot.rightDelay) + "ms"
+                text: (cardRoot.compact ? "" : "Delay: ") + cardRoot.delayText(cardRoot.rightDelay) + "ms"
                 font.pixelSize: 9
                 font.family: root.monoFont
                 color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
@@ -269,7 +278,7 @@ Item {
 
                         BandValues {
                             anchors.right: parent.right
-                            anchors.rightMargin: isStereo ? 20 : 12
+                            anchors.rightMargin: cardRoot.compact ? 8 : isStereo ? 20 : 12
                             anchors.verticalCenter: parent.verticalCenter
                             type: cardRoot.ft(leftChannel, index)
                             freq: cardRoot.ff(leftChannel, index)
@@ -298,7 +307,7 @@ Item {
 
                         BandValues {
                             anchors.right: parent.right
-                            anchors.rightMargin: 12
+                            anchors.rightMargin: cardRoot.compact ? 8 : 12
                             anchors.verticalCenter: parent.verticalCenter
                             type: rightChannel >= 0 ? cardRoot.ft(rightChannel, index) : 0
                             freq: cardRoot.ff(rightChannel, index)

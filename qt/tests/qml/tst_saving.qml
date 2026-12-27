@@ -97,7 +97,7 @@ Item {
         function nothingPlays() { return { text: "The main outputs are off, so nothing plays.", silent: true } }
     }
     QtObject { id: dspiLink; function lockRefusal() { return "locked" } }
-    QtObject { id: wifi; function refusedOverWifi() { return true } }
+    QtObject { id: wifi; property var inputs: ({}); function refusedOverWifi() { return true } }
 
     function merged(base, changes) {
         var o = {}, k
@@ -197,6 +197,22 @@ Item {
             verify(shows(bar, data.title), root.texts(bar, []).join("|"))
             compare(shows(bar, "Save Now"), data.now === "Save Now")
             compare(shows(bar, "Try Again"), data.now === "Try Again")
+        }
+        // AirPlay and VBAN: stored apart from what the device's save state covers
+        function test_bar_while_wifi_inputs_are_stored() {
+            wifi.inputs = { wifi: { saving: true } }
+            verify(shows(bar, "Saving"))
+            verify(!shows(bar, "Save Now"))
+            wifi.inputs = { wifi: { saving: false } }
+            verify(shows(bar, "Saving"), "long enough to read")
+            tryVerify(function () { return shows(bar, "All changes saved") }, 2000)
+            // What the device says itself comes first
+            wifi.inputs = { wifi: { saving: true } }
+            bridge.saving = root.state({ status: 2, seconds: 4 })
+            verify(shows(bar, "Saving in 4 s") && shows(bar, "Save Now"))
+            bridge.saving = root.state({ status: 6 })
+            verify(shows(bar, "The last save did not work"))
+            wifi.inputs = {}
         }
         function test_temporary_row() {
             bridge.saving = root.state({ temporary: true, temporaryText: "Limiter of Woofer", temporaryByAutomation: true })

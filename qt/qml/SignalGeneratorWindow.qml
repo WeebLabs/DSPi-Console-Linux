@@ -632,7 +632,7 @@ AppWindow {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: win.startOrStop()
                 }
-                ToolTip.visible: mainHover.containsMouse && !parent.canStart && !siggen.running
+                ToolTip.visible: mainHover.containsMouse && !canStart && !siggen.running
                 ToolTip.delay: 400
                 ToolTip.text: win.blocker
                 MouseArea { id: mainHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }

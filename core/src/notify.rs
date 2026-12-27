@@ -304,7 +304,10 @@ impl DspiCore {
                     if p[8] == SRC_AUTOMATION {
                         self.note_automatic_change(off);
                     }
-                    if own {
+                    // Channel names are taken whoever set them: after our own
+                    // switch of source or output type the device renames the
+                    // channels that had a default name, and says so in our name
+                    if own && !(OFF_CHANNEL_NAMES..OFF_LEVELLER).contains(&off) {
                         // The device took our write after any value announced
                         // before it (a partner moved by a link, another
                         // console): what the state holds stands
@@ -586,6 +589,18 @@ mod tests {
         c.device_manager.notify_hub().deliver(&p, 7);
         c.process_notifications();
         assert_eq!(c.state.master_volume_db, -3.0);
+    }
+
+    /// The device renames default-named channels after our own switch of the
+    /// source, attributed to us: no echo of anything we wrote.
+    #[test]
+    fn names_that_follow_our_own_source_switch_are_taken() {
+        let mut c = core();
+        let name = name_to_bytes("SPDIF 1 L");
+        deliver(&c, param(1, OFF_CHANNEL_NAMES, 1, &name));
+        let r = c.process_notifications();
+        assert_eq!(c.state.channel_names[0], name);
+        assert_ne!(r.flags & NOTIFY_STATE, 0);
     }
 
     /// A PARAM_CHANGED from our own bulk SET (source 2, BULK_SET) is an echo

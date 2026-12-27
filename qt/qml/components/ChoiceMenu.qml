@@ -26,7 +26,8 @@ Popup {
                     Math.min(320, widestDetail.advanceWidth + 60 + (hasPrefix ? 18 : 0)))
     padding: MenuStyle.padding
     focus: true
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    // A submenu closes with its menu: a press on that menu isn't one outside
+    closePolicy: isSubmenu ? Popup.CloseOnEscape : Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     property int current: -1
 
@@ -58,7 +59,8 @@ Popup {
 
     // The anchor's own click would reopen a menu its press just closed
     property real closedAt: 0
-    onClosed: { closedAt = Date.now(); closeSub() }
+    onAboutToHide: closeSub()
+    onClosed: closedAt = Date.now()
 
     // ── Submenus ──
     property bool isSubmenu: false
@@ -122,7 +124,7 @@ Popup {
     // picker near the bottom of the window); scrolls if neither side fits.
     function openAt(anchorItem) {
         var p = anchorItem.mapToItem(parent, 0, 0)
-        x = alignRight ? Math.max(6, p.x + anchorItem.width - width + 4) : Math.max(6, p.x - 4)
+        x = Math.max(6, Math.min(alignRight ? p.x + anchorItem.width - width + 4 : p.x - 4, parent.width - width - 8))
         beside = false
         anchorTop = p.y
         anchorBottom = p.y + anchorItem.height

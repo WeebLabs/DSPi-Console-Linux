@@ -16,7 +16,7 @@ pub const CHANNEL_MASK_CAPS: i64 = crate::cs::CHANNEL_MASK_CAPS as i64;
 
 const FLAG_MATCH_ABS: u8 = 0x40;
 const FLAG_REQUIRE_ALL: u8 = 0x80;
-const PAGE_ACTIVE: u8 = 0x01;
+pub(crate) const PAGE_ACTIVE: u8 = 0x01;
 /// In an old record's flags: `target` is a group. In an old page's: 0x02.
 const OLD_GROUP: u8 = 0x20;
 const OLD_PAGE_GROUP: u8 = 0x02;

@@ -258,7 +258,7 @@ bool AutoEqLibrary::apply(const QString &id) {
     for (int band = 0; band < kBands; band++) {
         FilterParams p {};
         p.freq = 1000.0f;
-        p.q = 0.707f;
+        p.q = p.qp = 0.707f;
         if (band < e.filters.size()) {
             const AutoEqEntry::Filter &f = e.filters[band];
             p.filter_type = uint8_t(filterType(f.type));

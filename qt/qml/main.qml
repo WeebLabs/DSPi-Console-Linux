@@ -1006,10 +1006,8 @@ ApplicationWindow {
         fileResult.open()
     }
 
-    Platform.FileDialog {
+    SaveFileDialog {
         id: saveDialog
-        fileMode: Platform.FileDialog.SaveFile
-        folder: root.documentsFolder
         onAccepted: {
             var r = root.pendingFileAction === "exportConfig" ? configFiles.exportConfiguration(file)
                                                                : configFiles.exportFilters(file)

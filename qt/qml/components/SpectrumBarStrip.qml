@@ -134,6 +134,7 @@ Item {
             anchors.bottom: parent.bottom
             height: 10
             cursorShape: Qt.SizeVerCursor
+            preventStealing: true    // or a drag upwards scrolls the page instead
             property real startY: 0
             property real startHeight: 0
             onPressed: { startY = mapToItem(null, 0, mouse.y).y; startHeight = strip.app.rtaBarHeight }

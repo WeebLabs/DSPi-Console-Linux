@@ -18,6 +18,16 @@ Rectangle {
     readonly property bool showsWiring: wiringPage && bridge.saving.presetWiring === true
     SaveStatus { id: status }
 
+    // AirPlay, VBAN and their auto switch go into a store of their own, at
+    // once: the device's save state never mentions them. Said here for long
+    // enough to read; anything the device itself says comes first.
+    readonly property bool wifiInputsStoring: !!wifi.inputs && !!wifi.inputs.wifi && wifi.inputs.wifi.saving === true
+    readonly property bool storing: status.saved && (wifiInputsStoring || storingHold.running)
+    onWifiInputsStoringChanged: if (wifiInputsStoring) storingHold.restart()
+    Timer { id: storingHold; interval: 1000 }
+    // Drawn ahead: the first "Saving" would be half over before its icon came
+    Icon { visible: false; width: 16; height: 16; name: "arrow-down-circle"; size: 14; color: mark.color }
+
     height: rows.height
     clip: true
     Behavior on height { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
@@ -59,7 +69,7 @@ Rectangle {
                 id: mark
                 anchors.verticalCenter: labels.verticalCenter
                 width: 16; height: 16
-                name: status.supported ? status.icon : "warning"
+                name: !status.supported ? "warning" : bar.storing ? "arrow-down-circle" : status.icon
                 size: 14
                 color: status.failed || !status.supported ? (isMacOS ? MacColors.orange : "#ff9f0a")
                      : isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.55)
@@ -72,12 +82,14 @@ Rectangle {
                 spacing: 1
                 Text {
                     id: title
+                    readonly property bool settled: status.saved && !bar.storing
                     textFormat: Text.PlainText
                     text: !status.supported ? "Update the firmware to have the device save its settings"
+                        : bar.storing ? "Saving"
                         : bar.showsWiring && status.saved ? "Device settings saved" : status.title
                     font.pixelSize: 12
                     color: !status.supported ? (isMacOS ? MacColors.orange : "#ff9f0a")
-                         : isMacOS ? (status.saved ? MacColors.secondaryLabel : MacColors.label) : Qt.rgba(1, 1, 1, status.saved ? 0.55 : 0.9)
+                         : isMacOS ? (settled ? MacColors.secondaryLabel : MacColors.label) : Qt.rgba(1, 1, 1, settled ? 0.55 : 0.9)
                 }
                 Text {
                     textFormat: Text.PlainText
@@ -90,7 +102,7 @@ Rectangle {
                 }
             }
             MouseArea { id: hover; anchors.fill: labels; hoverEnabled: true; acceptedButtons: Qt.NoButton }
-            ToolTip.visible: hover.containsMouse && status.supported && !status.failed && !(bar.showsWiring && status.saved)
+            ToolTip.visible: hover.containsMouse && status.supported && !status.failed && !bar.storing && !(bar.showsWiring && status.saved)
             ToolTip.delay: 600
             ToolTip.text: status.detail
             Row {

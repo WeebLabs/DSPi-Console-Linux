@@ -12,7 +12,7 @@ import "stage.js" as Stage
 // choose its outputs), the input and the two engines on the right.
 AppWindow {
     id: win
-    fitHeight: header.height + body.height
+    fitHeight: header.height + flick.contentHeight
     title: "Stereo Upmixer"
     visible: false
     width: 980
@@ -253,11 +253,15 @@ AppWindow {
         ]
     }
 
-    Item {
-        id: body
+    Flickable {
+        id: flick
         anchors.top: header.bottom
+        anchors.bottom: parent.bottom
         width: parent.width
-        height: win.supported ? columns.height + 32 : unsupported.height + 80
+        contentHeight: win.supported ? columns.height + 32 : unsupported.height + 80
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {}
 
         // ── Not available ──
         Column {
@@ -776,7 +780,7 @@ AppWindow {
                                         for (var i = 0; i < win.inputCount; i++) n.push((i + 1) + ": " + win.inputName(i))
                                         return n
                                     }
-                                    currentIndex: modelData.id === Upmix.P_SOURCE_A ? win.srcA : win.srcB
+                                    selected: modelData.id === Upmix.P_SOURCE_A ? win.srcA : win.srcB
                                     onActivated: win.setParam(modelData.id, index)
                                 }
                             }

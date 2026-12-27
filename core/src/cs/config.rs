@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use super::automation::Trigger;
+use crate::backup::cs_plan::PAGE_ACTIVE;
 use super::{ty, Binding, CsIo, CsState, DisplayConfig, DisplayPage, IrCommand, Macro};
 
 /// What other records refer to: an IR receiver, the display, auxiliary outputs.
@@ -92,6 +93,9 @@ pub(crate) fn status_text(st: u8) -> String {
     .into()
 }
 
+/// The pages the firmware fills in (`disp_seed_pages`).
+const SEEDED_PAGES: usize = 4;
+
 /// The operations that turn `live` into `target`, each with what it is called
 /// in a message: those before the automations are written, and those after. A
 /// slot gives up its pins before another one asks for them; containers go
@@ -116,6 +120,10 @@ fn plan(target: &ControlsConfig, live: &ControlsConfig) -> (Ops, Ops) {
             }
         }
     };
+    // A display attached to a device without any pages gets the firmware's own
+    // first pages and settings, which `live` does not show
+    let seeded = live.pages.iter().all(|p| p.flags & PAGE_ACTIVE == 0)
+        && target.bindings.iter().enumerate().any(|(s, b)| b.kind == ty::DISPLAY && held.get(s) != Some(b));
     write_bindings(&mut ops, true);
     let first = std::mem::take(&mut ops);
     write_bindings(&mut ops, false);
@@ -125,10 +133,10 @@ fn plan(target: &ControlsConfig, live: &ControlsConfig) -> (Ops, Ops) {
     for (i, c) in target.ir.iter().enumerate().filter(|(i, c)| live.ir.get(*i) != Some(c)) {
         ops.push((format!("IR remote command {}", i + 1), json!({ "op": "ir", "index": i, "command": c.json() })));
     }
-    if let Some(d) = target.display.filter(|d| live.display != Some(*d)) {
+    if let Some(d) = target.display.filter(|d| seeded || live.display != Some(*d)) {
         ops.push(("Display settings".into(), json!({ "op": "displayConfig", "config": d.json() })));
     }
-    for (p, page) in target.pages.iter().enumerate().filter(|(p, x)| live.pages.get(*p) != Some(x)) {
+    for (p, page) in target.pages.iter().enumerate().filter(|(p, x)| (seeded && *p < SEEDED_PAGES) || live.pages.get(*p) != Some(x)) {
         ops.push((format!("Display page {}", p + 1), json!({ "op": "displayPage", "index": p, "page": page.json() })));
     }
     (first, ops)
@@ -248,6 +256,22 @@ mod tests {
             "Clearing control surface slot 1", "Clearing control surface slot 2", "Clearing control surface slot 3",
             "Control surface slot 3", "Control surface slot 1", "Control surface slot 2",
         ]);
+    }
+
+    /// The firmware fills in its first four pages when a display is attached to
+    /// a device without any, so an empty one is written too.
+    #[test]
+    fn a_new_display_leaves_none_of_the_firmwares_pages() {
+        let live = ControlsConfig { bindings: vec![slot(0, 0)], display: Some(DisplayConfig::default()), pages: vec![DisplayPage::default(); 6], ..Default::default() };
+        let mut target = ControlsConfig { bindings: vec![slot(ty::DISPLAY, 4)], ..live.clone() };
+        target.pages[0].flags = PAGE_ACTIVE;
+        assert_eq!(names(&target, &live), [
+            "Control surface slot 1", "Display settings", "Display page 1", "Display page 2", "Display page 3", "Display page 4",
+        ]);
+        // With a page there already, none are filled in
+        let mut paged = live.clone();
+        paged.pages[0].flags = PAGE_ACTIVE;
+        assert_eq!(names(&target, &paged), ["Control surface slot 1"]);
     }
 
     /// Same type and pins: written over, so an auxiliary output keeps its state.

@@ -70,7 +70,12 @@ Popup {
 
     property bool answered: false
     onAboutToShow: answered = false
-    onOpened: if (hasInput) { input.forceActiveFocus(); input.selectAll() }
+    onOpened: {
+        if (hasInput) { input.forceActiveFocus(); input.selectAll() }
+        // The menu this was opened from gives up the keyboard as it fades,
+        // to the window rather than to the dialog: Enter would do nothing
+        else if (!contentItem.activeFocus) contentItem.forceActiveFocus()
+    }
     onClosed: if (!answered && !holdOpen) chosen("cancel")
     function choose(key) {
         if (holdOpen) { chosen(key); return }

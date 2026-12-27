@@ -394,7 +394,7 @@ SettingsPage {
                 width: isMacOS ? implicitWidth : 92
                 anchors.verticalCenter: parent.verticalCenter
                 model: page.typeNames
-                currentIndex: slotRow.kind
+                selected: slotRow.kind
                 onActivated: if (index !== slotRow.kind) page.setType(slotRow.slot, index)
             }
             SlotPinPicker {
@@ -414,7 +414,7 @@ SettingsPage {
         readonly property int level: page.hw.pwmLevels ? page.hw.pwmLevels[slot] : 2
         borderless: true
         model: page.levelNames
-        currentIndex: level
+        selected: level
         faceText: page.levelNames[level] + " Quality"
         onActivated: if (index !== level) page.setLevel(slot, index)
         ToolTip.visible: hovered

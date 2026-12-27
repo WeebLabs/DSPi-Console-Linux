@@ -82,7 +82,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             font.pixelSize: 12
             model: familyNames
-            currentIndex: meta.family
+            selected: meta.family
             onActivated: {
                 if (index === 0) {
                     bridge.setCrossover(channelId, bandIndex, 0, filterFreq)
@@ -99,7 +99,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             font.pixelSize: 12
             model: ["Low Pass", "High Pass"]
-            currentIndex: meta.hp ? 1 : 0
+            selected: meta.hp ? 1 : 0
             onActivated: bridge.setCrossover(channelId, bandIndex, encode(meta.family, meta.order, index === 1), filterFreq)
         }
 
@@ -110,7 +110,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             font.pixelSize: 12
             model: isActive ? familyOrders[meta.family].map(function (o) { return (o * 6) + " dB/oct" }) : []
-            currentIndex: isActive ? familyOrders[meta.family].indexOf(meta.order) : -1
+            selected: isActive ? familyOrders[meta.family].indexOf(meta.order) : -1
             onActivated: bridge.setCrossover(channelId, bandIndex,
                                              encode(meta.family, familyOrders[meta.family][index], meta.hp), filterFreq)
         }

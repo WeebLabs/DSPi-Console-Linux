@@ -28,6 +28,10 @@ public:
             sink = new QQuickItem(root);
             sink->setObjectName(QStringLiteral("__focusSink"));
         }
+        // The field also gives up its place in its own focus scope. Otherwise it
+        // gets the keyboard back when a menu or dialog closes, and the next key
+        // typed edits it.
+        if (QQuickItem *field = window->activeFocusItem()) field->setFocus(false, Qt::OtherFocusReason);
         sink->forceActiveFocus(Qt::OtherFocusReason);
     }
 

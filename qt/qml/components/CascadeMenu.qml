@@ -31,13 +31,18 @@ Popup {
 
     // The anchor's own click would reopen a menu its press just closed
     property real closedAt: 0
-    onClosed: { closedAt = Date.now(); sub.close(); openIndex = -1 }
+    onAboutToHide: { sub.close(); openIndex = -1 }
+    onClosed: closedAt = Date.now()
 
     function containsCurrent(i) {
         var o = categories[i].options
         for (var k = 0; k < o.length; k++) if (o[k].value === currentValue) return true
         return false
     }
+
+    // Inside the window: beside a button at its right edge it moves left
+    property real anchorX: 0
+    x: Math.max(6, Math.min(anchorX, (parent ? parent.width : 0) - width - 8))
 
     // The height and position follow the list's own height, so families set
     // just before opening (laid out a moment later) still size the menu
@@ -54,7 +59,7 @@ Popup {
 
     function openAt(anchorItem) {
         var p = anchorItem.mapToItem(parent, 0, 0)
-        x = Math.max(6, p.x - 4)
+        anchorX = p.x - 4
         anchorTop = p.y
         anchorBottom = p.y + anchorItem.height
         current = -1
@@ -83,6 +88,7 @@ Popup {
 
     property ChoiceMenu sub: ChoiceMenu {
         parent: menu.parent
+        isSubmenu: true
         currentValue: menu.currentValue
         onChosen: { menu.close(); menu.chosen(value) }
         onClosed: menu.openIndex = -1

@@ -166,7 +166,7 @@ fn read_device<A: CoreAccess>(ctx: &mut Ctx<A>, app_version: &str) -> Result<Cap
             }
             let _ = a.with(|c| c.refresh_params());
         }
-        if let Some(m) = mute {
+        if let Some(mut m) = mute {
             m.release(&dev);
         }
     }

@@ -182,7 +182,7 @@ Item {
             color: isMacOS ? MacColors.secondaryLabel : Qt.rgba(1, 1, 1, 0.5)
         }
 
-        ToolTip.visible: statusHover.containsMouse
+        ToolTip.visible: statusHover.containsMouse && !deviceMenu.visible
         ToolTip.delay: 500
         ToolTip.text: cpuRoot.ownWifi
                       ? ((wifiStatus.access_message || "") !== "" ? wifiStatus.access_message

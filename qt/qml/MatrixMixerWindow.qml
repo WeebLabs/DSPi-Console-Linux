@@ -112,6 +112,7 @@ AppWindow {
 
         Column {
             id: body
+            enabled: bridge.connected
             x: 24
             y: 2        // the titlebar already provides the top margin
             spacing: 8

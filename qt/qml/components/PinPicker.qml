@@ -53,7 +53,7 @@ StyledComboBox {
     enabledRole: "enabled"
     faceText: pin === 0xFF ? (extraRows.length > 0 && extraRows[0].pin === 0xFF ? extraRows[0].text : "None")
                            : (faceTitle ? faceTitle(pin) : "GPIO " + pin)
-    currentIndex: indexOfPin(choices, pin)
+    selected: indexOfPin(choices, pin)
     enabled: bridge.connected && !blocked && !(avail && avail.stateBlocked) && unavailableReason === ""
 
     function indexOfPin(rows, p) {
@@ -63,14 +63,8 @@ StyledComboBox {
 
     onActivated: {
         var c = choices[index]
-        // A held row, or the current pin: nothing to do (and the box keeps
-        // showing the current pin)
-        if (!c || c.enabled === false || c.pin === pin) {
-            currentIndex = Qt.binding(function () { return pick.indexOfPin(pick.choices, pick.pin) })
-            return
-        }
-        picked(c.pin)
-        currentIndex = Qt.binding(function () { return pick.indexOfPin(pick.choices, pick.pin) })
+        // A held row, or the current pin: nothing to do
+        if (c && c.enabled !== false && c.pin !== pin) picked(c.pin)
     }
 
     ToolTip.visible: hovered && unavailableReason !== ""

@@ -70,16 +70,16 @@ AppWindow {
               offline: "Pin assignments live on the device. Connect a DSPi to see which GPIOs are in use.",
               source: "settings/pages/OverviewPage.qml", keywords: "gpio pins map assignments in use free" },
             { id: "inputs", title: "Inputs", icon: "input", tint: "#04856f", needsDevice: true, stored: true, wiring: true,
-              source: "settings/pages/InputsPage.qml", keywords: "spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv source names rename label bluetooth airplay vban voicemeeter auto switch" },
+              source: "settings/pages/InputsPage.qml", keywords: "pins gpio spdif toslink receiver i2s adat clock slave master lock channels lg sound sync tv source names rename label bluetooth airplay vban voicemeeter auto switch" },
             { id: "outputs", title: "Outputs", icon: isMacOS ? "connector" : "output", tint: isMacOS ? "#0278c7" : "#34c759", needsDevice: true, stored: true, wiring: true,
               offline: "Output types and pins are stored on the device. Connect a DSPi to view and change them.",
               source: "settings/pages/OutputsPage.qml", keywords: "pins gpio spdif i2s pwm adat optical type reset count enable main" },
             { id: "i2s", title: "I2S Configuration", icon: isMacOS ? "waveform" : "clock", tint: "#ba3822", needsDevice: true, stored: true, wiring: true,
               offline: "I2S clocks and pins are stored on the device. Connect a DSPi to view and change them.",
-              source: "settings/pages/I2SPage.qml", keywords: "bck lrclk bit clock mck master clock multiplier sample rate split unified" },
+              source: "settings/pages/I2SPage.qml", keywords: "pins gpio bck lrclk bit clock mck master clock multiplier sample rate split unified" },
             { id: "global", title: "Global Parameters", icon: isMacOS ? "drive" : "globe", tint: isMacOS ? "#807701" : "#ff9f0a", needsDevice: true, stored: true,
               offline: "Startup and volume settings are stored on the device. Connect a DSPi to view and change them.",
-              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset power on volume dac mute amplifier pop device name board latency buffer delay target saving save" }
+              source: "settings/pages/GlobalParametersPage.qml", keywords: "startup default preset power on volume dac mute pin gpio amplifier pop device name board latency buffer delay target saving save" }
         ]},
         { title: "Control", pages: [
             { id: "automations", title: "Automations", icon: "bolt", tint: "#9e528d", needsDevice: true, stored: true, needs: "automations",
@@ -267,7 +267,7 @@ AppWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     name: "win-close"
                     size: 13
-                    onClicked: search.text = ""
+                    onClicked: { search.text = ""; search.forceActiveFocus() }
                 }
             }
             Item { visible: !isMacOS; width: 1; height: isMacOS ? 0 : 8 }

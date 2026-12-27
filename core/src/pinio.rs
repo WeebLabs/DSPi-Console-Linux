@@ -394,8 +394,10 @@ impl<'d, D: PinIoDevice> PinIoApply<'d, D> {
             AdatEnable(_) => self.cur.adat_pin.into_iter().collect(),
             AdatInEnable(_) => self.cur.adat_in_pin.into_iter().collect(),
             SlotType(..) | ClockMode(_) | ClockPinMode(_) => clock,
+            // The pairs already running hold their own pins
             I2sChannels(n) => {
-                self.cur.i2s_rx_pins.as_ref().map(|p| p.iter().take((n / 2) as usize).copied().collect()).unwrap_or_default()
+                let have = (self.cur.i2s_channels.unwrap_or(2) / 2) as usize;
+                self.cur.i2s_rx_pins.as_ref().map(|p| p.iter().take((n / 2) as usize).skip(have).copied().collect()).unwrap_or_default()
             }
             _ => vec![],
         }

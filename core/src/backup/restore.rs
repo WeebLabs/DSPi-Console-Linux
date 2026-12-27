@@ -86,6 +86,7 @@ pub fn restore<A: CoreAccess>(a: &A, doc: &BackupDocument, options: RestoreOptio
         input: None,
         master_volume_db: 0.0,
         automations_were_armed: false,
+        controls_replaced: false,
         sound_replaced: false,
         wireless_rest: vec![],
         phase: String::new(),
@@ -94,12 +95,13 @@ pub fn restore<A: CoreAccess>(a: &A, doc: &BackupDocument, options: RestoreOptio
         ctx,
     };
     run.before();
-    let mute = RuntimeMute::engage(&run.dev);
+    let mut mute = RuntimeMute::engage(&run.dev);
+    run.automations_were_armed = mute.paused;
     run.report.muted = mute.is_engaged();
     if let Err(stop) = run.steps() {
         stopped(stop, &mut run.report);
     }
-    run.wrap_up(hold, &mute);
+    run.wrap_up(hold, &mut mute);
     run.report
 }
 
@@ -128,6 +130,8 @@ struct Run<'a, A: CoreAccess> {
     master_volume_db: f32,
 
     automations_were_armed: bool,
+    /// Whether automations are on is the backup's to say.
+    controls_replaced: bool,
     /// What plays is no longer the preset that was active.
     sound_replaced: bool,
     /// Inputs that could not be turned off while in use.
@@ -227,7 +231,8 @@ impl<A: CoreAccess> Run<'_, A> {
         let a = self.ctx.a;
         let controls = self.options.control_surfaces && self.doc.control_surfaces.as_ref().is_some_and(cs_plan::is_readable);
         if controls {
-            self.automations_were_armed = self.ctx.with_cs(|cs| {
+            self.controls_replaced = true;
+            self.automations_were_armed |= self.ctx.with_cs(|cs| {
                 if !cs.cs.supported {
                     return false;
                 }
@@ -650,7 +655,7 @@ impl<A: CoreAccess> Run<'_, A> {
     // ── The end ─────────────────────────────────────────────────────
 
     /// After the last step, or an early stop.
-    fn wrap_up(&mut self, hold: SaveHold, mute: &RuntimeMute) {
+    fn wrap_up(&mut self, hold: SaveHold, mute: &mut RuntimeMute) {
         if !self.ctx.same_device() {
             // Its hold runs out and it discards what was not stored
             self.report.settings_restored.clear();
@@ -663,9 +668,13 @@ impl<A: CoreAccess> Run<'_, A> {
         }
         self.ctx.report(1.0, "Saving...");
         if done {
+            // Stored as they are to stay
+            mute.paused &= !self.controls_replaced;
+            mute.resume(&self.dev);
             if !hold.save() {
                 self.report.skip("The device settings are active but could not be stored. Use Save Now in Settings to try again");
             }
+            mute.pause(&self.dev);
             // The preset's own wiring gave way to the device's, and no
             // restored preset took its place
             let plays_restored = self.options.presets && (!self.doc.presets.is_empty() || self.doc.unsaved.is_some());
@@ -679,12 +688,14 @@ impl<A: CoreAccess> Run<'_, A> {
             } else {
                 self.report.skip("The earlier device settings could not all be put back");
             }
+            mute.pause(&self.dev);
             if self.sound_replaced { self.reload_sound() } else { self.put_input_back() }
         }
         self.ctx.report(1.0, "Reading the device back...");
         let _ = self.ctx.a.with(|c| c.fetch_all());
         let _ = self.ctx.with_cs(|cs| cs.cs_fetch_all().is_ok());
         mute.release(&self.dev);
+        let _ = self.ctx.with_cs(|cs| cs.cs_read_auto_status());
         if let Ok(muted) = self.dev.get_u8(&vc::ROUTE::USER_MUTE, 0) {
             self.ctx.a.with(|c| c.state.user_mute = muted != 0);
         }

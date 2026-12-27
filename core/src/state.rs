@@ -459,6 +459,21 @@ impl Default for DspState {
 }
 
 impl DspState {
+    /// The DAC mute's 8 bytes as a board reports them (its own reply and the
+    /// bulk image). A mute that is off reads back as all zeros, whatever pin
+    /// and timings the board stores for it, so what is known of them stays:
+    /// otherwise switching it on again would claim GPIO 0.
+    pub(crate) fn read_dac_mute(&mut self, d: &[u8]) {
+        self.dac_mute_enabled = d[0] != 0;
+        if d[..8].iter().all(|&b| b == 0) {
+            return;
+        }
+        self.dac_mute_active_low = d[1] != 0;
+        self.dac_mute_pin = d[2];
+        self.dac_mute_hold_ms = u16::from_le_bytes([d[4], d[5]]);
+        self.dac_mute_release_ms = u16::from_le_bytes([d[6], d[7]]);
+    }
+
     /// The preamp range (dB) the firmware applies correctly. The firmware
     /// itself doesn't clamp, but RP2040 applies the preamp as a Q28 multiplier
     /// that overflows above +18.06 dB; RP2350 uses a float (+24 dB is the

@@ -626,11 +626,7 @@ pub fn decode_bulk(data: &[u8], state: &mut DspState) -> Result<(), BulkError> {
     s.lg_sound_sync_enabled = d[OFF_LG_SOUND_SYNC] != 0;
 
     // DAC hardware mute
-    s.dac_mute_enabled = d[OFF_DAC_HW_MUTE] != 0;
-    s.dac_mute_active_low = d[OFF_DAC_HW_MUTE + 1] != 0;
-    s.dac_mute_pin = d[OFF_DAC_HW_MUTE + 2];
-    s.dac_mute_hold_ms = read_u16_le(d, OFF_DAC_HW_MUTE + 4);
-    s.dac_mute_release_ms = read_u16_le(d, OFF_DAC_HW_MUTE + 6);
+    s.read_dac_mute(&d[OFF_DAC_HW_MUTE..OFF_DAC_HW_MUTE + 8]);
 
     // User volume / mute
     s.user_volume_db = read_f32_le(d, OFF_USER_VOLUME);
@@ -1293,9 +1289,17 @@ mod bulk_image_tests {
 
     const IMAGE: &[u8] = include_bytes!("testdata/v42_rp2350.bin");
 
+    /// With the DAC mute on: one that is off reads back as zeros and is not
+    /// taken as such (`DspState::read_dac_mute`)
+    fn image() -> Vec<u8> {
+        let mut d = IMAGE.to_vec();
+        d[OFF_DAC_HW_MUTE..OFF_DAC_HW_MUTE + 8].copy_from_slice(&[1, 1, 9, 0, 20, 0, 10, 0]);
+        d
+    }
+
     fn decoded() -> DspState {
         let mut s = DspState::default();
-        decode_bulk(IMAGE, &mut s).unwrap();
+        decode_bulk(&image(), &mut s).unwrap();
         s
     }
 
@@ -1305,7 +1309,7 @@ mod bulk_image_tests {
         let s = decoded();
         assert_eq!(s.format_version, WIRE_FORMAT_VERSION);
         assert_eq!((s.platform_id, s.num_output_channels, s.num_pin_outputs), (1, 8, 4));
-        assert_eq!(encode_bulk(&s), IMAGE);
+        assert_eq!(encode_bulk(&s), image());
     }
 
     /// Every byte the device set is modelled, but for the ones the core
@@ -1315,14 +1319,14 @@ mod bulk_image_tests {
     fn every_settable_byte_of_the_captured_image_is_modelled() {
         let mut s = decoded();
         s.bulk_raw = [0; BULK_PARAMS_SIZE];
-        let e = encode_bulk(&s);
+        let (e, image) = (encode_bulk(&s), image());
         let raw_only = |i: usize| {
             i < OFF_BYPASS                                                     // header (the device's)
                 || (OFF_EQ..OFF_CROSSOVER).contains(&i)
                     && (i - OFF_EQ) / BAND_SIZE % FIRMWARE_BANDS_PER_CHANNEL >= BANDS_PER_CHANNEL // bands the app doesn't show
                 || (OFF_LG_SOUND_SYNC + 1..OFF_LG_SOUND_SYNC + 4).contains(&i) // read-only detection state
         };
-        let diff: Vec<usize> = (0..BULK_PARAMS_SIZE).filter(|&i| e[i] != IMAGE[i] && !raw_only(i)).collect();
+        let diff: Vec<usize> = (0..BULK_PARAMS_SIZE).filter(|&i| e[i] != image[i] && !raw_only(i)).collect();
         assert!(diff.is_empty(), "{} bytes not reproduced, first at {:?}", diff.len(), &diff[..diff.len().min(24)]);
     }
 }

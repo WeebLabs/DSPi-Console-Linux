@@ -40,7 +40,8 @@ Popup {
     // open closes it as an outside press before the click arrives, so a click
     // right after such a close must not reopen it.
     property real closedAt: 0
-    onClosed: { closedAt = Date.now(); sub.close(); openGroup = -1 }
+    onAboutToHide: { sub.close(); openGroup = -1 }
+    onClosed: closedAt = Date.now()
 
     function toggleAt(anchorItem) {
         if (visible) { close(); return }
@@ -191,6 +192,7 @@ Popup {
     ActionMenu {
         id: sub
         parent: menu.parent
+        closePolicy: Popup.CloseOnEscape    // closes with the menu; a press on the menu isn't one outside
         onTriggered: {
             var g = menu.groups[menu.openGroup]
             if (g) menu.activateItem(g.items[parseInt(key)])

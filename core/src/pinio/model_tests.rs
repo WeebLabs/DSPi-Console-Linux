@@ -24,6 +24,8 @@ struct Board {
     pending: Vec<PinIoOp>,
     /// False: a queued switch never lands (a wedged main loop).
     applies_queued: bool,
+    /// The pins of the last refused op, as asked about.
+    conflict_pins: Vec<u8>,
 }
 
 fn valid(p: u8) -> bool {
@@ -41,7 +43,7 @@ fn partner(l: u8, r: u8) -> u8 {
 
 impl Board {
     fn new(c: PinIoConfig) -> Self {
-        Self { c, pwm_barred: false, refuse: vec![], foreign: HashSet::new(), log: vec![], pending: vec![], applies_queued: true }
+        Self { c, pwm_barred: false, refuse: vec![], foreign: HashSet::new(), log: vec![], pending: vec![], applies_queued: true, conflict_pins: vec![] }
     }
 
     fn ty(&self, s: usize) -> u8 { self.c.slot_types.as_ref().unwrap()[s] }
@@ -295,7 +297,10 @@ impl PinIoDevice for Board {
         s.extend(self.c.adat_in_pin.filter(|&p| p != ADAT_INPUT_PIN_UNSET));
         Some(s)
     }
-    fn conflict_text(&mut self, _: PinIoOp, _: &[u8]) -> Option<String> { Some("held".into()) }
+    fn conflict_text(&mut self, _: PinIoOp, pins: &[u8]) -> Option<String> {
+        self.conflict_pins = pins.to_vec();
+        Some("held".into())
+    }
 }
 
 /// A quiet RP2350: four S/PDIF slots on 6-9 with the default right pins, clocks idle.
@@ -513,6 +518,17 @@ fn spdif_count_raise_is_all_or_nothing() {
     let (problems, _) = dev.apply(PinIoConfig { spdif_count: Some(4), ..dev.c.clone() });
     assert_eq!(dev.c.spdif_count, Some(1));
     assert!(problems.iter().any(|p| p.starts_with("S/PDIF input count rejected")), "{problems:?}");
+}
+
+/// A refused I2S channel raise asks about the new pairs only, not the ones
+/// already running.
+#[test]
+fn i2s_channel_raise_reports_only_the_new_pairs() {
+    let mut dev = Board::new(PinIoConfig { i2s_enabled: Some(true), i2s_rx_pins: Some(vec![1, 7, 3, 4]), ..base() });
+    let (problems, _) = dev.apply(PinIoConfig { i2s_channels: Some(4), ..dev.c.clone() });
+    assert_eq!(dev.c.i2s_channels, Some(2));
+    assert!(problems.iter().any(|p| p.starts_with("I2S input channels rejected")), "{problems:?}");
+    assert_eq!(dev.conflict_pins, [7]);
 }
 
 /// While the block is off its count and pins are plain stores; the switch then

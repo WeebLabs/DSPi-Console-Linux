@@ -22,27 +22,49 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// ROUTE.USER_MUTE held while presets are loaded in turn, so the speakers do
-/// not play them. The flag lives in RAM only: no preset holds it.
+/// not play them. The flag lives in RAM only: no preset holds it. The user's
+/// automations are paused meanwhile: they would react to the mute and to every
+/// preset.
 pub(crate) struct RuntimeMute {
     /// The value before; None when the device has no such control, and
     /// nothing was changed.
     prior: Option<u8>,
+    /// Automations were on, and go on again.
+    pub(crate) paused: bool,
 }
 
 impl RuntimeMute {
     pub(crate) fn engage(dev: &Device) -> Self {
+        let mut mute = RuntimeMute { prior: None, paused: false };
+        mute.pause(dev);
         let prior = if dev.implements_set(&vc::ROUTE::USER_MUTE) == Some(false) { None } else { dev.get_u8(&vc::ROUTE::USER_MUTE, 0).ok() };
-        let prior = prior.filter(|_| dev.set(&vc::ROUTE::USER_MUTE, 0, &[1], true) == VcStatus::Ok);
-        RuntimeMute { prior }
+        mute.prior = prior.filter(|_| dev.set(&vc::ROUTE::USER_MUTE, 0, &[1], true) == VcStatus::Ok);
+        mute
     }
 
     pub(crate) fn is_engaged(&self) -> bool {
         self.prior.is_some()
     }
 
-    pub(crate) fn release(&self, dev: &Device) {
+    pub(crate) fn release(&mut self, dev: &Device) {
         if let Some(p) = self.prior {
             let _ = dev.set(&vc::ROUTE::USER_MUTE, 0, &[(p != 0) as u8], true);
+        }
+        self.resume(dev);
+    }
+
+    /// Automations, when they are on, stop reacting.
+    pub(crate) fn pause(&mut self, dev: &Device) {
+        let arm = &vc::CS::AUTO_ARM;
+        if dev.implements_set(arm) != Some(false) && dev.get_u8(arm, 0).is_ok_and(|on| on == 1) && dev.set(arm, 0, &[0], true) == VcStatus::Ok {
+            self.paused = true;
+        }
+    }
+
+    /// Automations react to what changes from now on.
+    pub(crate) fn resume(&mut self, dev: &Device) {
+        if std::mem::take(&mut self.paused) {
+            let _ = dev.set(&vc::CS::AUTO_ARM, 0, &[1], true);
         }
     }
 }
@@ -235,7 +257,7 @@ impl DspiCore {
         if !same_board(self) {
             return Ok(0xFF);
         }
-        let mute = RuntimeMute::engage(&dev);
+        let mut mute = RuntimeMute::engage(&dev);
         let loaded = self.load_preset(source);
         let active = matches!(loaded, Ok(PRESET_OK)) && self.wait_until_active(source, Duration::from_secs(5));
         if !same_board(self) {
@@ -411,12 +433,14 @@ pub(crate) mod tests {
         last_result: u8,
         /// What a save ends with.
         result: u8,
+        /// Automations may start by themselves.
+        pub(crate) armed: bool,
     }
 
     impl Board {
         pub(crate) fn transport() -> (Arc<std::sync::Mutex<Board>>, Arc<MockTransport>) {
             let b = Arc::new(std::sync::Mutex::new(Board {
-                saves: 7, pending: 0, queued: None, active: 1, input: 0, volume: -20.0, last_result: 0, result: 0,
+                saves: 7, pending: 0, queued: None, active: 1, input: 0, volume: -20.0, last_result: 0, result: 0, armed: false,
             }));
             let s = Arc::clone(&b);
             let t = MockTransport::new(move |r| s.lock().unwrap().answer(r));
@@ -430,6 +454,8 @@ pub(crate) mod tests {
                 if id == vc::STORE::PRESET_SAVE.id || id == vc::STORE::PRESET_LOAD.id {
                     self.queued = Some((id, r.w_value as u8));
                     self.pending = 3;
+                } else if id == vc::CS::AUTO_ARM.id {
+                    self.armed = r.payload[0] != 0;
                 } else if id == vc::INPUT::SOURCE.id {
                     self.input = r.payload[0];
                 } else if id == vc::ROUTE::MASTER_VOLUME.id {
@@ -462,6 +488,8 @@ pub(crate) mod tests {
                 d[8] = if self.queued.is_some() { 0x02 } else { 0 };
             } else if id == vc::STORE::PRESET_ACTIVE.id {
                 d[0] = self.active;
+            } else if id == vc::CS::AUTO_ARM.id {
+                d[0] = self.armed as u8;
             } else if id == vc::INPUT::SOURCE.id {
                 d[0] = self.input;
             } else if id == vc::ROUTE::MASTER_VOLUME.id {
@@ -531,6 +559,23 @@ pub(crate) mod tests {
         // Muted while the source loads, and released last
         let mutes: Vec<u8> = t.requests().iter().filter(|r| r.dir == Dir::Set && r.id() == vc::ROUTE::USER_MUTE.id).map(|r| r.payload[0]).collect();
         assert_eq!(mutes, vec![1, 0]);
+        assert!(!t.requests().iter().any(|r| r.dir == Dir::Set && r.id() == vc::CS::AUTO_ARM.id), "automations are off");
+    }
+
+    /// "When Mute goes on, switch the amplifier off" must not run because a
+    /// copy or a backup mutes the outputs.
+    #[test]
+    fn automations_are_paused_around_the_mute() {
+        let (board, t) = Board::transport();
+        board.lock().unwrap().armed = true;
+        let mut c = DspiCore::new();
+        c.device_manager.attach_for_test(t.clone());
+        assert_eq!(c.copy_preset(1, 4).unwrap(), crate::protocol::PRESET_OK);
+        let ids = [vc::CS::AUTO_ARM.id, vc::ROUTE::USER_MUTE.id, vc::STORE::PRESET_LOAD.id];
+        let sets: Vec<(u16, u8)> = t.requests().iter().filter(|r| r.dir == Dir::Set && ids.contains(&r.id()))
+            .map(|r| (r.id(), r.payload.first().copied().unwrap_or(0))).collect();
+        assert_eq!(sets, [(ids[0], 0), (ids[1], 1), (ids[2], 0), (ids[1], 0), (ids[0], 1)]);
+        assert!(board.lock().unwrap().armed);
     }
 
     #[test]

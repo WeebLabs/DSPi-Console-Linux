@@ -313,7 +313,7 @@ SettingsPage {
                         width: 100
                         anchors.verticalCenter: parent.verticalCenter
                         model: ["Viewer", "Control", "Admin"]
-                        currentIndex: modelData.role === "admin" ? 2 : modelData.role === "control" ? 1 : 0
+                        selected: modelData.role === "admin" ? 2 : modelData.role === "control" ? 1 : 0
                         onActivated: dspiLink.setClientRole(modelData.cid, index)
                     }
                     MinusButton {

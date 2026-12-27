@@ -68,11 +68,14 @@ Popup {
     }
     function apply() { bridge.setLinkwitzTransform(channelId, bandIndex, f0, q0, fp, qp) }
 
-    readonly property bool applied:
-        Math.abs(f0 - bridge.filterFreq(channelId, bandIndex)) < 0.01
-        && Math.abs(q0 - bridge.filterQ(channelId, bandIndex)) < 0.0005
-        && Math.abs(fp - bridge.filterGain(channelId, bandIndex)) < 0.01
-        && Math.abs(qp - bridge.filterQp(channelId, bandIndex)) < 0.0005
+    // The device keeps Qp in steps of 1/512
+    readonly property bool applied: {
+        rev
+        return Math.abs(f0 - bridge.filterFreq(channelId, bandIndex)) < 0.01
+            && Math.abs(q0 - bridge.filterQ(channelId, bandIndex)) < 0.0005
+            && Math.abs(fp - bridge.filterGain(channelId, bandIndex)) < 0.01
+            && Math.abs(qp - bridge.filterQp(channelId, bandIndex)) < 0.001
+    }
     property int rev: 0
     Connections { target: bridge; enabled: lt.visible; function onStateChanged() { lt.rev++ } }
 
@@ -159,12 +162,12 @@ Popup {
             Text {
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
-                text: { lt.rev; return lt.applied ? "Applied" : "Not applied yet" }
+                text: lt.applied ? "Applied" : "Not applied yet"
                 font.pixelSize: 11
-                color: { lt.rev; return isMacOS ? (lt.applied ? MacColors.secondaryLabel : MacColors.orange) : lt.applied ? Qt.rgba(1, 1, 1, 0.5) : "#ff9f0a" }
+                color: isMacOS ? (lt.applied ? MacColors.secondaryLabel : MacColors.orange) : lt.applied ? Qt.rgba(1, 1, 1, 0.5) : "#ff9f0a"
             }
-            AppButton { Layout.preferredWidth: width; height: 26; text: "Revert"; enabled: { lt.rev; return !lt.applied } onClicked: lt.load() }
-            AppButton { Layout.preferredWidth: width; height: 26; primary: true; text: "Apply"; enabled: { lt.rev; return !lt.applied } onClicked: lt.apply() }
+            AppButton { Layout.preferredWidth: width; height: 26; text: "Revert"; enabled: !lt.applied; onClicked: lt.load() }
+            AppButton { Layout.preferredWidth: width; height: 26; primary: true; text: "Apply"; enabled: !lt.applied; onClicked: lt.apply() }
         }
     }
 

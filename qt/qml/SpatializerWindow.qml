@@ -10,7 +10,7 @@ import "stage.js" as Stage
 // output pairs on the left, the mode and its parameters on the right.
 AppWindow {
     id: win
-    fitHeight: header.height + body.height
+    fitHeight: header.height + flick.contentHeight
     title: "Stereo Spatializer"
     visible: false
     width: 820
@@ -165,11 +165,15 @@ AppWindow {
         onToggled: bridge.setSpatialParam(win.pEnabled, enable ? 1 : 0)
     }
 
-    Item {
-        id: body
+    Flickable {
+        id: flick
         anchors.top: header.bottom
+        anchors.bottom: parent.bottom
         width: parent.width
-        height: win.supported ? columns.height + 32 : unsupported.height + 80
+        contentHeight: win.supported ? columns.height + 32 : unsupported.height + 80
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {}
 
         Column {
             id: unsupported

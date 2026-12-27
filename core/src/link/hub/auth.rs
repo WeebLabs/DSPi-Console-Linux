@@ -339,12 +339,14 @@ impl AuthStore {
                 fill_random(&mut raw);
                 let cid = st.p.next_cid;
                 st.p.next_cid += 1;
+                let now = whole_seconds(self.clock.wall());
                 let client = PairedClient {
                     cid,
                     name: clean_client_name(client_name),
                     role,
-                    created: whole_seconds(self.clock.wall()),
-                    last_seen: None,
+                    created: now,
+                    // Pairing signs it in
+                    last_seen: Some(now),
                     token_hash: hash_hex(&raw),
                 };
                 st.p.clients.push(client.clone());
@@ -816,6 +818,7 @@ mod tests {
         assert_eq!(client.cid, 1);
         assert_eq!(client.name, "Laptop");
         assert_eq!(client.role, Role::Control);
+        assert!(client.last_seen.is_some(), "connected, not \"Never connected\"");
         assert_eq!(token.len(), 43, "32 bytes, base64url without padding");
         assert!(!token.contains('='));
         assert_eq!(client.token_hash, hash_hex(&decode_base64url(&token).unwrap()));
