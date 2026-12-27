@@ -2,14 +2,14 @@
 # Builds DSPi Console from source against the system Qt 5.
 pkgname=dspi-console
 pkgver=1.1.7
-pkgrel=1
+pkgrel=2
 _commit=9bc1fd7b3b1f0f08c4bafa13456d895abc2c7275
 pkgdesc="Control application for the DSPi audio processor"
 arch=('x86_64')
 url="https://github.com/WeebLabs/DSPi-Console-Linux"
 license=('unknown')
 depends=('qt5-base' 'qt5-declarative' 'qt5-quickcontrols2' 'qt5-svg' 'qt5-wayland' 'hicolor-icon-theme'
-         'kwindowsystem5' 'libusb' 'systemd-libs' 'libx11' 'gcc-libs' 'glibc')
+         'kwindowsystem5' 'libusb' 'systemd-libs' 'libx11' 'libgcc' 'libstdc++' 'glibc')
 makedepends=('git' 'cargo' 'cmake' 'wayland')
 optdepends=('kwayland-integration: blurred sidebar on KDE Plasma (Wayland)'
             'xdg-desktop-portal: native file dialogs'

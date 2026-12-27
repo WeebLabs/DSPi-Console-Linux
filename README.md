@@ -62,7 +62,7 @@ All builds are for 64-bit x86 and work on X11 and Wayland.
 |---|---|
 | Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Pop!_OS | `dspi-console_<version>_amd64.deb` |
 | Fedora 42+ | `dspi-console-<version>-1.x86_64.rpm` |
-| Arch, Manjaro, EndeavourOS | The `dspi-console` package from the AUR |
+| Arch, Manjaro, EndeavourOS | Built from the PKGBUILD in this repository ([below](#arch)) |
 | Anything else (glibc 2.35+) | The AppImage, or the `.tar.gz` with an installer |
 
 The packages install the udev rule for you, add DSPi Console to the application menu, and use your
@@ -91,8 +91,14 @@ Remove it with `sudo dnf remove dspi-console`.
 
 ### Arch
 
-Install `dspi-console` from the AUR with your AUR helper, for example `yay -S dspi-console`. It builds from
-source, so it needs a few minutes the first time.
+```
+git clone https://github.com/WeebLabs/DSPi-Console-Linux.git
+cd DSPi-Console-Linux/packaging/arch
+makepkg -si
+```
+
+This needs `git` and `base-devel`. It builds the latest release from source, which takes a few minutes. To update,
+run `git pull` and then `makepkg -si` in the same folder. Remove it with `sudo pacman -R dspi-console`.
 
 ### AppImage with the installer
 
@@ -311,8 +317,8 @@ at once.
 - **AppImage:** **Install and Relaunch** downloads the new AppImage, checks its signature, puts it in place of
   this one and starts it. The AppImage must be in a folder you can write to, such as `~/.local/bin` (where
   `install.sh` puts it); otherwise Console opens the release page.
-- **.deb, .rpm and AUR:** your package manager updates Console. Console tells you a release is out and opens its
-  page.
+- **.deb, .rpm and Arch:** your package manager updates Console. Console tells you a release is out and opens its
+  page. On Arch, build the new version as described under [Arch](#arch).
 
 Each release carries the matching firmware, which Console offers to install when the device is connected.
 
@@ -459,7 +465,7 @@ The QML, firmware images, AutoEQ database and the DSPi Link web page are compile
 
 `packaging/linux/build-release.sh` builds the AppImage, the release archive, the `.deb` and the `.rpm` into
 `dist/`. Each is built in a podman container of the oldest distribution it supports (Ubuntu 22.04 and
-Fedora 42). `cmake --install` lays out a system install, and the AUR package is in `packaging/arch/`.
+Fedora 42). `cmake --install` lays out a system install, and the Arch PKGBUILD is in `packaging/arch/`.
 
 ---
 
@@ -474,7 +480,7 @@ Fedora 42). `cmake --install` lays out a system install, and the AUR package is 
 | `qt/firmware/` | The bundled DSPi firmware images. |
 | `qt/autoeq/` | The bundled AutoEQ headphone database. |
 | `packaging/linux/` | Release builds (AppImage, .deb, .rpm), udev rule, desktop entry, AppStream data and installer. |
-| `packaging/arch/` | The AUR package. |
+| `packaging/arch/` | The PKGBUILD for Arch. |
 | `third_party/dspi-link/` | The DSPi Link protocol specification, policy and test fixtures. |
 | `Documentation/` | The parity plan and its gap analyses. |
 
